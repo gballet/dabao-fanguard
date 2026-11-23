@@ -12,24 +12,25 @@
 # and writes under /home/fgtest, so run it in a throwaway VM, not on your own
 # machine.
 #
-# One way that works on any machine with Docker, including a Mac: boot a
-# Debian kernel under QEMU with virtme-ng, inside a container.
+# One way that works on any machine with Docker, including a Mac: build
+# fanguard for Linux with Zig, then boot a Debian kernel under QEMU with
+# virtme-ng, inside a container.
 #
+#   # ARCH: x86_64, or aarch64 on an Apple Silicon Mac
+#   zig build -Drelease -Dtarget=$ARCH-linux-gnu.2.36
 #   cat > Dockerfile.test <<'EOF'
 #   FROM debian:trixie
 #   RUN apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install \
 #       -y -qq --no-install-recommends virtme-ng linux-image-$(dpkg --print-architecture) \
-#       qemu-system-arm qemu-system-x86 gcc libc6-dev busybox-static udev kmod \
+#       qemu-system-arm qemu-system-x86 busybox-static udev kmod \
 #       procps util-linux passwd
 #   EOF
 #   docker build -t fanguard-vm -f Dockerfile.test .
 #   docker run --rm --privileged -v "$PWD":/src:ro fanguard-vm sh -c '
 #     useradd -m fgtest &&
-#     gcc -std=c11 -D_POSIX_C_SOURCE=200809L -O2 -Wall -Wextra -Werror \
-#       -o /usr/local/bin/fanguard /src/src/daemon.c &&
 #     vng --run /boot/vmlinuz-* --disable-kvm --rw --user root --exec "
 #       mount -t tmpfs tmpfs /home &&
-#       FANGUARD=/usr/local/bin/fanguard sh /src/tests/gate-test.sh"'
+#       FANGUARD=/src/zig-out/bin/dabao-fanguard sh /src/tests/gate-test.sh"'
 #
 # The test approver allows root (so the test can set things up) and denies
 # everyone else. Every check reads the file as root first, which must show
@@ -37,7 +38,7 @@
 
 set -u
 export LC_ALL=C
-FANGUARD=${FANGUARD:-./fanguard}
+FANGUARD=${FANGUARD:-./zig-out/bin/dabao-fanguard}
 U=fgtest
 H=/home/$U
 D=$H/.ssh  # watched with -r
