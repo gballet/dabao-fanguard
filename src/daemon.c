@@ -13,7 +13,10 @@
  *   - The approver is killed and the access denied after --timeout seconds.
  *
  * Needs root (CAP_SYS_ADMIN) and Linux >= 5.3 (pidfd); FAN_OPEN_EXEC_PERM is
- * used when the kernel supports it (5.0+).
+ * used when the kernel supports it (5.0+), and new files are followed when
+ * it supports FAN_REPORT_DFID_NAME (5.9+). The kernel must be built with
+ * CONFIG_FANOTIFY_ACCESS_PERMISSIONS (Debian, Ubuntu and Fedora kernels are;
+ * Docker Desktop's is not).
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -34,6 +37,7 @@
 #include <sys/fanotify.h>
 #include <sys/random.h>
 #include <sys/stat.h>
+#include <sys/statfs.h>
 #include <sys/syscall.h>
 #include <sys/sysmacros.h>
 #include <sys/types.h>
@@ -45,6 +49,7 @@
 #define CACHE_SLOTS 256
 #define REQ_MAX 32768 /* must stay below the pipe capacity (64 KiB) */
 #define OUT_MAX 4096
+#define MAX_FS 16
 
 static struct {
 	const char *approver;
@@ -64,6 +69,7 @@ static struct {
 };
 
 static int fan_fd = -1;
+static int notif_fd = -1;  /* reports new files and folders; -1 if unsupported */
 static uint64_t perm_mask;  /* permission events we subscribe to */
 static int n_marks;
 static pid_t self_pid;
@@ -165,6 +171,8 @@ static void escape(const char *in, char *out, size_t sz)
 	}
 	out[o] = '\0';
 }
+
+static void drain_notifications(void);
 
 /* ------------------------------------------------------- kernel response */
 
@@ -402,16 +410,19 @@ static bool run_approver(const char *req, size_t reqlen)
 		int64_t left = deadline - now_ms();
 		if (left <= 0 || stop)
 			break;
-		struct pollfd fds[3] = {
+		struct pollfd fds[4] = {
 			{ .fd = fan_fd, .events = POLLIN },
 			{ .fd = pidfd, .events = POLLIN },
 			{ .fd = out_fd, .events = POLLIN },
+			{ .fd = notif_fd, .events = POLLIN },
 		};
 		int wait = (pidfd >= 0 || left < 100) ? (int)left : 100;
-		if (poll(fds, 3, wait) < 0 && errno != EINTR) {
+		if (poll(fds, 4, wait) < 0 && errno != EINTR) {
 			logmsg("poll: %s", strerror(errno));
 			break;
 		}
+		if (fds[3].revents & POLLIN)
+			drain_notifications();
 		if (fds[0].revents & POLLIN)
 			drain_events();
 		if (fds[2].revents & (POLLIN | POLLHUP)) {
@@ -463,6 +474,14 @@ static void handle_event(const struct pending *ev)
 		respond(ev->fd, false);
 		return;
 	}
+
+	/* A file seen through its folder's mark gets a mark of its own before
+	 * the open returns, so it stays protected if it is later linked or
+	 * moved elsewhere. This covers files created with open() right away. */
+	if (S_ISREG(st.st_mode) &&
+	    fanotify_mark(fan_fd, FAN_MARK_ADD, perm_mask, ev->fd, NULL) < 0)
+		logmsg("warning: cannot mark %llu: %s",
+		       (unsigned long long)st.st_ino, strerror(errno));
 
 	int cached = cache_get(ev->pid, st.st_dev, st.st_ino);
 	if (cached >= 0) {
@@ -536,6 +555,22 @@ static void handle_event(const struct pending *ev)
 }
 
 /* ----------------------------------------------------------- marking */
+/*
+ * A mark on a folder only covers opens made *through* that folder. A process
+ * running as the file's owner can hard-link or rename a protected file to
+ * somewhere else without opening it, then open it there and never be asked.
+ * So every protected file also gets a mark of its own (an inode mark), which
+ * follows the file through links and renames.
+ *
+ * Files and folders that appear after startup are marked two ways:
+ *   - a file created with open() raises a permission event in its folder,
+ *     and handle_event() marks it before that open returns;
+ *   - a second, notification-only fanotify group reports entries that are
+ *     created, linked or moved into a watched folder, and follow_new()
+ *     marks them (and, with --recursive, walks new folders).
+ * An entry linked or moved in can be linked out again before its report is
+ * handled. That window is short, but it exists.
+ */
 
 static int add_mark(const char *path, bool is_dir)
 {
@@ -550,33 +585,151 @@ static int add_mark(const char *path, bool is_dir)
 			return add_mark(path, is_dir);
 		}
 #endif
-		logmsg("cannot watch %s: %s", path, strerror(errno));
+		int err = errno;
+		logmsg("cannot watch %s: %s%s", path, strerror(err),
+		       err == EINVAL ? " (kernel built without "
+				       "CONFIG_FANOTIFY_ACCESS_PERMISSIONS?)" : "");
 		return -1;
 	}
 	n_marks++;
 	return 0;
 }
 
+/* open_by_handle_at() needs an fd on the same filesystem as the handle. It
+ * must not be O_PATH (the kernel rejects those here). Opening a watched
+ * folder is safe: folder opens are not reported without FAN_ONDIR. */
+static struct {
+	fsid_t fsid;
+	int fd;
+} fs_refs[MAX_FS];
+static int n_fs_refs;
+
+static void remember_fs(const char *dir)
+{
+	int fd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	struct statfs sfs;
+	if (fd < 0 || fstatfs(fd, &sfs) < 0)
+		goto out;
+	for (int i = 0; i < n_fs_refs; i++)
+		if (!memcmp(&fs_refs[i].fsid, &sfs.f_fsid, sizeof sfs.f_fsid))
+			goto out;
+	if (n_fs_refs == MAX_FS) {
+		logmsg("warning: too many filesystems; new files under %s are "
+		       "covered only through their folder", dir);
+		goto out;
+	}
+	fs_refs[n_fs_refs].fsid = sfs.f_fsid;
+	fs_refs[n_fs_refs++].fd = fd;
+	return;
+out:
+	if (fd >= 0)
+		close(fd);
+}
+
+static void follow_folder(const char *dir)
+{
+	if (notif_fd < 0)
+		return;
+	if (fanotify_mark(notif_fd, FAN_MARK_ADD | FAN_MARK_ONLYDIR,
+			  FAN_CREATE | FAN_MOVED_TO | FAN_ONDIR, AT_FDCWD, dir) < 0) {
+		logmsg("warning: cannot follow new files in %s: %s", dir, strerror(errno));
+		return;
+	}
+	remember_fs(dir);
+}
+
 static int nftw_cb(const char *path, const struct stat *sb, int type, struct FTW *ftw)
 {
-	(void)sb;
-	(void)ftw;
-	if (type == FTW_D)
+	if (type == FTW_D) {
+		if (ftw->level > 0 && !cfg.recursive)
+			return FTW_SKIP_SUBTREE;
 		add_mark(path, true);
-	return 0;
+		follow_folder(path);
+	} else if (type == FTW_F && S_ISREG(sb->st_mode)) {
+		add_mark(path, false);
+	}
+	return FTW_CONTINUE;
+}
+
+/* Marks a file, or a folder plus the files in it (and with --recursive, its
+ * subfolders). Only stats and lists: it never opens a file, so it cannot
+ * block on its own marks. */
+static void watch_tree(const char *path)
+{
+	nftw(path, nftw_cb, 32, FTW_PHYS | FTW_MOUNT | FTW_ACTIONRETVAL);
 }
 
 static void watch_path(const char *path)
 {
-	struct stat st;
-	if (stat(path, &st) < 0) {
+	/* Resolve symlinks given on the command line; inside the tree, nftw
+	 * does not follow them (FTW_PHYS). */
+	char real[PATH_MAX];
+	if (!realpath(path, real)) {
 		logmsg("cannot watch %s: %s", path, strerror(errno));
 		return;
 	}
-	if (S_ISDIR(st.st_mode) && cfg.recursive)
-		nftw(path, nftw_cb, 32, FTW_PHYS | FTW_MOUNT);
-	else
-		add_mark(path, S_ISDIR(st.st_mode));
+	watch_tree(real);
+}
+
+#ifdef FAN_REPORT_DFID_NAME
+static void follow_new(const struct fanotify_event_info_fid *fid)
+{
+	struct file_handle *fh = (struct file_handle *)fid->handle;
+	const char *name = (const char *)fh->f_handle + fh->handle_bytes;
+	int mnt = -1;
+	for (int i = 0; i < n_fs_refs; i++)
+		if (!memcmp(&fs_refs[i].fsid, &fid->fsid, sizeof fs_refs[i].fsid))
+			mnt = fs_refs[i].fd;
+	if (mnt < 0)
+		return;
+	int dfd = open_by_handle_at(mnt, fh, O_PATH | O_DIRECTORY | O_CLOEXEC);
+	if (dfd < 0)
+		return; /* the folder is already gone */
+
+	struct stat st;
+	if (fstatat(dfd, name, &st, AT_SYMLINK_NOFOLLOW) == 0) {
+		if (S_ISREG(st.st_mode)) {
+			if (fanotify_mark(fan_fd, FAN_MARK_ADD | FAN_MARK_DONT_FOLLOW,
+					  perm_mask, dfd, name) < 0)
+				logmsg("warning: cannot mark new file %s: %s", name,
+				       strerror(errno));
+		} else if (S_ISDIR(st.st_mode) && cfg.recursive) {
+			char lnk[64], dir[PATH_MAX], path[PATH_MAX];
+			snprintf(lnk, sizeof lnk, "/proc/self/fd/%d", dfd);
+			read_link(lnk, dir, sizeof dir);
+			if (snprintf(path, sizeof path, "%s/%s", dir, name) < (int)sizeof path)
+				watch_tree(path);
+		}
+	}
+	close(dfd);
+}
+#endif
+
+static void drain_notifications(void)
+{
+#ifdef FAN_REPORT_DFID_NAME
+	char buf[8192] __attribute__((aligned(__alignof__(struct fanotify_event_metadata))));
+
+	for (;;) {
+		ssize_t len = read(notif_fd, buf, sizeof buf);
+		if (len < 0 && errno == EINTR)
+			continue;
+		if (len <= 0)
+			return;
+		struct fanotify_event_metadata *m = (void *)buf;
+		for (; FAN_EVENT_OK(m, len); m = FAN_EVENT_NEXT(m, len)) {
+			if (m->vers != FANOTIFY_METADATA_VERSION) {
+				logmsg("fatal: fanotify ABI version mismatch");
+				exit(1);
+			}
+			const struct fanotify_event_info_fid *fid =
+				(const void *)((const char *)m + m->metadata_len);
+			if (m->event_len > m->metadata_len &&
+			    fid->hdr.info_type == FAN_EVENT_INFO_TYPE_DFID_NAME)
+				follow_new(fid);
+		}
+	}
+#endif
 }
 
 /* ------------------------------------------------------------- setup */
@@ -635,7 +788,9 @@ static void usage(FILE *f)
 		"usage: fanguard [options] PATH...\n"
 		"\n"
 		"Ask for approval whenever a watched file is opened or executed.\n"
-		"A directory PATH covers the files directly inside it.\n"
+		"A directory PATH covers the files directly inside it, including\n"
+		"ones added later. Each file stays covered if it is hard-linked\n"
+		"or moved elsewhere.\n"
 		"\n"
 		"  -a, --approver PROG  approval program (absolute path)\n"
 		"                       default: " DEFAULT_APPROVER "\n"
@@ -643,7 +798,8 @@ static void usage(FILE *f)
 		"  -t, --timeout SEC    deny if no answer within SEC seconds (default 30)\n"
 		"  -c, --cache SEC      reuse a decision for the same process+file\n"
 		"                       for SEC seconds (default 5, 0 = off)\n"
-		"  -r, --recursive      also watch every existing subdirectory\n"
+		"  -r, --recursive      also watch every subdirectory, including\n"
+		"                       ones added later\n"
 		"  -h, --help           show this help\n");
 }
 
@@ -701,12 +857,22 @@ int main(int argc, char **argv)
 	 * drops permission events, and a dropped event means the access is
 	 * allowed. */
 	fan_fd = fanotify_init(FAN_CLASS_CONTENT | FAN_CLOEXEC | FAN_NONBLOCK |
-				       FAN_UNLIMITED_QUEUE,
+				       FAN_UNLIMITED_QUEUE | FAN_UNLIMITED_MARKS,
 			       O_RDONLY | O_LARGEFILE | O_CLOEXEC);
 	if (fan_fd < 0) {
 		perror("fanotify_init");
 		return 1;
 	}
+#ifdef FAN_REPORT_DFID_NAME
+	notif_fd = fanotify_init(FAN_CLASS_NOTIF | FAN_CLOEXEC | FAN_NONBLOCK |
+					 FAN_UNLIMITED_QUEUE | FAN_UNLIMITED_MARKS |
+					 FAN_REPORT_DFID_NAME,
+				 O_RDONLY | O_CLOEXEC);
+#endif
+	if (notif_fd < 0)
+		logmsg("note: kernel cannot report new files (needs Linux 5.9); "
+		       "files linked or moved into a watched folder later are "
+		       "covered only through that folder");
 
 	perm_mask = FAN_OPEN_PERM;
 #ifdef FAN_OPEN_EXEC_PERM
@@ -727,13 +893,18 @@ int main(int argc, char **argv)
 			handle_event(&ev);
 		if (stop)
 			break;
-		struct pollfd pfd = { .fd = fan_fd, .events = POLLIN };
-		if (poll(&pfd, 1, -1) < 0) {
+		struct pollfd pfd[2] = {
+			{ .fd = fan_fd, .events = POLLIN },
+			{ .fd = notif_fd, .events = POLLIN },
+		};
+		if (poll(pfd, 2, -1) < 0) {
 			if (errno == EINTR)
 				continue;
 			perror("poll");
 			break;
 		}
+		if (pfd[1].revents & POLLIN)
+			drain_notifications();
 		drain_events();
 	}
 
