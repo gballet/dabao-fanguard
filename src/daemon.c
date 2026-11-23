@@ -18,12 +18,16 @@
  * it (5.0+), and new files are followed when it supports FAN_REPORT_DFID_NAME
  * (5.9+). The kernel must be built with CONFIG_FANOTIFY_ACCESS_PERMISSIONS
  * (Debian, Ubuntu and Fedora kernels are; Docker Desktop's is not).
+ *
+ * This file holds the event loop and the system calls. The command line is
+ * parsed in src/args.zig, and every string that comes from outside (/proc,
+ * readlink(), kernel event records) is parsed and formatted by the Zig
+ * helpers in src/text.zig, on bounds-checked slices; see fanguard.h.
  */
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <getopt.h>
 #include <grp.h>
 #include <limits.h>
 #include <linux/capability.h>
@@ -47,7 +51,8 @@
 #include <time.h>
 #include <unistd.h>
 
-#define DEFAULT_APPROVER "/usr/local/lib/fanguard/approve-dialog.sh"
+#include "fanguard.h"
+
 #define CACHE_SLOTS 256
 #define REQ_MAX 32768 /* must stay below the pipe capacity (64 KiB) */
 #define OUT_MAX 4096
@@ -65,11 +70,7 @@ static struct {
 	int timeout_s;
 	int cache_s;
 	bool recursive;
-} cfg = {
-	.approver = DEFAULT_APPROVER,
-	.timeout_s = 30,
-	.cache_s = 5,
-};
+} cfg;
 
 static int fan_fd = -1;
 static int notif_fd = -1;  /* reports new files and folders; -1 if unsupported */
@@ -103,39 +104,36 @@ static int64_t now_ms(void)
 	return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
+/* Reads up to sz bytes of a small file such as /proc/PID/status. */
 static ssize_t read_small(const char *path, char *buf, size_t sz)
 {
 	int fd = open(path, O_RDONLY | O_CLOEXEC);
 	if (fd < 0)
 		return -1;
-	ssize_t n = read(fd, buf, sz - 1);
+	ssize_t n = read(fd, buf, sz);
 	close(fd);
-	if (n < 0)
-		return -1;
-	buf[n] = '\0';
 	return n;
 }
 
-static void read_link(const char *path, char *buf, size_t sz)
+/* The target of a symlink such as /proc/self/fd/N, as a slice of buf. Sets
+ * "?" and returns false if it cannot be read or does not fit. */
+static bool read_link(const char *path, char *buf, size_t sz, struct fg_str *out)
 {
-	ssize_t n = readlink(path, buf, sz - 1);
-	if (n < 0)
-		snprintf(buf, sz, "?");
-	else
-		buf[n] = '\0';
+	ssize_t n = readlink(path, buf, sz);
+	if (n < 0 || (size_t)n >= sz) {
+		*out = (struct fg_str){ "?", 1 };
+		return false;
+	}
+	*out = (struct fg_str){ buf, (size_t)n };
+	return true;
 }
 
 static pid_t parent_of(pid_t pid)
 {
 	char path[64], buf[1024];
 	snprintf(path, sizeof path, "/proc/%d/stat", pid);
-	if (read_small(path, buf, sizeof buf) < 0)
-		return -1;
-	char *p = strrchr(buf, ')'); /* comm may contain spaces and parens */
-	int ppid;
-	if (!p || sscanf(p + 1, " %*c %d", &ppid) != 1)
-		return -1;
-	return ppid;
+	ssize_t n = read_small(path, buf, sizeof buf);
+	return n < 0 ? -1 : fg_parse_ppid((struct fg_str){ buf, (size_t)n });
 }
 
 static bool is_descendant_of(pid_t pid, pid_t ancestor)
@@ -152,36 +150,28 @@ static long euid_of(pid_t pid)
 {
 	char path[64], buf[4096];
 	snprintf(path, sizeof path, "/proc/%d/status", pid);
-	if (read_small(path, buf, sizeof buf) < 0)
-		return -1;
-	char *p = strstr(buf, "\nUid:");
-	unsigned r, e;
-	if (!p || sscanf(p + 5, "%u %u", &r, &e) != 2)
-		return -1;
-	return e;
+	ssize_t n = read_small(path, buf, sizeof buf);
+	return n < 0 ? -1 : fg_parse_euid((struct fg_str){ buf, (size_t)n });
 }
 
-/* Percent-encode control characters and '%' so every request field stays on
- * one line and the request has exactly one byte representation to sign. */
-static void escape(const char *in, char *out, size_t sz)
+/* Only for strings this program built, or got NUL-terminated from libc. */
+static struct fg_str cstr(const char *s)
 {
-	size_t o = 0;
-	for (const unsigned char *p = (const unsigned char *)in; *p && o + 4 < sz; p++) {
-		if (*p < 0x20 || *p == 0x7f || *p == '%')
-			o += (size_t)snprintf(out + o, sz - o, "%%%02X", *p);
-		else
-			out[o++] = (char)*p;
-	}
-	out[o] = '\0';
+	return (struct fg_str){ s, strlen(s) };
 }
 
 /* For log lines: file names can hold any byte, newlines included. Returns a
  * static buffer, so use it once per logmsg() call. */
-static const char *esc(const char *s)
+static const char *esc_str(struct fg_str s)
 {
 	static char buf[PATH_MAX * 3];
-	escape(s, buf, sizeof buf);
+	fg_escape(s, buf, sizeof buf);
 	return buf;
+}
+
+static const char *esc(const char *s)
+{
+	return esc_str(cstr(s));
 }
 
 static void drain_notifications(void);
@@ -544,14 +534,16 @@ static void handle_event(const struct pending *ev)
 		return;
 	}
 
-	char lnk[64], path[PATH_MAX], exe[PATH_MAX], comm[64] = "?";
+	char lnk[64], path[PATH_MAX], exe[PATH_MAX], comm[64];
+	struct fg_str path_s, exe_s, comm_s = { "?", 1 };
 	snprintf(lnk, sizeof lnk, "/proc/self/fd/%d", ev->fd);
-	read_link(lnk, path, sizeof path);
+	read_link(lnk, path, sizeof path, &path_s);
 	snprintf(lnk, sizeof lnk, "/proc/%d/exe", ev->pid);
-	read_link(lnk, exe, sizeof exe);
+	read_link(lnk, exe, sizeof exe, &exe_s);
 	snprintf(lnk, sizeof lnk, "/proc/%d/comm", ev->pid);
-	if (read_small(lnk, comm, sizeof comm) > 0)
-		comm[strcspn(comm, "\n")] = '\0';
+	ssize_t comm_len = read_small(lnk, comm, sizeof comm);
+	if (comm_len > 0)
+		comm_s = (struct fg_str){ comm, (size_t)comm_len };
 
 	bool is_exec = false;
 #ifdef FAN_OPEN_EXEC_PERM
@@ -560,44 +552,37 @@ static void handle_event(const struct pending *ev)
 	const char *op = is_exec ? "exec" : "open";
 
 	unsigned char rnd[16];
-	char nonce[2 * sizeof rnd + 1];
 	if (getrandom(rnd, sizeof rnd, 0) != (ssize_t)sizeof rnd) {
 		respond(ev->fd, false);
 		return;
 	}
-	for (size_t i = 0; i < sizeof rnd; i++)
-		snprintf(nonce + 2 * i, 3, "%02x", rnd[i]);
 
-	static char e_path[PATH_MAX * 3], e_exe[PATH_MAX * 3], e_comm[64 * 3];
-	escape(path, e_path, sizeof e_path);
-	escape(exe, e_exe, sizeof e_exe);
-	escape(comm, e_comm, sizeof e_comm);
-
+	const struct fg_request r = {
+		.nonce = { (const char *)rnd, sizeof rnd },
+		.time = time(NULL),
+		.op = cstr(op),
+		.path = path_s,
+		.comm = comm_s,
+		.exe = exe_s,
+		.dev_major = major(st.st_dev),
+		.dev_minor = minor(st.st_dev),
+		.ino = st.st_ino,
+		.pid = ev->pid,
+		.ppid = parent_of(ev->pid),
+		.uid = euid_of(ev->pid),
+	};
 	static char req[REQ_MAX];
-	int n = snprintf(req, sizeof req,
-			 "fanguard-request-v1\n"
-			 "nonce=%s\n"
-			 "time=%lld\n"
-			 "op=%s\n"
-			 "path=%s\n"
-			 "dev=%u:%u\n"
-			 "ino=%llu\n"
-			 "pid=%d\n"
-			 "ppid=%d\n"
-			 "uid=%ld\n"
-			 "comm=%s\n"
-			 "exe=%s\n",
-			 nonce, (long long)time(NULL), op, e_path,
-			 major(st.st_dev), minor(st.st_dev),
-			 (unsigned long long)st.st_ino, ev->pid, parent_of(ev->pid),
-			 euid_of(ev->pid), e_comm, e_exe);
-	if (n < 0 || n >= (int)sizeof req) {
+	size_t n = fg_build_request(&r, req, sizeof req);
+	if (n == 0) {
 		respond(ev->fd, false);
 		return;
 	}
 
+	static char e_path[PATH_MAX * 3], e_exe[PATH_MAX * 3];
+	fg_escape(path_s, e_path, sizeof e_path);
+	fg_escape(exe_s, e_exe, sizeof e_exe);
 	logmsg("request: %s %s by pid %d (%s)", op, e_path, ev->pid, e_exe);
-	bool allow = run_approver(req, (size_t)n);
+	bool allow = run_approver(req, n);
 	respond(ev->fd, allow);
 	logmsg("  -> %s", allow ? "ALLOWED" : "DENIED");
 
@@ -751,7 +736,9 @@ static void scan_step(int budget)
 			free(scan_cur.path);
 			continue;
 		}
-		if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, ".."))
+		struct fg_str name = { de->d_name, strnlen(de->d_name, sizeof de->d_name) };
+		if (name.len > 0 && name.ptr[0] == '.' &&
+		    (name.len == 1 || (name.len == 2 && name.ptr[1] == '.')))
 			continue;
 		struct stat st;
 		if (fstatat(dirfd(scan_dir), de->d_name, &st, AT_SYMLINK_NOFOLLOW) < 0)
@@ -761,9 +748,8 @@ static void scan_step(int budget)
 		    !(is_dir && cfg.recursive && st.st_dev == scan_cur.dev))
 			continue;
 		char path[PATH_MAX];
-		if (snprintf(path, sizeof path, "%s/%s", scan_cur.path, de->d_name) >=
-		    (int)sizeof path) {
-			logmsg("warning: path too long, not watching %s", esc(de->d_name));
+		if (fg_join_path(cstr(scan_cur.path), name, path, sizeof path) == 0) {
+			logmsg("warning: path too long, not watching %s", esc_str(name));
 			continue;
 		}
 		if (is_dir)
@@ -790,10 +776,11 @@ static void watch_path(const char *path)
 }
 
 #ifdef FAN_REPORT_DFID_NAME
-static void follow_new(const struct fanotify_event_info_fid *fid)
+/* name: the entry name from the event record, checked by fg_dfid_name() and
+ * followed by a NUL. */
+static void follow_new(const struct fanotify_event_info_fid *fid, struct fg_str name)
 {
 	struct file_handle *fh = (struct file_handle *)fid->handle;
-	const char *name = (const char *)fh->f_handle + fh->handle_bytes;
 	int mnt = -1;
 	for (int i = 0; i < n_fs_refs && mnt < 0; i++)
 		if (!memcmp(&fs_refs[i].fsid, &fid->fsid, sizeof fs_refs[i].fsid))
@@ -806,24 +793,25 @@ static void follow_new(const struct fanotify_event_info_fid *fid)
 		 * without CAP_DAC_READ_SEARCH, EMFILE, ...) leaves the new
 		 * entry unmarked, so say so. */
 		if (errno != ESTALE)
-			logmsg("warning: cannot follow new entry %s: %s", esc(name),
+			logmsg("warning: cannot follow new entry %s: %s", esc_str(name),
 			       strerror(errno));
 		return;
 	}
 
 	struct stat st;
-	if (fstatat(dfd, name, &st, AT_SYMLINK_NOFOLLOW) == 0 &&
+	if (fstatat(dfd, name.ptr, &st, AT_SYMLINK_NOFOLLOW) == 0 &&
 	    (S_ISREG(st.st_mode) || (S_ISDIR(st.st_mode) && cfg.recursive))) {
 		char lnk[64], dir[PATH_MAX], path[PATH_MAX];
+		struct fg_str dir_s;
 		snprintf(lnk, sizeof lnk, "/proc/self/fd/%d", dfd);
-		read_link(lnk, dir, sizeof dir);
-		bool fits = snprintf(path, sizeof path, "%s/%s", dir, name) < (int)sizeof path;
+		bool fits = read_link(lnk, dir, sizeof dir, &dir_s) &&
+			    fg_join_path(dir_s, name, path, sizeof path) > 0;
 		if (S_ISREG(st.st_mode))
-			mark(dfd, name, false, fits ? path : name);
+			mark(dfd, name.ptr, false, fits ? path : name.ptr);
 		else if (fits)
 			scan_push(path, st.st_dev);
 		else
-			logmsg("warning: path too long, not watching %s", esc(name));
+			logmsg("warning: path too long, not watching %s", esc_str(name));
 	}
 	close(dfd);
 }
@@ -857,11 +845,13 @@ static void drain_notifications(void)
 			logmsg("fatal: fanotify ABI version mismatch");
 			exit(1);
 		}
-		const struct fanotify_event_info_fid *fid =
-			(const void *)((const char *)m + m->metadata_len);
-		if (m->event_len > m->metadata_len &&
-		    fid->hdr.info_type == FAN_EVENT_INFO_TYPE_DFID_NAME)
-			follow_new(fid);
+		if (m->event_len <= m->metadata_len)
+			continue;
+		struct fg_str record = { (const char *)m + m->metadata_len,
+					 m->event_len - m->metadata_len };
+		struct fg_str name;
+		if (fg_dfid_name(record, FAN_EVENT_INFO_TYPE_DFID_NAME, &name))
+			follow_new((const void *)record.ptr, name);
 	}
 #endif
 }
@@ -871,10 +861,6 @@ static void drain_notifications(void)
 static void check_approver(void)
 {
 	struct stat st;
-	if (cfg.approver[0] != '/') {
-		fprintf(stderr, "fanguard: approver path must be absolute\n");
-		exit(1);
-	}
 	if (stat(cfg.approver, &st) < 0 || !S_ISREG(st.st_mode) || !(st.st_mode & S_IXUSR)) {
 		fprintf(stderr, "fanguard: approver %s is not an executable file\n", cfg.approver);
 		exit(1);
@@ -915,11 +901,10 @@ static void resolve_user(void)
 static bool has_cap(int cap)
 {
 	char buf[8192];
-	if (read_small("/proc/self/status", buf, sizeof buf) < 0)
-		return false;
-	const char *p = strstr(buf, "\nCapEff:");
-	unsigned long long eff;
-	return p && sscanf(p + 8, "%llx", &eff) == 1 && (eff >> cap & 1);
+	uint64_t eff;
+	ssize_t n = read_small("/proc/self/status", buf, sizeof buf);
+	return n >= 0 && fg_parse_cap_eff((struct fg_str){ buf, (size_t)n }, &eff) &&
+	       (eff >> cap & 1);
 }
 
 static void on_signal(int sig)
@@ -928,58 +913,13 @@ static void on_signal(int sig)
 	stop = 1;
 }
 
-static void usage(FILE *f)
+int fg_run(const struct fg_config *conf)
 {
-	fprintf(f,
-		"usage: fanguard [options] PATH...\n"
-		"\n"
-		"Ask for approval whenever a watched file is opened or executed.\n"
-		"A directory PATH covers the files directly inside it, including\n"
-		"ones added later. A covered file stays covered if it is\n"
-		"hard-linked or moved elsewhere, until it is deleted or fanguard\n"
-		"stops. Files linked or moved in are followed a moment after they\n"
-		"arrive, and only with Linux 5.9+ and CAP_DAC_READ_SEARCH.\n"
-		"\n"
-		"  -a, --approver PROG  approval program (absolute path)\n"
-		"                       default: " DEFAULT_APPROVER "\n"
-		"  -u, --user USER      run the approver as USER (needed for a GUI dialog)\n"
-		"  -t, --timeout SEC    deny if no answer within SEC seconds (default 30)\n"
-		"  -c, --cache SEC      reuse a decision for the same process+file\n"
-		"                       for SEC seconds (default 5, 0 = off)\n"
-		"  -r, --recursive      also watch every subdirectory, including\n"
-		"                       ones added later\n"
-		"  -h, --help           show this help\n");
-}
-
-int main(int argc, char **argv)
-{
-	static const struct option opts[] = {
-		{ "approver", required_argument, NULL, 'a' },
-		{ "user", required_argument, NULL, 'u' },
-		{ "timeout", required_argument, NULL, 't' },
-		{ "cache", required_argument, NULL, 'c' },
-		{ "recursive", no_argument, NULL, 'r' },
-		{ "help", no_argument, NULL, 'h' },
-		{ 0 }
-	};
-	int c;
-	while ((c = getopt_long(argc, argv, "a:u:t:c:rh", opts, NULL)) != -1) {
-		switch (c) {
-		case 'a': cfg.approver = optarg; break;
-		case 'u': cfg.run_as = optarg; break;
-		case 't': cfg.timeout_s = atoi(optarg); break;
-		case 'c': cfg.cache_s = atoi(optarg); break;
-		case 'r': cfg.recursive = true; break;
-		case 'h': usage(stdout); return 0;
-		default: usage(stderr); return 2;
-		}
-	}
-	if (optind >= argc) {
-		usage(stderr);
-		return 2;
-	}
-	if (cfg.timeout_s <= 0)
-		cfg.timeout_s = 30;
+	cfg.approver = conf->approver;
+	cfg.run_as = conf->run_as;
+	cfg.timeout_s = conf->timeout_s;
+	cfg.cache_s = conf->cache_s;
+	cfg.recursive = conf->recursive;
 	if (geteuid() != 0) {
 		fprintf(stderr, "fanguard: must run as root "
 				"(fanotify permission events need CAP_SYS_ADMIN)\n");
@@ -1034,8 +974,8 @@ int main(int argc, char **argv)
 #ifdef FAN_OPEN_EXEC_PERM
 	perm_mask |= FAN_OPEN_EXEC_PERM;
 #endif
-	for (int i = optind; i < argc; i++)
-		watch_path(argv[i]);
+	for (size_t i = 0; i < conf->n_paths; i++)
+		watch_path(conf->paths[i]);
 	while (scan_pending() && !stop)
 		scan_step(SCAN_BUDGET);
 	if (n_marks == 0) {

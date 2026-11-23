@@ -1,7 +1,7 @@
 #!/bin/sh
 # fanguard approver: Continue/Deny dialog.
 #
-# stdin : fanguard request (key=value lines, see README.md)
+# stdin : fanguard request (key=value lines, see writeRequest in src/text.zig)
 # exit 0: allow   anything else: deny
 #
 # To use a dongle later, replace this with a program that sends the request
