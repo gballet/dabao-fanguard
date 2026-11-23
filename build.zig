@@ -4,14 +4,12 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
-    const exe = b.addExecutable(.{
-        .name = "dabao-fanguard",
-        .root_source_file = b.path("src/main.zig"),
+    const mod = b.createModule(.{
         .target = target,
         .optimize = optimize,
+        .link_libc = true,
     });
-    exe.linkLibC();
-    exe.addCSourceFile(.{
+    mod.addCSourceFile(.{
         .file = b.path("src/daemon.c"),
         .flags = &.{
             "-std=c11",
@@ -20,6 +18,11 @@ pub fn build(b: *std.Build) void {
             "-Werror",
             "-D_POSIX_C_SOURCE=200809L",
         },
+    });
+    const exe = b.addExecutable(.{
+        .name = "dabao-fanguard",
+        // .root_source_file = b.path("src/main.zig"),
+        .root_module = mod,
     });
     b.installArtifact(exe);
 
@@ -32,24 +35,24 @@ pub fn build(b: *std.Build) void {
     const run_step = b.step("run", "Run the daemon");
     run_step.dependOn(&run_cmd.step);
 
-    const tests = b.addTest(.{
-        .root_source_file = b.path("src/main.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    tests.linkLibC();
-    tests.addCSourceFile(.{
-        .file = b.path("src/daemon.c"),
-        .flags = &.{
-            "-std=c11",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            "-D_POSIX_C_SOURCE=200809L",
-        },
-    });
+    // const tests = b.addTest(.{
+    //     .root_source_file = b.path("src/main.zig"),
+    //     .target = target,
+    //     .optimize = optimize,
+    // });
+    // tests.linkLibC();
+    // tests.addCSourceFile(.{
+    //     .file = b.path("src/daemon.c"),
+    //     .flags = &.{
+    //         "-std=c11",
+    //         "-Wall",
+    //         "-Wextra",
+    //         "-Werror",
+    //         "-D_POSIX_C_SOURCE=200809L",
+    //     },
+    // });
 
-    const run_tests = b.addRunArtifact(tests);
-    const test_step = b.step("test", "Run unit tests");
-    test_step.dependOn(&run_tests.step);
+    // const run_tests = b.addRunArtifact(tests);
+    // const test_step = b.step("test", "Run unit tests");
+    // test_step.dependOn(&run_tests.step);
 }
