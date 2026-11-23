@@ -107,20 +107,28 @@ pub fn dfidName(record: []const u8, info_type: u8) ?[:0]const u8 {
 pub const Request = struct {
     nonce: []const u8, // random bytes, written in hex
     time: i64,
+    host: []const u8, // /etc/machine-id
     op: []const u8,
     path: []const u8,
     comm: []const u8, // contents of /proc/PID/comm; only the first line is used
     exe: []const u8,
     dev_major: u32,
     dev_minor: u32,
+    fsid: u64,
     ino: u64,
+    size: i64,
+    ctime_s: i64,
+    ctime_ns: u32,
     pid: i32,
     ppid: i32,
     uid: i64,
 };
 
-/// The canonical request the approver reads on stdin (and a dongle will
-/// sign): "key=value" lines; path, comm and exe are escaped.
+/// The canonical request: "key=value" lines; host, path, comm and exe are
+/// escaped. The approver reads it on stdin, and the dongle signs its
+/// SHA-256. It names the machine (host), the file (dev, fsid, ino) and the
+/// version of the file (size, ctime) the approval is for; the nonce makes
+/// every request different, so a signature cannot be used twice.
 pub fn buildRequest(r: Request, out: []u8) ?[]u8 {
     var w: std.Io.Writer = .fixed(out);
     writeRequest(&w, r) catch return null;
@@ -128,14 +136,17 @@ pub fn buildRequest(r: Request, out: []u8) ?[]u8 {
 }
 
 fn writeRequest(w: *std.Io.Writer, r: Request) std.Io.Writer.Error!void {
-    try w.writeAll("fanguard-request-v1\nnonce=");
+    try w.writeAll("fanguard-request-v2\nnonce=");
     for (r.nonce) |b|
         try w.writeAll(&.{ hex_lower[b >> 4], hex_lower[b & 0xf] });
-    try w.print("\ntime={d}\nop={s}\npath=", .{ r.time, r.op });
+    try w.print("\ntime={d}\nhost=", .{r.time});
+    try writeEscaped(w, r.host);
+    try w.print("\nop={s}\npath=", .{r.op});
     try writeEscaped(w, r.path);
-    try w.print("\ndev={d}:{d}\nino={d}\npid={d}\nppid={d}\nuid={d}\ncomm=", .{
-        r.dev_major, r.dev_minor, r.ino, r.pid, r.ppid, r.uid,
+    try w.print("\ndev={d}:{d}\nfsid={x:0>16}\nino={d}\nsize={d}\nctime={d}.{d:0>9}\n", .{
+        r.dev_major, r.dev_minor, r.fsid, r.ino, r.size, r.ctime_s, r.ctime_ns,
     });
+    try w.print("pid={d}\nppid={d}\nuid={d}\ncomm=", .{ r.pid, r.ppid, r.uid });
     const comm_end = std.mem.indexOfScalar(u8, r.comm, '\n') orelse r.comm.len;
     try writeEscaped(w, r.comm[0..comm_end]);
     try w.writeAll("\nexe=");
@@ -191,13 +202,18 @@ export fn fg_build_request(req: [*c]const c.struct_fg_request, out: [*c]u8, cap:
     const built = buildRequest(.{
         .nonce = slice(r.nonce),
         .time = r.time,
+        .host = slice(r.host),
         .op = slice(r.op),
         .path = slice(r.path),
         .comm = slice(r.comm),
         .exe = slice(r.exe),
         .dev_major = r.dev_major,
         .dev_minor = r.dev_minor,
+        .fsid = r.fsid,
         .ino = r.ino,
+        .size = r.size,
+        .ctime_s = r.ctime_s,
+        .ctime_ns = r.ctime_ns,
         .pid = r.pid,
         .ppid = r.ppid,
         .uid = r.uid,
@@ -296,13 +312,18 @@ test "dfidName rejects records that overrun" {
 const sample: Request = .{
     .nonce = &.{ 0x00, 0xab, 0xff },
     .time = 1700000000,
+    .host = "0123abcd",
     .op = "open",
     .path = "/home/u/.ssh/id\nrsa",
     .comm = "cat\n",
     .exe = "/usr/bin/cat",
     .dev_major = 8,
     .dev_minor = 1,
+    .fsid = 0xabc00000001,
     .ino = 1234,
+    .size = 411,
+    .ctime_s = 1699999999,
+    .ctime_ns = 5000,
     .pid = 10,
     .ppid = 9,
     .uid = 1000,
@@ -311,13 +332,17 @@ const sample: Request = .{
 test "buildRequest writes the canonical request" {
     var buf: [512]u8 = undefined;
     try testing.expectEqualStrings(
-        "fanguard-request-v1\n" ++
+        "fanguard-request-v2\n" ++
             "nonce=00abff\n" ++
             "time=1700000000\n" ++
+            "host=0123abcd\n" ++
             "op=open\n" ++
             "path=/home/u/.ssh/id%0Arsa\n" ++
             "dev=8:1\n" ++
+            "fsid=00000abc00000001\n" ++
             "ino=1234\n" ++
+            "size=411\n" ++
+            "ctime=1699999999.000005000\n" ++
             "pid=10\n" ++
             "ppid=9\n" ++
             "uid=1000\n" ++

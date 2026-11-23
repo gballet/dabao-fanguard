@@ -46,7 +46,7 @@ pub fn build(b: *std.Build) void {
     run_step.dependOn(&run_cmd.step);
 
     const test_step = b.step("test", "Run unit tests");
-    for ([_][]const u8{ "src/text.zig", "src/args.zig" }) |root| {
+    for ([_][]const u8{ "src/text.zig", "src/args.zig", "src/dongle.zig" }) |root| {
         const tests = b.addTest(.{
             .root_module = b.createModule(.{
                 .root_source_file = b.path(root),

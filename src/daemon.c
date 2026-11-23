@@ -3,14 +3,20 @@
  *
  * Watches files/directories with fanotify *permission* events. When a watched
  * file is opened (or exec'd), the kernel holds the opening process until this
- * daemon answers. The decision is made by an external "approver" program.
+ * daemon answers.
  *
- * Approver contract (meant to let a hardware-dongle approver drop in later):
- *   - stdin:  a canonical request, "key=value" lines, incl. a fresh random nonce
- *   - exit:   0 => allow, anything else => deny
- *   - stdout: captured and passed to verify_approval() together with the exact
- *             request bytes; that is where a dongle signature will be checked.
- *   - The approver is killed and the access denied after --timeout seconds.
+ * Every decision starts from a canonical request: "key=value" lines naming
+ * the machine, the file and the process, with a fresh random nonce. Who
+ * decides depends on --dongle:
+ *   - without it, an external "approver" program: it gets the request on
+ *     stdin, and exit status 0 allows, anything else denies;
+ *   - with it, the fanguard dongle: it gets the SHA-256 of the request and
+ *     signs it when its button is pressed. Only a signature that verifies
+ *     under the enrolled public key allows. The approver still runs, to show
+ *     the request, but can only deny (exit status other than 0). So an
+ *     approver that has been tampered with cannot approve anything, and an
+ *     old signature cannot be used again (the nonce is new every time).
+ * Either way the access is denied after --timeout seconds.
  *
  * Needs root: CAP_SYS_ADMIN for fanotify, plus CAP_DAC_READ_SEARCH
  * (open_by_handle_at) to follow files linked or moved in after startup.
@@ -41,6 +47,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/fanotify.h>
+#include <sys/ioctl.h>
 #include <sys/random.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
@@ -48,6 +55,7 @@
 #include <sys/sysmacros.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <termios.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -55,7 +63,7 @@
 
 #define CACHE_SLOTS 256
 #define REQ_MAX 32768 /* must stay below the pipe capacity (64 KiB) */
-#define OUT_MAX 4096
+#define DONGLE_RESEND_MS 500 /* repeat a command the dongle has not confirmed */
 #define MAX_FS 16
 #define SCAN_BUDGET 256 /* folder entries scanned per event-loop turn */
 
@@ -70,6 +78,8 @@ static struct {
 	int timeout_s;
 	int cache_s;
 	bool recursive;
+	const char *dongle;     /* serial device of the dongle; NULL: no dongle */
+	const char *dongle_key; /* file with the dongle's public key */
 } cfg;
 
 static int fan_fd = -1;
@@ -79,6 +89,8 @@ static int n_marks;
 static pid_t self_pid;
 static pid_t approver_pid;  /* nonzero while an approver is running */
 static volatile sig_atomic_t stop;
+static char machine_id[64]; /* /etc/machine-id, read at startup */
+static struct fg_str host = { "?", 1 };
 
 /* ------------------------------------------------------------------ util */
 
@@ -366,26 +378,215 @@ static void drain_events(void)
 	}
 }
 
-/* ------------------------------------------------------------- approver */
-
+/* --------------------------------------------------------------- dongle */
 /*
- * DONGLE HOOK. Today the approver's exit status alone decides.
+ * The dongle is a serial device (USB CDC-ACM) that only this daemon opens;
+ * dongle/fanguard-dongle-core documents the protocol. The lines it sends are
+ * read by fg_dongle_feed() in src/dongle.zig, which also checks signatures.
  *
- * Later: the approver sends `req` to the dongle, the dongle shows op/path on
- * its own display, the user confirms on the device, and the dongle signs
- * `req` (which contains the nonce this daemon generated). The approver prints
- * the signature on stdout. Verify it here against the dongle's public key, so
- * that an approver that has been tampered with cannot forge approvals and an
- * old signature cannot be replayed (the nonce is fresh for every request).
+ * The device must not be on a path that is itself watched: this daemon
+ * would wait for its own approval when opening it.
  */
-static bool verify_approval(const char *req, size_t reqlen, const char *out, size_t outlen)
+
+static int dongle_fd = -1;
+static uint8_t dongle_pubkey[FG_PUBKEY_LEN];
+
+struct dongle_reply {
+	bool armed;         /* the dongle has the request, waiting for the button */
+	bool approved;      /* button pressed, signature verified */
+	bool denied;        /* the dongle gave up on the request */
+	bool bad_signature; /* signed by a key other than the expected one */
+	bool pubkey;        /* the dongle reported its public key */
+};
+
+static void dongle_close(void)
 {
-	(void)req;
-	(void)reqlen;
-	(void)out;
-	(void)outlen;
+	if (dongle_fd >= 0)
+		close(dongle_fd);
+	dongle_fd = -1;
+}
+
+/* Makes sure the dongle is open, reopening it if it was unplugged. */
+static bool dongle_ready(void)
+{
+	if (dongle_fd >= 0) {
+		struct pollfd p = { .fd = dongle_fd };
+		if (poll(&p, 1, 0) > 0 && (p.revents & (POLLHUP | POLLERR | POLLNVAL)))
+			dongle_close();
+	}
+	if (dongle_fd >= 0)
+		return true;
+
+	int fd = open(cfg.dongle, O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
+	if (fd < 0) {
+		logmsg("cannot open dongle %s: %s", esc(cfg.dongle), strerror(errno));
+		return false;
+	}
+	struct termios t;
+	if (tcgetattr(fd, &t) == 0) {
+		/* Raw bytes, no modem control, and nobody else may open it. */
+		cfmakeraw(&t);
+		t.c_cflag |= CLOCAL | CREAD;
+		if (tcsetattr(fd, TCSANOW, &t) < 0 || ioctl(fd, TIOCEXCL) < 0) {
+			logmsg("cannot set up dongle %s: %s", esc(cfg.dongle), strerror(errno));
+			close(fd);
+			return false;
+		}
+		tcflush(fd, TCIOFLUSH);
+	}
+	fg_dongle_reset();
+	dongle_fd = fd;
 	return true;
 }
+
+static void dongle_send(const char *cmd, size_t len)
+{
+	if (dongle_fd < 0)
+		return;
+	/* A command that does not go out whole is repeated or times out. */
+	if (write(dongle_fd, cmd, len) < 0 && errno != EAGAIN && errno != EINTR) {
+		logmsg("dongle: %s", strerror(errno));
+		dongle_close();
+	}
+}
+
+/* Reads what the dongle sent, once, and records in *r what it says about the
+ * request with `digest`. Signatures are checked against `pubkey`. */
+static void dongle_read(const uint8_t *digest, const uint8_t *pubkey, uint8_t *pubkey_out,
+			struct dongle_reply *r)
+{
+	char buf[512];
+	ssize_t n = read(dongle_fd, buf, sizeof buf);
+	if (n < 0 && (errno == EAGAIN || errno == EINTR))
+		return;
+	if (n <= 0) {
+		logmsg("dongle disconnected");
+		dongle_close();
+		return;
+	}
+	struct fg_str bytes = { buf, (size_t)n };
+	for (;;) {
+		switch (fg_dongle_feed(&bytes, digest, pubkey, pubkey_out)) {
+		case FG_DONGLE_NONE: return;
+		case FG_DONGLE_ARMED: r->armed = true; break;
+		case FG_DONGLE_APPROVED: r->approved = true; break;
+		case FG_DONGLE_DENIED: r->denied = true; break;
+		case FG_DONGLE_BAD_SIGNATURE: r->bad_signature = true; break;
+		case FG_DONGLE_PUBKEY: r->pubkey = true; break;
+		}
+	}
+}
+
+static bool dongle_answered(const struct dongle_reply *r)
+{
+	return r->approved || r->denied || r->bad_signature || r->pubkey;
+}
+
+/* Sends cmd, again every DONGLE_RESEND_MS until the dongle confirms it, and
+ * waits for an answer. Used before the marks exist, so nothing else needs
+ * serving meanwhile. False if no answer came in time. */
+static bool dongle_ask(const char *cmd, size_t len, const uint8_t *digest,
+		       const uint8_t *pubkey, uint8_t *pubkey_out, int64_t timeout_ms,
+		       struct dongle_reply *r)
+{
+	int64_t deadline = now_ms() + timeout_ms, resend_at = 0;
+	*r = (struct dongle_reply){ 0 };
+	while (!stop && dongle_fd >= 0) {
+		int64_t now = now_ms();
+		if (now >= deadline)
+			break;
+		if (!r->armed && now >= resend_at) {
+			dongle_send(cmd, len);
+			resend_at = now + DONGLE_RESEND_MS;
+		}
+		struct pollfd p = { .fd = dongle_fd, .events = POLLIN };
+		int64_t wait = deadline - now < DONGLE_RESEND_MS ? deadline - now : DONGLE_RESEND_MS;
+		if (poll(&p, 1, (int)wait) > 0)
+			dongle_read(digest, pubkey, pubkey_out, r);
+		if (dongle_answered(r))
+			return true;
+	}
+	return false;
+}
+
+static const char CANCEL_CMD[] = "FG1 CANCEL\n";
+
+/* --enroll: stores the public key of the dongle on cfg.dongle in
+ * cfg.dongle_key. A signature over a random challenge, which needs a button
+ * press, shows that the dongle holds the matching private key and that the
+ * button works. */
+static int enroll(void)
+{
+	static const char PUBKEY_CMD[] = "FG1 PUBKEY\n";
+	uint8_t pubkey[FG_PUBKEY_LEN], challenge[FG_DIGEST_LEN];
+	char cmd[16 + 2 * FG_DIGEST_LEN], hex[2 * FG_PUBKEY_LEN + 2];
+	struct dongle_reply r;
+
+	if (access(cfg.dongle_key, F_OK) == 0) {
+		fprintf(stderr, "fanguard: %s already exists; remove it to enroll another dongle\n",
+			cfg.dongle_key);
+		return 1;
+	}
+	if (!dongle_ready())
+		return 1;
+	if (!dongle_ask(PUBKEY_CMD, sizeof PUBKEY_CMD - 1, NULL, NULL, pubkey, 5000, &r)) {
+		fprintf(stderr, "fanguard: no answer from the dongle on %s\n", cfg.dongle);
+		return 1;
+	}
+	if (getrandom(challenge, sizeof challenge, 0) != (ssize_t)sizeof challenge)
+		return 1;
+	size_t len = fg_dongle_sign_cmd(challenge, cmd, sizeof cmd);
+	fprintf(stderr, "Press the button on the dongle to confirm (within %d seconds)...\n",
+		cfg.timeout_s);
+	bool answered = dongle_ask(cmd, len, challenge, pubkey, NULL,
+				   (int64_t)cfg.timeout_s * 1000, &r);
+	if (!r.approved) {
+		if (!answered)
+			dongle_send(CANCEL_CMD, sizeof CANCEL_CMD - 1);
+		fprintf(stderr, "fanguard: %s, nothing enrolled\n",
+			r.bad_signature ? "the dongle's signature does not match its key" :
+					  "the button was not pressed");
+		return 1;
+	}
+
+	size_t n = fg_hex((struct fg_str){ (const char *)pubkey, sizeof pubkey }, hex, sizeof hex - 1);
+	hex[n++] = '\n';
+	int fd = open(cfg.dongle_key, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+	if (fd < 0 || write(fd, hex, n) != (ssize_t)n || close(fd) < 0) {
+		fprintf(stderr, "fanguard: cannot write %s: %s\n", cfg.dongle_key, strerror(errno));
+		return 1;
+	}
+	fprintf(stderr, "Enrolled dongle key %.*s in %s\n", (int)n - 1, hex, cfg.dongle_key);
+	return 0;
+}
+
+/* Reads the enrolled public key. Whoever can replace this file can approve
+ * every request with a dongle of their own, so it has to be root's. */
+static void load_dongle_key(void)
+{
+	char buf[256];
+	struct stat st;
+	ssize_t n = -1;
+	int fd = open(cfg.dongle_key, O_RDONLY | O_CLOEXEC);
+	if (fd < 0 || fstat(fd, &st) < 0) {
+		fprintf(stderr, "fanguard: cannot read dongle key %s: %s (run --enroll first)\n",
+			cfg.dongle_key, strerror(errno));
+		exit(1);
+	}
+	if (!S_ISREG(st.st_mode) || st.st_uid != 0 || (st.st_mode & (S_IWGRP | S_IWOTH))) {
+		fprintf(stderr, "fanguard: dongle key %s must be a file owned by root "
+				"that only root can write\n", cfg.dongle_key);
+		exit(1);
+	}
+	n = read(fd, buf, sizeof buf);
+	close(fd);
+	if (n < 0 || !fg_parse_pubkey((struct fg_str){ buf, (size_t)n }, dongle_pubkey)) {
+		fprintf(stderr, "fanguard: %s does not hold a dongle public key\n", cfg.dongle_key);
+		exit(1);
+	}
+}
+
+/* ------------------------------------------------------------- approver */
 
 static void write_all(int fd, const char *p, size_t n)
 {
@@ -401,11 +602,11 @@ static void write_all(int fd, const char *p, size_t n)
 	}
 }
 
-static void exec_approver(int in_fd, int out_fd)
+static void exec_approver(int in_fd)
 {
-	setpgid(0, 0); /* own process group, so a timeout kills all of it */
+	setpgid(0, 0); /* own process group, so that all of it can be killed */
 	signal(SIGPIPE, SIG_DFL);
-	if (dup2(in_fd, STDIN_FILENO) < 0 || dup2(out_fd, STDOUT_FILENO) < 0)
+	if (dup2(in_fd, STDIN_FILENO) < 0)
 		_exit(127);
 	if (cfg.run_as) {
 		if (setgroups((size_t)cfg.ngroups, cfg.groups) < 0 ||
@@ -415,107 +616,130 @@ static void exec_approver(int in_fd, int out_fd)
 		setenv("USER", cfg.run_as, 1);
 		setenv("LOGNAME", cfg.run_as, 1);
 	}
+	/* Tells the approver what its exit status means. */
+	setenv("FANGUARD_APPROVAL", cfg.dongle ? "dongle" : "dialog", 1);
 	execl(cfg.approver, cfg.approver, (char *)NULL);
 	_exit(127);
 }
 
-static bool run_approver(const char *req, size_t reqlen)
+/* Gets the decision on a request: from the approver's exit status, or with
+ * --dongle from the dongle, while the approver shows the request. */
+static bool decide(const char *req, size_t reqlen)
 {
-	int in[2], out[2];
-	if (pipe2(in, O_CLOEXEC) < 0)
-		return false;
-	if (pipe2(out, O_CLOEXEC) < 0) {
-		close(in[0]);
-		close(in[1]);
-		return false;
+	uint8_t digest[FG_DIGEST_LEN];
+	char sign_cmd[16 + 2 * FG_DIGEST_LEN];
+	size_t sign_len = 0;
+	if (cfg.dongle) {
+		if (!dongle_ready()) {
+			logmsg("  -> DENIED (dongle not connected)");
+			return false;
+		}
+		fg_sha256((struct fg_str){ req, reqlen }, digest);
+		sign_len = fg_dongle_sign_cmd(digest, sign_cmd, sizeof sign_cmd);
 	}
 
-	pid_t pid = fork();
+	int in[2];
+	pid_t pid = -1;
+	if (pipe2(in, O_CLOEXEC) == 0 && (pid = fork()) < 0) {
+		close(in[0]);
+		close(in[1]);
+	}
 	if (pid < 0) {
-		logmsg("fork: %s", strerror(errno));
-		close(in[0]); close(in[1]); close(out[0]); close(out[1]);
+		logmsg("  -> DENIED (cannot start the approver: %s)", strerror(errno));
 		return false;
 	}
 	if (pid == 0)
-		exec_approver(in[0], out[1]);
+		exec_approver(in[0]);
 
 	approver_pid = pid;
 	close(in[0]);
-	close(out[1]);
 	write_all(in[1], req, reqlen);
 	close(in[1]);
-	fcntl(out[0], F_SETFL, O_NONBLOCK);
 
 	int pidfd = (int)syscall(SYS_pidfd_open, pid, 0); /* if < 0: poll every 100 ms */
-	int out_fd = out[0];
-	char outbuf[OUT_MAX];
-	size_t outlen = 0;
 	int status = 0;
-	bool exited = false;
-	int64_t deadline = now_ms() + (int64_t)cfg.timeout_s * 1000;
+	bool exited = false; /* the approver has exited and been reaped */
+	bool allow = false;
+	const char *why = NULL; /* set once the decision is made */
+	struct dongle_reply dongle = { 0 };
+	int64_t deadline = now_ms() + (int64_t)cfg.timeout_s * 1000, resend_at = 0;
 
 	/* While the user decides, keep reading fanotify events: the approver's
 	 * own accesses are allowed at once, all others are queued for later. */
-	while (!exited) {
-		int64_t left = deadline - now_ms();
-		if (left <= 0 || stop)
+	while (!why) {
+		int64_t now = now_ms(), left = deadline - now;
+		if (stop)
+			why = "interrupted";
+		else if (left <= 0)
+			why = cfg.dongle ? "the button was not pressed in time" : "approver timed out";
+		else if (cfg.dongle && dongle_fd < 0)
+			why = "dongle not connected";
+		if (why)
 			break;
+		if (cfg.dongle && !dongle.armed && now >= resend_at) {
+			dongle_send(sign_cmd, sign_len);
+			resend_at = now + DONGLE_RESEND_MS;
+		}
+
 		struct pollfd fds[4] = {
 			{ .fd = fan_fd, .events = POLLIN },
-			{ .fd = pidfd, .events = POLLIN },
-			{ .fd = out_fd, .events = POLLIN },
+			{ .fd = exited ? -1 : pidfd, .events = POLLIN },
 			{ .fd = notif_fd, .events = POLLIN },
+			{ .fd = dongle_fd, .events = POLLIN },
 		};
-		int wait = (pidfd >= 0 || left < 100) ? (int)left : 100;
+		int64_t wait = left;
+		if (!exited && pidfd < 0 && wait > 100)
+			wait = 100;
+		if (cfg.dongle && !dongle.armed && wait > DONGLE_RESEND_MS)
+			wait = DONGLE_RESEND_MS;
 		if (scan_pending())
 			wait = 0;
-		if (poll(fds, 4, wait) < 0 && errno != EINTR) {
+		if (poll(fds, 4, (int)wait) < 0 && errno != EINTR) {
 			logmsg("poll: %s", strerror(errno));
+			why = "internal error";
 			break;
 		}
-		if (fds[3].revents & POLLIN)
+		if (fds[2].revents & POLLIN)
 			drain_notifications();
 		if (fds[0].revents & POLLIN)
 			drain_events();
-		if (fds[2].revents & (POLLIN | POLLHUP)) {
-			char tmp[512];
-			ssize_t n = read(out_fd, tmp, sizeof tmp);
-			if (n > 0) {
-				size_t take = (size_t)n;
-				if (take > OUT_MAX - 1 - outlen)
-					take = OUT_MAX - 1 - outlen;
-				memcpy(outbuf + outlen, tmp, take);
-				outlen += take;
-			} else if (n == 0 || (errno != EAGAIN && errno != EINTR)) {
-				close(out_fd);
-				out_fd = -1;
+		scan_step(SCAN_BUDGET);
+
+		if (fds[3].revents) {
+			dongle_read(digest, dongle_pubkey, NULL, &dongle);
+			if (dongle.approved) {
+				allow = true;
+				why = "button pressed";
+			} else if (dongle.bad_signature) {
+				why = "signed by a dongle that is not the enrolled one";
+			} else if (dongle.denied) {
+				why = "the dongle gave up";
 			}
 		}
-		scan_step(SCAN_BUDGET);
-		if (waitpid(pid, &status, WNOHANG) == pid)
+		if (!exited && waitpid(pid, &status, WNOHANG) == pid) {
 			exited = true;
+			bool ok = WIFEXITED(status) && WEXITSTATUS(status) == 0;
+			if (!cfg.dongle) {
+				allow = ok;
+				why = ok ? "approver allowed" : "approver denied";
+			} else if (!ok && !why) {
+				/* Exit status 0 only means that the notice is gone. */
+				why = "approver denied";
+			}
+		}
 	}
 
+	if (cfg.dongle && !allow)
+		dongle_send(CANCEL_CMD, sizeof CANCEL_CMD - 1);
 	if (!exited) {
 		kill(-pid, SIGKILL);
 		waitpid(pid, &status, 0);
-		logmsg("approver %s, denying", stop ? "interrupted" : "timed out");
-	}
-	if (out_fd >= 0) { /* collect whatever is still in the pipe */
-		ssize_t n;
-		while (outlen < OUT_MAX - 1 &&
-		       (n = read(out_fd, outbuf + outlen, OUT_MAX - 1 - outlen)) > 0)
-			outlen += (size_t)n;
-		close(out_fd);
 	}
 	if (pidfd >= 0)
 		close(pidfd);
 	approver_pid = 0;
-	outbuf[outlen] = '\0';
-
-	if (!exited || !WIFEXITED(status) || WEXITSTATUS(status) != 0)
-		return false;
-	return verify_approval(req, reqlen, outbuf, outlen);
+	logmsg("  -> %s (%s)", allow ? "ALLOWED" : "DENIED", why);
+	return allow;
 }
 
 /* -------------------------------------------------------- one decision */
@@ -552,21 +776,30 @@ static void handle_event(const struct pending *ev)
 	const char *op = is_exec ? "exec" : "open";
 
 	unsigned char rnd[16];
-	if (getrandom(rnd, sizeof rnd, 0) != (ssize_t)sizeof rnd) {
+	struct statfs sfs;
+	uint64_t fsid = 0;
+	_Static_assert(sizeof sfs.f_fsid == sizeof fsid, "fsid_t is 64 bits");
+	if (getrandom(rnd, sizeof rnd, 0) != (ssize_t)sizeof rnd || fstatfs(ev->fd, &sfs) < 0) {
 		respond(ev->fd, false);
 		return;
 	}
+	memcpy(&fsid, &sfs.f_fsid, sizeof fsid);
 
 	const struct fg_request r = {
 		.nonce = { (const char *)rnd, sizeof rnd },
 		.time = time(NULL),
+		.host = host,
 		.op = cstr(op),
 		.path = path_s,
 		.comm = comm_s,
 		.exe = exe_s,
 		.dev_major = major(st.st_dev),
 		.dev_minor = minor(st.st_dev),
+		.fsid = fsid,
 		.ino = st.st_ino,
+		.size = st.st_size,
+		.ctime_s = st.st_ctim.tv_sec,
+		.ctime_ns = (uint32_t)st.st_ctim.tv_nsec,
 		.pid = ev->pid,
 		.ppid = parent_of(ev->pid),
 		.uid = euid_of(ev->pid),
@@ -582,9 +815,8 @@ static void handle_event(const struct pending *ev)
 	fg_escape(path_s, e_path, sizeof e_path);
 	fg_escape(exe_s, e_exe, sizeof e_exe);
 	logmsg("request: %s %s by pid %d (%s)", op, e_path, ev->pid, e_exe);
-	bool allow = run_approver(req, n);
+	bool allow = decide(req, n);
 	respond(ev->fd, allow);
-	logmsg("  -> %s", allow ? "ALLOWED" : "DENIED");
 
 	/* An exec raises FAN_OPEN_EXEC_PERM and then a plain FAN_OPEN_PERM for
 	 * the same file. Remember the answer long enough to prompt only once. */
@@ -920,6 +1152,8 @@ int fg_run(const struct fg_config *conf)
 	cfg.timeout_s = conf->timeout_s;
 	cfg.cache_s = conf->cache_s;
 	cfg.recursive = conf->recursive;
+	cfg.dongle = conf->dongle;
+	cfg.dongle_key = conf->dongle_key;
 	if (geteuid() != 0) {
 		fprintf(stderr, "fanguard: must run as root "
 				"(fanotify permission events need CAP_SYS_ADMIN)\n");
@@ -929,17 +1163,31 @@ int fg_run(const struct fg_config *conf)
 	/* Everything that may read files from disk happens before the marks
 	 * exist: this daemon must never open a watched file itself, because it
 	 * would then be blocked waiting for its own answer. */
-	check_approver();
+	if (!conf->enroll)
+		check_approver();
 	if (cfg.run_as)
 		resolve_user();
 	tzset();
 	self_pid = getpid();
+	ssize_t id_len = read_small("/etc/machine-id", machine_id, sizeof machine_id);
+	while (id_len > 0 && (unsigned char)machine_id[id_len - 1] <= ' ')
+		id_len--;
+	if (id_len > 0)
+		host = (struct fg_str){ machine_id, (size_t)id_len };
 
 	struct sigaction sa = { .sa_handler = on_signal }; /* no SA_RESTART */
 	sigemptyset(&sa.sa_mask);
 	sigaction(SIGINT, &sa, NULL);
 	sigaction(SIGTERM, &sa, NULL);
 	signal(SIGPIPE, SIG_IGN);
+
+	if (conf->enroll)
+		return enroll();
+	if (cfg.dongle) {
+		load_dongle_key();
+		if (!dongle_ready())
+			logmsg("warning: every request is denied until the dongle is connected");
+	}
 
 	/* FAN_UNLIMITED_QUEUE matters: when the queue overflows, the kernel
 	 * drops permission events, and a dropped event means the access is
@@ -982,8 +1230,9 @@ int fg_run(const struct fg_config *conf)
 		logmsg("nothing to watch, exiting");
 		return 1;
 	}
-	logmsg("fanguard: %d mark(s) active, approver %s%s%s", n_marks, cfg.approver,
-	       cfg.run_as ? " running as " : "", cfg.run_as ? cfg.run_as : "");
+	logmsg("fanguard: %d mark(s) active, approver %s%s%s%s", n_marks, cfg.approver,
+	       cfg.run_as ? " running as " : "", cfg.run_as ? cfg.run_as : "",
+	       cfg.dongle ? ", approval by dongle" : "");
 
 	while (!stop) {
 		struct pending ev;
@@ -1014,6 +1263,7 @@ int fg_run(const struct fg_config *conf)
 	while (pq_pop(&ev))
 		respond(ev.fd, false);
 	close(fan_fd);
+	dongle_close();
 	logmsg("fanguard: stopped");
 	return 0;
 }

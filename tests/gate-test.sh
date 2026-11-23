@@ -23,7 +23,7 @@
 #   RUN apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install \
 #       -y -qq --no-install-recommends virtme-ng linux-image-$(dpkg --print-architecture) \
 #       qemu-system-arm qemu-system-x86 busybox-static udev kmod \
-#       procps util-linux passwd
+#       procps util-linux passwd socat
 #   EOF
 #   docker build -t fanguard-vm -f Dockerfile.test .
 #   docker run --rm --privileged -v "$PWD":/src:ro fanguard-vm sh -c '
@@ -31,6 +31,8 @@
 #     vng --run /boot/vmlinuz-* --disable-kvm --rw --user root --exec "
 #       mount -t tmpfs tmpfs /home &&
 #       FANGUARD=/src/zig-out/bin/dabao-fanguard sh /src/tests/gate-test.sh"'
+#
+# tests/dongle-test.sh runs the same way (socat is for that one).
 #
 # The test approver allows root (so the test can set things up) and denies
 # everyone else. Every check reads the file as root first, which must show

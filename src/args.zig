@@ -6,6 +6,7 @@ const c = @import("fanguard_h");
 
 pub const usage =
     \\usage: fanguard [options] PATH...
+    \\       fanguard --dongle DEV [--dongle-key FILE] --enroll
     \\
     \\Ask for approval whenever a watched file is opened or executed.
     \\A directory PATH covers the files directly inside it, including
@@ -13,6 +14,11 @@ pub const usage =
     \\hard-linked or moved elsewhere, until it is deleted or fanguard
     \\stops. Files linked or moved in are followed a moment after they
     \\arrive, and only with Linux 5.9+ and CAP_DAC_READ_SEARCH.
+    \\
+    \\Without --dongle, the approval program decides: exit status 0 allows.
+    \\With --dongle, only a press of the dongle's button allows; the
+    \\approval program shows what is asked for and can only deny (exit
+    \\status other than 0).
     \\
     \\  -a, --approver PROG  approval program (absolute path)
     \\                       default:
@@ -23,6 +29,14 @@ pub const usage =
     \\                       for SEC seconds (default 5, 0 = off)
     \\  -r, --recursive      also watch every subdirectory, including
     \\                       ones added later
+    \\  -d, --dongle DEV     serial device of the fanguard dongle, e.g.
+    \\                       /dev/serial/by-id/usb-Baochip_...
+    \\  -k, --dongle-key FILE  the dongle's public key (absolute path)
+    \\                       default:
+++ " " ++ c.DEFAULT_DONGLE_KEY ++ "\n" ++
+    \\      --enroll         read the public key from the dongle, confirm it
+    \\                       with a button press, write it to the key file
+    \\                       and exit
     \\  -h, --help           show this help
     \\
 ;
@@ -33,6 +47,9 @@ pub const Options = struct {
     timeout_s: i32 = 30,
     cache_s: i32 = 5,
     recursive: bool = false,
+    dongle: ?[:0]const u8 = null,
+    dongle_key: ?[:0]const u8 = null,
+    enroll: bool = false,
     paths: std.ArrayList([*:0]const u8) = .empty,
 };
 
@@ -43,7 +60,7 @@ pub const Result = union(enum) {
     invalid: []const u8,
 };
 
-const Opt = enum { approver, user, timeout, cache, recursive, help };
+const Opt = enum { approver, user, timeout, cache, recursive, dongle, @"dongle-key", enroll, help };
 
 fn shortOpt(ch: u8) ?Opt {
     return switch (ch) {
@@ -52,6 +69,8 @@ fn shortOpt(ch: u8) ?Opt {
         't' => .timeout,
         'c' => .cache,
         'r' => .recursive,
+        'd' => .dongle,
+        'k' => .@"dongle-key",
         'h' => .help,
         else => null,
     };
@@ -59,9 +78,20 @@ fn shortOpt(ch: u8) ?Opt {
 
 fn takesValue(opt: Opt) bool {
     return switch (opt) {
-        .approver, .user, .timeout, .cache => true,
-        .recursive, .help => false,
+        .approver, .user, .timeout, .cache, .dongle, .@"dongle-key" => true,
+        .recursive, .enroll, .help => false,
     };
+}
+
+/// Applies an option that takes no value; true if it asks for the help text.
+fn flag(o: *Options, opt: Opt) bool {
+    switch (opt) {
+        .help => return true,
+        .recursive => o.recursive = true,
+        .enroll => o.enroll = true,
+        .approver, .user, .timeout, .cache, .dongle, .@"dongle-key" => unreachable,
+    }
+    return false;
 }
 
 /// Parses `args` (without the program name) into `o`. Options and paths may
@@ -93,8 +123,7 @@ pub fn parse(
                 return invalid(msg, "unknown option {s}", .{arg});
             if (!takesValue(opt)) {
                 if (eq != null) return invalid(msg, "option --{t} takes no value", .{opt});
-                if (opt == .help) return .help;
-                o.recursive = true;
+                if (flag(o, opt)) return .help;
                 continue;
             }
             const value: [:0]const u8 = if (eq) |e| body[e + 1 ..] else blk: {
@@ -112,8 +141,7 @@ pub fn parse(
             const opt = shortOpt(arg[k]) orelse
                 return invalid(msg, "unknown option -{c}", .{arg[k]});
             if (!takesValue(opt)) {
-                if (opt == .help) return .help;
-                o.recursive = true;
+                if (flag(o, opt)) return .help;
                 continue;
             }
             const value: [:0]const u8 = if (k + 1 < arg.len) arg[k + 1 ..] else blk: {
@@ -126,9 +154,19 @@ pub fn parse(
         }
     }
 
-    if (o.paths.items.len == 0) return invalid(msg, "no PATH given", .{});
     if (o.approver.len == 0 or o.approver[0] != '/')
         return invalid(msg, "approver path must be absolute: {s}", .{o.approver});
+    if (o.dongle_key) |key| {
+        if (o.dongle == null) return invalid(msg, "--dongle-key needs --dongle", .{});
+        if (key.len == 0 or key[0] != '/')
+            return invalid(msg, "dongle key path must be absolute: {s}", .{key});
+    }
+    if (o.enroll) {
+        if (o.dongle == null) return invalid(msg, "--enroll needs --dongle", .{});
+        if (o.paths.items.len != 0) return invalid(msg, "--enroll takes no PATH", .{});
+        return .run;
+    }
+    if (o.paths.items.len == 0) return invalid(msg, "no PATH given", .{});
     return .run;
 }
 
@@ -140,7 +178,9 @@ fn apply(o: *Options, opt: Opt, value: [:0]const u8, msg: []u8) std.mem.Allocato
             return invalid(msg, "--timeout needs a whole number of seconds >= 1, not '{s}'", .{value}),
         .cache => o.cache_s = seconds(value, 0) orelse
             return invalid(msg, "--cache needs a whole number of seconds >= 0, not '{s}'", .{value}),
-        .recursive, .help => unreachable,
+        .dongle => o.dongle = value,
+        .@"dongle-key" => o.dongle_key = value,
+        .recursive, .enroll, .help => unreachable,
     }
     return null;
 }
@@ -222,4 +262,30 @@ test "-- ends options and -h asks for help" {
     var h: Options = .{};
     defer h.paths.deinit(testing.allocator);
     try testing.expectEqual(Result.help, try parseTest(&h, &.{ "/a", "-rh" }));
+}
+
+test "dongle options" {
+    var o: Options = .{};
+    defer o.paths.deinit(testing.allocator);
+    try testing.expectEqual(Result.run, try parseTest(&o, &.{ "-d", "/dev/ttyACM0", "--dongle-key=/etc/k", "/a" }));
+    try testing.expectEqualStrings("/dev/ttyACM0", o.dongle.?);
+    try testing.expectEqualStrings("/etc/k", o.dongle_key.?);
+    try testing.expect(!o.enroll);
+
+    var e: Options = .{};
+    defer e.paths.deinit(testing.allocator);
+    try testing.expectEqual(Result.run, try parseTest(&e, &.{ "--enroll", "--dongle", "/dev/ttyACM0" }));
+    try testing.expect(e.enroll and e.dongle_key == null);
+
+    for ([_][]const [*:0]const u8{
+        &.{ "--enroll", "/a" },
+        &.{ "--enroll", "-d", "/dev/ttyACM0", "/a" },
+        &.{ "-k", "/etc/k", "/a" },
+        &.{ "-d", "/dev/ttyACM0", "-k", "relative.pub", "/a" },
+        &.{ "-d", "/dev/ttyACM0" },
+    }) |args| {
+        var bad: Options = .{};
+        defer bad.paths.deinit(testing.allocator);
+        try testing.expect(try parseTest(&bad, args) == .invalid);
+    }
 }

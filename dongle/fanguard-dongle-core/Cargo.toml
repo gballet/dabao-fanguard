@@ -1,0 +1,9 @@
+[package]
+name = "fanguard-dongle-core"
+version = "0.1.0"
+edition = "2021"
+description = "fanguard dongle: protocol, button logic and signing, without hardware"
+
+[dependencies]
+# Same version as xous-core's Cargo.lock; no default features, so no other crates.
+ed25519-compact = { version = "1", default-features = false }
