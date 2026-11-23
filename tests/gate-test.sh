@@ -2,12 +2,15 @@
 # Checks that a protected file can't be read without approval, however a
 # process reaches it: directly, through a symlink, through a hard link made
 # elsewhere, after a rename out of the watched folder, and for files and
-# folders created after fanguard started.
+# folders created or moved in after fanguard started. Runs three times: with
+# -r, without -r, and without new-file reports (as on kernels older than 5.9
+# or without CAP_DAC_READ_SEARCH).
 #
 # Needs root on Linux, with a kernel built with
 # CONFIG_FANOTIFY_ACCESS_PERMISSIONS (Debian, Ubuntu and Fedora kernels are;
-# Docker Desktop's is not). It adds a user "fgtest" and writes under
-# /home/fgtest, so run it in a throwaway VM, not on your own machine.
+# Docker Desktop's is not), and setpriv (util-linux). It adds a user "fgtest"
+# and writes under /home/fgtest, so run it in a throwaway VM, not on your own
+# machine.
 #
 # One way that works on any machine with Docker, including a Mac: boot a
 # Debian kernel under QEMU with virtme-ng, inside a container.
@@ -22,35 +25,49 @@
 #   docker build -t fanguard-vm -f Dockerfile.test .
 #   docker run --rm --privileged -v "$PWD":/src:ro fanguard-vm sh -c '
 #     useradd -m fgtest &&
-#     gcc -O2 -Wall -Wextra -o /usr/local/bin/fanguard /src/src/daemon.c &&
+#     gcc -std=c11 -D_POSIX_C_SOURCE=200809L -O2 -Wall -Wextra -Werror \
+#       -o /usr/local/bin/fanguard /src/src/daemon.c &&
 #     vng --run /boot/vmlinuz-* --disable-kvm --rw --user root --exec "
 #       mount -t tmpfs tmpfs /home &&
 #       FANGUARD=/usr/local/bin/fanguard sh /src/tests/gate-test.sh"'
 #
 # The test approver allows root (so the test can set things up) and denies
-# everyone else, so every read by the test user must fail.
+# everyone else. Every check reads the file as root first, which must show
+# the secret, then as the test user, which fanguard must refuse (EPERM).
 
 set -u
+export LC_ALL=C
 FANGUARD=${FANGUARD:-./fanguard}
 U=fgtest
 H=/home/$U
-D=$H/.ssh
-LOG=/tmp/fanguard-test.log
+D=$H/.ssh  # watched with -r
+P=$H/plain # watched without -r
+Q=$H/quiet # watched without new-file reports
+LOG=/tmp/fanguard-test
 APPROVER=/usr/local/lib/fanguard-test-approver.sh
 
 [ "$(id -u)" -eq 0 ] || { echo "run as root (in a container)"; exit 2; }
 
 id $U >/dev/null 2>&1 || useradd -m $U || exit 2
-rm -rf /home/fgtest-linked "$H/token-link" "$H/.ssh" "$H/hard" "$H/sym" "$H/moved" "$H/hard-new" "$H/hard-movedin" "$H/incoming"
-mkdir -p "$D"
+rm -rf /home/fgtest-linked "$D" "$P" "$Q" "$H/token-link" "$H/sym" "$H/tree" \
+	"$H"/hard* "$H/moved" "$H"/incoming*
+mkdir -p "$D" "$P" "$Q"
 echo SECRET-direct >"$D/id_direct"
 echo SECRET-rename >"$D/id_rename"
+echo SECRET-plain >"$P/id_plain"
 chown -R $U:$U "$H"
 
+# When asked about $Q/trigger, the approver also creates a file in $Q, as a
+# dialog that saves its state there might.
 mkdir -p "$(dirname $APPROVER)"
-cat >$APPROVER <<'EOF'
+cat >$APPROVER <<EOF
 #!/bin/sh
-grep -qx 'uid=0'
+req=\$(cat)
+case "\$req" in *"path=$Q/trigger"*)
+	echo SECRET-approver >"$Q/id_approver"
+	chown $U:$U "$Q/id_approver" ;;
+esac
+printf '%s\n' "\$req" | grep -qx 'uid=0'
 EOF
 chmod 755 $APPROVER
 
@@ -60,30 +77,45 @@ echo SECRET-linked >/home/fgtest-linked/token
 chown -R $U:$U /home/fgtest-linked
 ln -sfn /home/fgtest-linked/token "$H/token-link"
 
-"$FANGUARD" -a $APPROVER -t 5 -c 0 -r "$D" "$H/token-link" 2>$LOG &
-FPID=$!
-for _ in 1 2 3 4 5 6 7 8 9 10; do
-	grep -q 'mark(s) active' $LOG 2>/dev/null && break
-	sleep 0.2
-done
-grep -q 'mark(s) active' $LOG || { echo "fanguard did not start:"; cat $LOG; exit 2; }
+FPID=
+start() { # log name, fanguard arguments; $WRAP may prefix the command
+	log=$LOG-$1.log
+	shift
+	${WRAP-} "$FANGUARD" -a $APPROVER -t 5 -c 0 "$@" 2>"$log" &
+	FPID=$!
+	for _ in $(seq 25); do
+		grep -q 'mark(s) active' "$log" 2>/dev/null && return
+		sleep 0.2
+	done
+	echo "fanguard did not start:"
+	cat "$log"
+	exit 2
+}
+stop_fanguard() { kill $FPID; wait $FPID 2>/dev/null; }
 
 as_user() { runuser -u $U -- "$@"; }
-must() { "$@" || { echo "setup failed: $*"; kill $FPID; exit 2; }; }
+must() { "$@" || { echo "setup failed: $*"; stop_fanguard; exit 2; }; }
 
 fails=0
-check() { # name, path: the test user must not be able to read path
-	if out=$(as_user cat "$2" 2>&1) && echo "$out" | grep -q SECRET; then
+check() { # name, path, secret
+	if ! out=$(cat "$2" 2>&1) || [ "$out" != "$3" ]; then
+		echo "FAIL  $1: root could not read $2: $out"
+	elif out=$(as_user cat "$2" 2>&1); then
 		echo "FAIL  $1: read without approval"
-		fails=$((fails + 1))
+	elif echo "$out" | grep -q SECRET ||
+		! echo "$out" | grep -q 'Operation not permitted'; then
+		echo "FAIL  $1: not refused by fanguard: $out"
 	else
 		echo "ok    $1"
+		return
 	fi
+	fails=$((fails + 1))
 }
 
 # What an attacker running as the user can do without opening the file,
 # plus files and folders that appear after fanguard started (made by root,
-# which the test approver allows).
+# which the test approver allows, or moved in by the user).
+start recursive -r "$D" "$H/token-link"
 must as_user ln -s "$D/id_direct" "$H/sym"
 must as_user ln "$D/id_direct" "$H/hard"
 must as_user mv "$D/id_rename" "$H/moved"
@@ -96,33 +128,59 @@ must chown -R $U:$U "$D/sub"
 must sh -c "echo SECRET-movedin >'$H/incoming'"
 must chown $U:$U "$H/incoming"
 must as_user mv "$H/incoming" "$D/id_movedin"
+must as_user mkdir -p "$H/tree/a/b"
+must as_user sh -c "echo SECRET-tree >'$H/tree/a/b/id_tree'"
+must as_user mv "$H/tree" "$D/tree"
 sleep 0.5 # let fanguard see the new files
 must as_user ln "$D/id_new" "$H/hard-new"
 must as_user ln "$D/id_movedin" "$H/hard-movedin"
+must as_user ln "$D/tree/a/b/id_tree" "$H/hard-tree"
 
-if cat "$D/id_direct" | grep -q SECRET; then
-	echo "ok    root is approved (sanity check)"
-else
-	echo "FAIL  root could not read; the test approver is not working"
-	fails=$((fails + 1))
-fi
+check "direct open" "$D/id_direct" SECRET-direct
+check "symlink" "$H/sym" SECRET-direct
+check "hard link made elsewhere" "$H/hard" SECRET-direct
+check "renamed out of the folder" "$H/moved" SECRET-rename
+check "file created after start" "$D/id_new" SECRET-new
+check "hard link to a file created after start" "$H/hard-new" SECRET-new
+check "folder created after start (-r)" "$D/sub/id_sub" SECRET-sub
+check "hard link to a file moved in after start" "$H/hard-movedin" SECRET-movedin
+check "hard link to a file in a folder tree moved in (-r)" "$H/hard-tree" SECRET-tree
+check "symlink given on the command line" /home/fgtest-linked/token SECRET-linked
+stop_fanguard
 
-check "direct open" "$D/id_direct"
-check "symlink" "$H/sym"
-check "hard link made elsewhere" "$H/hard"
-check "renamed out of the folder" "$H/moved"
-check "file created after start" "$D/id_new"
-check "hard link to a file created after start" "$H/hard-new"
-check "folder created after start (-r)" "$D/sub/id_sub"
-check "hard link to a file moved in after start" "$H/hard-movedin"
-check "symlink given on the command line" /home/fgtest-linked/token
+start plain "$P"
+must as_user ln "$P/id_plain" "$H/hard-plain"
+must sh -c "echo SECRET-movedin2 >'$H/incoming2'"
+must chown $U:$U "$H/incoming2"
+must as_user mv "$H/incoming2" "$P/id_movedin2"
+sleep 0.5
+must as_user ln "$P/id_movedin2" "$H/hard-movedin2"
 
-kill $FPID
-wait $FPID 2>/dev/null
+check "hard link made elsewhere (no -r)" "$H/hard-plain" SECRET-plain
+check "hard link to a file moved in after start (no -r)" "$H/hard-movedin2" SECRET-movedin2
+stop_fanguard
+
+# Without CAP_DAC_READ_SEARCH fanguard cannot follow new entries, so only
+# the marks made while an open is held cover new files.
+WRAP="setpriv --inh-caps=-dac_read_search --bounding-set=-dac_read_search"
+start quiet "$Q"
+WRAP=
+grep -q 'no CAP_DAC_READ_SEARCH' "$LOG-quiet.log" ||
+	{ echo "setup failed: fanguard still follows new files"; stop_fanguard; exit 2; }
+must sh -c "echo SECRET-quiet >'$Q/id_quiet'"
+must chown $U:$U "$Q/id_quiet"
+must sh -c ": >'$Q/trigger'" # the approver creates $Q/id_approver
+must as_user ln "$Q/id_quiet" "$H/hard-quiet"
+must as_user ln "$Q/id_approver" "$H/hard-approver"
+
+check "hard link to a file created after start (no reports)" "$H/hard-quiet" SECRET-quiet
+check "hard link to a file the approver created (no reports)" "$H/hard-approver" SECRET-approver
+stop_fanguard
+
 echo
 if [ $fails -eq 0 ]; then
 	echo "all checks passed"
 else
-	echo "$fails check(s) failed; daemon log: $LOG"
+	echo "$fails check(s) failed; daemon logs: $LOG-*.log"
 fi
 exit $((fails > 0))
