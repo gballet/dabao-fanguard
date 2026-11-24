@@ -290,7 +290,8 @@ static bool pq_pop(struct pending *out)
 
 /* ------------------------------------------------------- decision cache */
 /* Short-lived per-(pid, inode) memory so a program that opens the same file
- * several times in a row does not produce a burst of prompts. */
+ * several times in a row does not produce a burst of prompts. With a dongle
+ * only denials are remembered: every access needs a press of its own. */
 
 struct cache_ent {
 	pid_t pid;
@@ -330,6 +331,66 @@ static void cache_put(pid_t pid, dev_t dev, ino_t ino, bool allow, int ttl_s)
 	*slot = (struct cache_ent){ pid, dev, ino, allow, t + (int64_t)ttl_s * 1000 };
 }
 
+/* ------------------------------------------------------ exec follow-ups */
+/*
+ * One exec is several opens of the same file by the same process: the kernel
+ * raises FAN_OPEN_EXEC_PERM and then, from that same open, a plain
+ * FAN_OPEN_PERM; a script is then opened once more, by its interpreter. So
+ * an allowed exec covers the next EXEC_FOLLOW_UPS opens of that file by that
+ * process, each once and only for a moment. Anything else asks again:
+ * another process, another file, another exec.
+ */
+#define EXEC_FOLLOW_UPS 2
+#define EXEC_FOLLOW_MS 2000
+#define EXEC_GRANTS 8
+
+struct exec_grant {
+	pid_t pid;
+	dev_t dev;
+	ino_t ino;
+	int left; /* follow-up opens not used yet */
+	int64_t expires;
+};
+
+static struct exec_grant exec_grants[EXEC_GRANTS];
+
+static void exec_grant_put(pid_t pid, dev_t dev, ino_t ino)
+{
+	int64_t t = now_ms();
+	struct exec_grant *slot = &exec_grants[0];
+	for (size_t i = 0; i < EXEC_GRANTS; i++) {
+		struct exec_grant *g = &exec_grants[i];
+		if (g->left == 0 || g->expires <= t) {
+			slot = g;
+			break;
+		}
+		if (g->expires < slot->expires)
+			slot = g;
+	}
+	*slot = (struct exec_grant){ pid, dev, ino, EXEC_FOLLOW_UPS, t + EXEC_FOLLOW_MS };
+}
+
+/* Uses up one follow-up open, if the process has one left for the file fd. */
+static bool exec_grant_take(pid_t pid, int fd)
+{
+	int64_t t = now_ms();
+	struct stat st;
+	bool have_st = false;
+	for (size_t i = 0; i < EXEC_GRANTS; i++) {
+		struct exec_grant *g = &exec_grants[i];
+		if (g->left == 0 || g->expires <= t || g->pid != pid)
+			continue;
+		if (!have_st && fstat(fd, &st) < 0)
+			return false;
+		have_st = true;
+		if (g->dev == st.st_dev && g->ino == st.st_ino) {
+			g->left--;
+			return true;
+		}
+	}
+	return false;
+}
+
 /* -------------------------------------------------------- reading events */
 
 static void drain_events(void)
@@ -362,14 +423,32 @@ static void drain_events(void)
 				close(m->fd);
 				continue;
 			}
-			/* The running approver (the dialog, later the dongle helper)
-			 * and everything it spawns are allowed at once. Otherwise a
-			 * dialog that touches a protected file would wait on itself
-			 * until the timeout. */
-			if (m->pid == self_pid ||
-			    (approver_pid > 0 && is_descendant_of(m->pid, approver_pid))) {
+			if (m->pid == self_pid) {
 				struct stat st;
 				stat_and_mark(m->fd, &st);
+				respond(m->fd, true);
+				continue;
+			}
+			/* The running approver and everything it spawns are
+			 * answered at once: they would otherwise wait on the very
+			 * request they are showing, until the timeout. Without a
+			 * dongle the approver decides anyway, so it is allowed.
+			 * With a dongle it must not get at a watched file without
+			 * a press, like anyone else, so it is denied. */
+			if (approver_pid > 0 && is_descendant_of(m->pid, approver_pid)) {
+				struct stat st;
+				stat_and_mark(m->fd, &st);
+				if (cfg.dongle)
+					logmsg("denied: the approver (pid %d) tried to open "
+					       "a watched file", m->pid);
+				respond(m->fd, !cfg.dongle);
+				continue;
+			}
+			bool is_exec = false;
+#ifdef FAN_OPEN_EXEC_PERM
+			is_exec = m->mask & FAN_OPEN_EXEC_PERM;
+#endif
+			if (!is_exec && exec_grant_take(m->pid, m->fd)) {
 				respond(m->fd, true);
 				continue;
 			}
@@ -384,8 +463,9 @@ static void drain_events(void)
  * dongle/fanguard-dongle-core documents the protocol. The lines it sends are
  * read by fg_dongle_feed() in src/dongle.zig, which also checks signatures.
  *
- * The device must not be on a path that is itself watched: this daemon
- * would wait for its own approval when opening it.
+ * Neither the device nor the approver may be on a path that is itself
+ * watched: this daemon would wait for its own approval when opening the
+ * device, and the approver is denied every watched file, itself included.
  */
 
 static int dongle_fd = -1;
@@ -665,7 +745,7 @@ static bool decide(const char *req, size_t reqlen)
 	int64_t deadline = now_ms() + (int64_t)cfg.timeout_s * 1000, resend_at = 0;
 
 	/* While the user decides, keep reading fanotify events: the approver's
-	 * own accesses are allowed at once, all others are queued for later. */
+	 * own accesses are answered at once, all others are queued for later. */
 	while (!why) {
 		int64_t now = now_ms(), left = deadline - now;
 		if (stop)
@@ -705,7 +785,20 @@ static bool decide(const char *req, size_t reqlen)
 			drain_events();
 		scan_step(SCAN_BUDGET);
 
-		if (fds[3].revents) {
+		if (!exited && waitpid(pid, &status, WNOHANG) == pid) {
+			exited = true;
+			bool ok = WIFEXITED(status) && WEXITSTATUS(status) == 0;
+			if (!cfg.dongle) {
+				allow = ok;
+				why = ok ? "approver allowed" : "approver denied";
+			} else if (!ok) {
+				/* Exit status 0 only means that the notice is gone. */
+				why = "approver denied";
+			}
+		}
+		/* After the approver, so that its denial stands even if a
+		 * signature arrived at the same moment. */
+		if (!why && fds[3].revents) {
 			dongle_read(digest, dongle_pubkey, NULL, &dongle);
 			if (dongle.approved) {
 				allow = true;
@@ -714,17 +807,6 @@ static bool decide(const char *req, size_t reqlen)
 				why = "signed by a dongle that is not the enrolled one";
 			} else if (dongle.denied) {
 				why = "the dongle gave up";
-			}
-		}
-		if (!exited && waitpid(pid, &status, WNOHANG) == pid) {
-			exited = true;
-			bool ok = WIFEXITED(status) && WEXITSTATUS(status) == 0;
-			if (!cfg.dongle) {
-				allow = ok;
-				why = ok ? "approver allowed" : "approver denied";
-			} else if (!ok && !why) {
-				/* Exit status 0 only means that the notice is gone. */
-				why = "approver denied";
 			}
 		}
 	}
@@ -818,12 +900,10 @@ static void handle_event(const struct pending *ev)
 	bool allow = decide(req, n);
 	respond(ev->fd, allow);
 
-	/* An exec raises FAN_OPEN_EXEC_PERM and then a plain FAN_OPEN_PERM for
-	 * the same file. Remember the answer long enough to prompt only once. */
-	int ttl = cfg.cache_s;
-	if (is_exec && ttl < 2)
-		ttl = 2;
-	cache_put(ev->pid, st.st_dev, st.st_ino, allow, ttl);
+	if (!allow || !cfg.dongle)
+		cache_put(ev->pid, st.st_dev, st.st_ino, allow, cfg.cache_s);
+	if (allow && is_exec)
+		exec_grant_put(ev->pid, st.st_dev, st.st_ino);
 }
 
 /* ----------------------------------------------------------- marking */

@@ -26,7 +26,8 @@ pub const usage =
     \\  -u, --user USER      run the approver as USER (needed for a GUI dialog)
     \\  -t, --timeout SEC    deny if no answer within SEC seconds (default 30)
     \\  -c, --cache SEC      reuse a decision for the same process+file
-    \\                       for SEC seconds (default 5, 0 = off)
+    \\                       for SEC seconds (default 5, 0 = off); with
+    \\                       --dongle only denials are reused
     \\  -r, --recursive      also watch every subdirectory, including
     \\                       ones added later
     \\  -d, --dongle DEV     serial device of the fanguard dongle, e.g.

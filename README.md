@@ -42,29 +42,70 @@ itself. The daemon allows the access only if the signature verifies under the
 enrolled public key. The dialog still appears, to say what is being asked,
 but it can only deny.
 
-**Build the firmware.** Rust runs only inside a container, with the network
-off while compiling; the base image, xous-core, the Xous standard library
-and every crate are pinned (`dongle/Containerfile`):
+### 1. Build the firmware
+
+Rust runs only inside a container, with the network off while compiling; the
+base image, xous-core, the Xous standard library and every crate are pinned
+(`dongle/Containerfile`). It needs podman (or docker, with
+`CONTAINER=docker`):
 
 ```sh
-dongle/build.sh        # needs podman; writes dongle/out/
+dongle/build.sh
 ```
 
-**Flash it.** Hold PROG (the button next to the USB connector) while plugging
-the board in, then:
+This writes `loader.uf2`, `xous.uf2` and `apps.uf2` (the Xous loader, the
+kernel with its services, and the dongle app), their checksums, and the
+dongle simulator used by the tests to `dongle/out/`.
 
-```sh
-dongle/flash.sh        # copies loader.uf2, xous.uf2 and apps.uf2
-```
+### 2. Flash the board
 
-and press PROG once more. The firmware is signed with Xous's public developer
-key, which puts the chip in developer mode.
+Before the first time: the images are signed with Xous's public developer
+key. A chip that runs such an image switches to developer mode and erases its
+factory secrets, and it cannot be switched back. That is how a Dabao is meant
+to be developed for, but it is a one-way step.
 
-**Wire the button.** A push button between PB1 (header pin 29) and GND (header
-pin 28, right next to it). Without a button, touch the two pins together with
-a paperclip: that is a press.
+1. Put the board in its bootloader: hold PROG (the button nearest the USB
+   connector; the other one is RESET) while plugging the board into the
+   computer, then let go. A USB drive labelled `BAOCHIP` appears. A new Dabao
+   waits in the bootloader each time it is plugged in, so the drive may
+   appear without holding PROG.
+2. Copy the firmware:
 
-**Set up the host**, once:
+   ```sh
+   dongle/flash.sh
+   ```
+
+   It checks the files against `SHA256SUMS`, waits for the `BAOCHIP` drive,
+   mounts it if the desktop has not (that needs `udisksctl`), copies the
+   three files and unmounts the drive. By hand, the same is: copy
+   `dongle/out/*.uf2` onto the drive, then unmount it (or run `sync`) before
+   going on, so that nothing is still being written.
+3. Press PROG once. The drive disappears and the firmware starts.
+4. Check that the dongle is there:
+
+   ```sh
+   ls /dev/serial/by-id/usb-Baochip_Dabao_*
+   ```
+
+   (`lsusb` shows it as `1d50:6197`.) The key is generated on the first
+   start; flashing again keeps it.
+
+All three files are needed the first time, and whenever `XOUS_REV` in
+`dongle/Containerfile` changes; they must come from the same build. If the
+dongle does not show up, the firmware's log is on the board's serial pins
+(PB14 sends, PB13 receives; 3.3 V, 1000000 baud). To go back to the stock
+firmware, flash the images from
+<https://ci.betrusted.io/releases/latest/baochip/> the same way.
+
+### 3. Wire the button
+
+A push button between PB1 (header pin 29) and GND (header pin 28, right next
+to it). Without a button, touch the two pins together with a paperclip: that
+is a press.
+
+### 4. Set up the host
+
+Once:
 
 ```sh
 sudo install -m 644 dongle/70-fanguard-dongle.rules /etc/udev/rules.d/
@@ -73,23 +114,30 @@ sudo mkdir -p /etc/fanguard
 sudo zig-out/bin/dabao-fanguard --dongle /dev/fanguard-dongle --enroll
 ```
 
-`--enroll` asks for a button press and stores the dongle's public key in
+The udev rule makes the dongle's serial port root-only, keeps ModemManager
+away from it and names it `/dev/fanguard-dongle`. `--enroll` asks for a
+button press and stores the dongle's public key in
 `/etc/fanguard/dongle.pub`.
 
-**Run:**
+### 5. Run
 
 ```sh
 sudo zig-out/bin/dabao-fanguard --dongle /dev/fanguard-dongle --user "$USER" ~/.ssh
 ```
 
-What a press proves, and what it does not:
+### What a press proves, and what it does not
 
 - The dongle has no display. The user learns which file is asked for from
   the dialog on the host, and a program running as the same user could cover
   or imitate that dialog. A press says "someone pressed for the request that
   was pending", as with other touch-to-confirm keys.
-- The press must start after the request arrived, and one press allows one
-  access.
+- The press must start after the request arrived.
+- One press allows one open of a file, or one run of a program (the few opens
+  that make up running it count as one). The same process opening the same
+  file again needs another press.
+- The dialog program can deny but not allow, and it is itself refused every
+  watched file. Neither it nor the dongle's device may be inside a watched
+  folder.
 - In developer mode, any firmware flashed onto the board can read the key.
   Flashing needs the bootloader; by default a Dabao waits in the bootloader
   each time it is plugged in, until PROG is pressed. Typing `bootwait disable`
