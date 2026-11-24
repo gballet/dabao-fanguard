@@ -16,6 +16,7 @@
 #include <stdint.h>
 
 #define DEFAULT_APPROVER "/usr/local/lib/fanguard/approve-dialog.sh"
+#define DEFAULT_CONFIG "/etc/fanguard/protected.json"
 
 /* A read-only byte string; not necessarily NUL-terminated. */
 struct fg_str {
@@ -40,6 +41,13 @@ struct fg_config {
 
 /* Runs the daemon until SIGINT/SIGTERM; returns the process exit status. */
 int fg_run(const struct fg_config *cfg);
+
+/* Reads a file that fanguard takes its orders from (the list of protected
+ * paths, the dongle's public key) into buf. Whoever can write such a file
+ * can switch the protection off, so it must be a regular file owned by root
+ * that only root can write. `what` names the file in messages. Returns the
+ * length, less than cap, or -1 after saying on stderr what is wrong. */
+int64_t fg_read_trusted_file(const char *what, const char *path, char *buf, size_t cap);
 
 /* ------------------------------------------------- implemented in text.zig */
 

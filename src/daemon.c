@@ -640,27 +640,54 @@ static int enroll(void)
 	return 0;
 }
 
+int64_t fg_read_trusted_file(const char *what, const char *path, char *buf, size_t cap)
+{
+	struct stat st;
+	size_t len = 0;
+	int fd = open(path, O_RDONLY | O_CLOEXEC);
+	if (fd < 0 || fstat(fd, &st) < 0)
+		goto unreadable;
+	if (!S_ISREG(st.st_mode) || st.st_uid != 0 || (st.st_mode & (S_IWGRP | S_IWOTH))) {
+		fprintf(stderr, "fanguard: %s %s must be a file owned by root "
+				"that only root can write\n", what, path);
+		close(fd);
+		return -1;
+	}
+	while (len < cap) {
+		ssize_t n = read(fd, buf + len, cap - len);
+		if (n < 0 && errno == EINTR)
+			continue;
+		if (n < 0)
+			goto unreadable;
+		if (n == 0)
+			break;
+		len += (size_t)n;
+	}
+	close(fd);
+	if (len == cap) {
+		fprintf(stderr, "fanguard: %s %s is too large\n", what, path);
+		return -1;
+	}
+	return (int64_t)len;
+unreadable:
+	fprintf(stderr, "fanguard: cannot read %s %s: %s\n", what, path, strerror(errno));
+	if (fd >= 0)
+		close(fd);
+	return -1;
+}
+
 /* Reads the enrolled public key. Whoever can replace this file can approve
- * every request with a dongle of their own, so it has to be root's. */
+ * every request with a dongle of their own. */
 static void load_dongle_key(void)
 {
 	char buf[256];
-	struct stat st;
-	ssize_t n = -1;
-	int fd = open(cfg.dongle_key, O_RDONLY | O_CLOEXEC);
-	if (fd < 0 || fstat(fd, &st) < 0) {
-		fprintf(stderr, "fanguard: cannot read dongle key %s: %s (run --enroll first)\n",
-			cfg.dongle_key, strerror(errno));
+	int64_t n = fg_read_trusted_file("dongle key", cfg.dongle_key, buf, sizeof buf);
+	if (n < 0) {
+		if (access(cfg.dongle_key, F_OK) != 0)
+			fprintf(stderr, "fanguard: run with --enroll first\n");
 		exit(1);
 	}
-	if (!S_ISREG(st.st_mode) || st.st_uid != 0 || (st.st_mode & (S_IWGRP | S_IWOTH))) {
-		fprintf(stderr, "fanguard: dongle key %s must be a file owned by root "
-				"that only root can write\n", cfg.dongle_key);
-		exit(1);
-	}
-	n = read(fd, buf, sizeof buf);
-	close(fd);
-	if (n < 0 || !fg_parse_pubkey((struct fg_str){ buf, (size_t)n }, dongle_pubkey)) {
+	if (!fg_parse_pubkey((struct fg_str){ buf, (size_t)n }, dongle_pubkey)) {
 		fprintf(stderr, "fanguard: %s does not hold a dongle public key\n", cfg.dongle_key);
 		exit(1);
 	}

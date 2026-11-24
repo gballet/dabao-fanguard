@@ -3,8 +3,9 @@
 # process reaches it: directly, through a symlink, through a hard link made
 # elsewhere, after a rename out of the watched folder, and for files and
 # folders created or moved in after fanguard started. Runs three times: with
-# -r, without -r, and without new-file reports (as on kernels older than 5.9
-# or without CAP_DAC_READ_SEARCH).
+# -r, without -r (the paths then come from a configuration file), and without
+# new-file reports (as on kernels older than 5.9 or without
+# CAP_DAC_READ_SEARCH).
 #
 # Needs root on Linux, with a kernel built with
 # CONFIG_FANOTIFY_ACCESS_PERMISSIONS (Debian, Ubuntu and Fedora kernels are;
@@ -151,7 +152,10 @@ check "hard link to a file in a folder tree moved in (-r)" "$H/hard-tree" SECRET
 check "symlink given on the command line" /home/fgtest-linked/token SECRET-linked
 stop_fanguard
 
-start plain "$P"
+# This time the folder to watch is named in a configuration file.
+CONF=$LOG-protected.json
+printf '[\n  "%s"\n]\n' "$P" >"$CONF"
+start plain --config "$CONF"
 must as_user ln "$P/id_plain" "$H/hard-plain"
 must sh -c "echo SECRET-movedin2 >'$H/incoming2'"
 must chown $U:$U "$H/incoming2"
@@ -162,6 +166,27 @@ must as_user ln "$P/id_movedin2" "$H/hard-movedin2"
 check "hard link made elsewhere (no -r)" "$H/hard-plain" SECRET-plain
 check "hard link to a file moved in after start (no -r)" "$H/hard-movedin2" SECRET-movedin2
 stop_fanguard
+
+# A configuration file that cannot be trusted or understood stops fanguard
+# at startup, with a message that says why.
+bad_config() { # name, file mode, expected message, file content
+	printf '%s\n' "$4" >"$CONF"
+	chmod "$2" "$CONF"
+	timeout 5 "$FANGUARD" -a $APPROVER --config "$CONF" 2>"$LOG-config.log"
+	rc=$?
+	if [ $rc -eq 1 ] && grep -q "$3" "$LOG-config.log"; then
+		echo "ok    $1"
+	else
+		echo "FAIL  $1: exit status $rc: $(cat "$LOG-config.log")"
+		fails=$((fails + 1))
+	fi
+}
+bad_config "configuration anyone can write is refused" 666 'only root can write' "[\"$P\"]"
+bad_config "configuration with a relative path is refused" 644 'entry 2 is not an absolute path' \
+	"[\"$P\", \"plain\"]"
+bad_config "configuration that is not a list of strings is refused" 644 \
+	'line [0-9]*, column [0-9]*: expected a JSON array' "{\"paths\": [\"$P\"]}"
+bad_config "configuration that lists nothing is refused" 644 'lists no paths' '[]'
 
 # Without CAP_DAC_READ_SEARCH fanguard cannot follow new entries, so only
 # the marks made while an open is held cover new files.

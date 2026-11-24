@@ -5,11 +5,11 @@ executed: with a Continue/Deny dialog, or with the press of a button on a
 hardware dongle. It uses fanotify permission events, so it runs on Linux, as
 root.
 
-The event loop and system calls are in C (`src/daemon.c`). The command line
-and every string that comes from outside (`/proc`, `readlink()`, kernel event
-records, the dongle) are parsed in Zig on bounds-checked slices
-(`src/args.zig`, `src/text.zig`, `src/dongle.zig`); `src/fanguard.h` is the
-interface between the two.
+The event loop and system calls are in C (`src/daemon.c`). The command line,
+the configuration file and every string that comes from outside (`/proc`,
+`readlink()`, kernel event records, the dongle) are parsed in Zig on
+bounds-checked slices (`src/args.zig`, `src/config.zig`, `src/text.zig`,
+`src/dongle.zig`); `src/fanguard.h` is the interface between the two.
 
 ## Build
 
@@ -31,6 +31,32 @@ sudo zig-out/bin/dabao-fanguard --user "$USER" ~/.ssh
 
 The daemon runs in the foreground until it receives `SIGINT` or `SIGTERM`.
 See `--help` for the options.
+
+## Configuration
+
+Instead of on the command line, the paths to watch can be listed in a file:
+a JSON array of absolute paths.
+
+```json
+[
+  "/home/me/.ssh",
+  "/home/me/.config/gh/hosts.yml"
+]
+```
+
+Each entry means what a path on the command line means: a file, or a folder
+and the files directly inside it (with `--recursive`, its subfolders too).
+
+```sh
+sudo install -D -m 644 protected.json /etc/fanguard/protected.json
+sudo zig-out/bin/dabao-fanguard --user "$USER"
+```
+
+`/etc/fanguard/protected.json` is read when no path is given on the command
+line; `--config FILE` names another file, and its paths are added to those on
+the command line. The file must belong to root and be writable only by root,
+since whoever can edit it can take a file off the list. It is read once, at
+startup: restart the daemon after changing it.
 
 ## Dongle
 
