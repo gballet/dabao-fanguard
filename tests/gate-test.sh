@@ -157,9 +157,18 @@ check "hard link to a file in a folder tree moved in (-r)" "$H/hard-tree" SECRET
 check "symlink given on the command line" /home/fgtest-linked/token SECRET-linked
 stop_fanguard
 
-# This time the folder to watch is named in a configuration file.
+# This time the folder to watch is named in a configuration file, in a
+# profile of its own next to another one.
 CONF=$LOG-protected.json
-printf '[\n  "%s"\n]\n' "$P" >"$CONF"
+mkdir -p "$H/spare"
+cat >"$CONF" <<EOF
+{
+  "profiles": {
+    "work": { "paths": ["$P"] },
+    "personal": { "paths": ["$H/spare"] }
+  }
+}
+EOF
 start plain --config "$CONF"
 must as_user ln "$P/id_plain" "$H/hard-plain"
 must sh -c "echo SECRET-movedin2 >'$H/incoming2'"
@@ -171,6 +180,12 @@ must as_user ln "$P/id_movedin2" "$H/hard-movedin2"
 check "hard link made elsewhere (no -r)" "$H/hard-plain" SECRET-plain
 check "hard link to a file moved in after start (no -r)" "$H/hard-movedin2" SECRET-movedin2
 stop_fanguard
+if grep -q "request: open $H/hard-plain (profile work)" "$LOG-plain.log"; then
+	echo "ok    requests name the file's profile"
+else
+	echo "FAIL  requests do not name the file's profile"
+	fails=$((fails + 1))
+fi
 
 # A configuration file that cannot be trusted or understood stops fanguard
 # at startup, with a message that says why.
@@ -186,16 +201,20 @@ bad_config() { # name, file mode, expected message, file content
 		fails=$((fails + 1))
 	fi
 }
-bad_config "configuration anyone can write is refused" 666 'only root can write' "[\"$P\"]"
-bad_config "configuration with a relative path is refused" 644 'entry 2 is not an absolute path' \
-	"[\"$P\", \"plain\"]"
-bad_config "configuration that is not a list of strings is refused" 644 \
-	'line [0-9]*, column [0-9]*: expected a JSON array' "{\"paths\": [\"$P\"]}"
-bad_config "configuration that lists nothing is refused" 644 'lists no paths' '[]'
+one() { printf '{"profiles": {"%s": {"paths": [%s]}}}' "$1" "$2"; }
+bad_config "configuration anyone can write is refused" 666 'only root can write' \
+	"$(one personal "\"$P\"")"
+bad_config "configuration with a relative path is refused" 644 \
+	'profile "personal": entry 2 is not an absolute path' "$(one personal "\"$P\", \"plain\"")"
+bad_config "configuration with a bad profile name is refused" 644 \
+	'"none" cannot be a profile name' "$(one none "\"$P\"")"
+bad_config "configuration of another shape is refused" 644 \
+	'line [0-9]*, column [0-9]*: expected {"profiles": ' "[\"$P\"]"
+bad_config "configuration that lists nothing is refused" 644 'lists no paths' "$(one personal '')"
 
 # A path that cannot be watched does not stop fanguard: the other paths are
 # protected, and the approver is run to warn the user about that one.
-printf '["%s", "%s"]\n' "$P" "$H/typo" >"$CONF"
+one personal "\"$P\", \"$H/typo\"" >"$CONF"
 rm -f "$LOG-warning.txt"
 start typo --config "$CONF"
 check "protected next to a path that does not exist" "$P/id_plain" SECRET-plain
@@ -227,7 +246,7 @@ cat >"$BIN/notify-send" <<EOF
 printf '%s\n' "\$@" >"$LOG-notified.txt"
 EOF
 chmod 755 "$BIN/notify-send"
-printf '["%s"]\n' "$H/typo" >"$CONF"
+one personal "\"$H/typo\"" >"$CONF"
 notified() { # seconds to wait for a notification that names the path
 	for _ in $(seq $(($1 * 5))); do
 		grep -q "^ *$H/typo\$" "$LOG-notified.txt" 2>/dev/null && return

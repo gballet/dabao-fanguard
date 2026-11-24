@@ -1,48 +1,108 @@
-//! The configuration file: the paths fanguard protects, as a JSON array of
-//! strings, e.g.
+//! The configuration file: the paths fanguard protects, grouped into
+//! profiles. JSON, e.g.
 //!
-//!   ["/home/me/.ssh", "/home/me/.config/gh/hosts.yml"]
+//!   {
+//!     "profiles": {
+//!       "personal": { "paths": ["/home/me/.ssh"] },
+//!       "work":     { "paths": ["/home/me/work/secrets"] }
+//!     }
+//!   }
 //!
-//! Each entry is an absolute path and means what a PATH on the command line
-//! means: a file, or a folder and the files directly inside it.
+//! Each path is absolute and means what a PATH on the command line means: a
+//! file, or a folder and the files directly inside it.
 
 const std = @import("std");
+const c = @import("fanguard_h");
+const control = @import("control.zig");
 
 /// Larger files are refused.
 pub const max_size = 1 << 20;
 
-/// Appends the paths listed in `text` to `paths`, as NUL-terminated copies
-/// that are never freed. Returns null, or what is wrong with the file (`msg`
-/// holds the text); nothing is appended then.
+pub const Profile = struct {
+    name: [:0]const u8,
+    paths: std.ArrayList([*:0]const u8) = .empty,
+};
+
+/// The profiles and their paths, from the command line and the file. Names
+/// and paths are copies that are never freed.
+pub const Profiles = struct {
+    items: [c.FG_MAX_PROFILES]Profile = undefined,
+    len: usize = 0,
+
+    pub fn find(self: *Profiles, name: []const u8) ?*Profile {
+        for (self.items[0..self.len]) |*p| {
+            if (std.mem.eql(u8, p.name, name)) return p;
+        }
+        return null;
+    }
+
+    /// The profile with this name, added if it is new; null if there is no
+    /// room for another.
+    pub fn get(self: *Profiles, gpa: std.mem.Allocator, name: []const u8) std.mem.Allocator.Error!?*Profile {
+        if (self.find(name)) |p| return p;
+        if (self.len == self.items.len) return null;
+        self.items[self.len] = .{ .name = try gpa.dupeZ(u8, name) };
+        self.len += 1;
+        return &self.items[self.len - 1];
+    }
+
+    pub fn pathCount(self: *const Profiles) usize {
+        var n: usize = 0;
+        for (self.items[0..self.len]) |p| n += p.paths.items.len;
+        return n;
+    }
+};
+
+const File = struct {
+    profiles: std.json.ArrayHashMap(struct { paths: []const []const u8 }),
+};
+
+/// Adds the profiles and paths in `text` to `profiles`. Returns null, or what
+/// is wrong with the file (`msg` holds the text); nothing is added then.
 pub fn parse(
     gpa: std.mem.Allocator,
     text: []const u8,
-    paths: *std.ArrayList([*:0]const u8),
+    profiles: *Profiles,
     msg: []u8,
 ) std.mem.Allocator.Error!?[]const u8 {
     var scanner = std.json.Scanner.initCompleteInput(gpa, text);
     defer scanner.deinit();
     var where: std.json.Diagnostics = .{};
     scanner.enableDiagnostics(&where);
-    const parsed = std.json.parseFromTokenSource([]const []const u8, gpa, &scanner, .{}) catch |err| switch (err) {
+    const parsed = std.json.parseFromTokenSource(File, gpa, &scanner, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return problem(
             msg,
-            "line {d}, column {d}: expected a JSON array of strings, like [\"/home/me/.ssh\"]",
+            "line {d}, column {d}: expected {{\"profiles\": {{\"NAME\": {{\"paths\": [\"/absolute/path\"]}}}}}}",
             .{ where.getLine(), where.getColumn() },
         ),
     };
     defer parsed.deinit();
+    const map = parsed.value.profiles.map;
 
-    for (parsed.value, 1..) |path, n| {
-        if (path.len == 0 or path[0] != '/')
-            return problem(msg, "entry {d} is not an absolute path: \"{s}\"", .{ n, path });
-        if (std.mem.indexOfScalar(u8, path, 0) != null)
-            return problem(msg, "entry {d} contains a NUL character", .{n});
+    var new: usize = 0;
+    for (map.keys(), map.values()) |name, profile| {
+        if (!control.validProfile(name))
+            return problem(msg, "\"{s}\" cannot be a profile name: use 1 to {d} of a-z, 0-9, '-' and '_', and not \"{s}\"", .{
+                name, c.FG_PROFILE_MAX, control.no_profile,
+            });
+        if (profiles.find(name) == null) new += 1;
+        for (profile.paths, 1..) |path, n| {
+            if (path.len == 0 or path[0] != '/')
+                return problem(msg, "profile \"{s}\": entry {d} is not an absolute path: \"{s}\"", .{ name, n, path });
+            if (std.mem.indexOfScalar(u8, path, 0) != null)
+                return problem(msg, "profile \"{s}\": entry {d} contains a NUL character", .{ name, n });
+        }
     }
-    try paths.ensureUnusedCapacity(gpa, parsed.value.len);
-    for (parsed.value) |path|
-        paths.appendAssumeCapacity(try gpa.dupeZ(u8, path));
+    if (new > profiles.items.len - profiles.len)
+        return problem(msg, "too many profiles: at most {d}", .{profiles.items.len});
+
+    for (map.keys(), map.values()) |name, profile| {
+        const p = (try profiles.get(gpa, name)).?;
+        try p.paths.ensureUnusedCapacity(gpa, profile.paths.len);
+        for (profile.paths) |path|
+            p.paths.appendAssumeCapacity(try gpa.dupeZ(u8, path));
+    }
     return null;
 }
 
@@ -56,75 +116,98 @@ fn problem(msg: []u8, comptime fmt: []const u8, args: anytype) []const u8 {
 const testing = std.testing;
 
 const Parsed = struct {
-    paths: std.ArrayList([*:0]const u8) = .empty,
+    arena: std.heap.ArenaAllocator = .init(testing.allocator),
+    profiles: Profiles = .{},
     msg: [256]u8 = undefined,
     problem: ?[]const u8 = null,
 
     fn deinit(self: *Parsed) void {
-        for (self.paths.items) |p| testing.allocator.free(std.mem.span(p));
-        self.paths.deinit(testing.allocator);
+        self.arena.deinit();
+    }
+
+    fn parse(self: *Parsed, text: []const u8) !void {
+        self.problem = try config_parse(self.arena.allocator(), text, &self.profiles, &self.msg);
+    }
+
+    fn paths(self: *Parsed, name: []const u8) [][*:0]const u8 {
+        return self.profiles.find(name).?.paths.items;
     }
 };
+const config_parse = parse;
 
-fn parseTest(p: *Parsed, text: []const u8) !void {
-    p.problem = try parse(testing.allocator, text, &p.paths, &p.msg);
-}
-
-test "an array of absolute paths, appended after what is there" {
+test "profiles with their paths, added to what is there" {
     var p: Parsed = .{};
     defer p.deinit();
-    try p.paths.append(testing.allocator, try testing.allocator.dupeZ(u8, "/first"));
-    try parseTest(&p, "[\n  \"/home/me/.ssh\",\n  \"/etc/with \\\"quote\\\" and \\u00e9\"\n]\n");
+    const personal = (try p.profiles.get(p.arena.allocator(), "personal")).?;
+    try personal.paths.append(p.arena.allocator(), "/from/the/command/line");
+    try p.parse(
+        \\{
+        \\  "profiles": {
+        \\    "personal": { "paths": ["/home/me/.ssh"] },
+        \\    "work": { "paths": ["/home/me/work", "/etc/with \"quote\" and \u00e9"] },
+        \\    "spare": { "paths": [] }
+        \\  }
+        \\}
+    );
     try testing.expectEqual(@as(?[]const u8, null), p.problem);
-    try testing.expectEqual(@as(usize, 3), p.paths.items.len);
-    try testing.expectEqualStrings("/home/me/.ssh", std.mem.span(p.paths.items[1]));
-    try testing.expectEqualStrings("/etc/with \"quote\" and \xc3\xa9", std.mem.span(p.paths.items[2]));
+    try testing.expectEqual(@as(usize, 3), p.profiles.len);
+    try testing.expectEqual(@as(usize, 2), p.paths("personal").len);
+    try testing.expectEqualStrings("/home/me/.ssh", std.mem.span(p.paths("personal")[1]));
+    try testing.expectEqualStrings("/etc/with \"quote\" and \xc3\xa9", std.mem.span(p.paths("work")[1]));
+    try testing.expectEqual(@as(usize, 0), p.paths("spare").len);
+    try testing.expectEqual(@as(usize, 4), p.profiles.pathCount());
 }
 
-test "an empty array lists nothing" {
-    var p: Parsed = .{};
-    defer p.deinit();
-    try parseTest(&p, " [ ] ");
-    try testing.expectEqual(@as(?[]const u8, null), p.problem);
-    try testing.expectEqual(@as(usize, 0), p.paths.items.len);
-}
-
-test "anything but an array of strings is refused, with its position" {
+test "anything of another shape is refused, with its position" {
     for ([_][]const u8{
         "",
-        "\"/home/me/.ssh\"",
-        "{\"paths\": [\"/a\"]}",
-        "[\"/a\", 3]",
-        "[\"/a\", [\"/b\"]]",
-        "[\"/a\",]",
-        "[\"/a\"] [\"/b\"]",
-        "[\"/a\"",
-        "# comment\n[\"/a\"]",
+        "[\"/home/me/.ssh\"]",
+        "{}",
+        "{\"profiles\": [\"/a\"]}",
+        "{\"profiles\": {\"work\": [\"/a\"]}}",
+        "{\"profiles\": {\"work\": {}}}",
+        "{\"profiles\": {\"work\": {\"paths\": [\"/a\", 3]}}}",
+        "{\"profiles\": {\"work\": {\"paths\": [\"/a\"], \"key\": \"x\"}}}",
+        "{\"profiles\": {\"work\": {\"paths\": [\"/a\"]}, \"work\": {\"paths\": [\"/b\"]}}}",
+        "{\"profiles\": {}, \"other\": 1}",
+        "{\"profiles\": {}} {}",
+        "{\"profiles\": {",
     }) |text| {
         var p: Parsed = .{};
         defer p.deinit();
-        try parseTest(&p, text);
-        try testing.expect(std.mem.indexOf(u8, p.problem.?, "expected a JSON array of strings") != null);
-        try testing.expectEqual(@as(usize, 0), p.paths.items.len);
+        try p.parse(text);
+        try testing.expect(std.mem.indexOf(u8, p.problem.?, "expected {\"profiles\": ") != null);
+        try testing.expectEqual(@as(usize, 0), p.profiles.len);
     }
 
     var p: Parsed = .{};
     defer p.deinit();
-    try parseTest(&p, "[\n  \"/a\",\n  3\n]");
+    try p.parse("{\n\"profiles\": {\n\"work\": 3\n}}");
     try testing.expect(std.mem.startsWith(u8, p.problem.?, "line 3, "));
 }
 
-test "entries that are not absolute paths are refused, and nothing is added" {
-    for ([_][]const u8{
-        "[\"/a\", \"relative/path\"]",
-        "[\"/a\", \"\"]",
-        "[\"/a\", \"~/.ssh\"]",
-        "[\"/a\", \"/b\\u0000c\"]",
-    }) |text| {
+test "bad names and paths are refused, and nothing is added" {
+    for ([_][2][]const u8{
+        .{ "{\"profiles\": {\"work\": {\"paths\": [\"/a\", \"relative/path\"]}}}", "profile \"work\": entry 2 is not an absolute path" },
+        .{ "{\"profiles\": {\"work\": {\"paths\": [\"\"]}}}", "profile \"work\": entry 1 is not an absolute path" },
+        .{ "{\"profiles\": {\"work\": {\"paths\": [\"/a\\u0000b\"]}}}", "profile \"work\": entry 1 contains a NUL" },
+        .{ "{\"profiles\": {\"ok\": {\"paths\": [\"/a\"]}, \"My Work\": {\"paths\": []}}}", "\"My Work\" cannot be a profile name" },
+        .{ "{\"profiles\": {\"none\": {\"paths\": [\"/a\"]}}}", "\"none\" cannot be a profile name" },
+        .{ "{\"profiles\": {\"a\": {\"paths\": []}, \"b\": {\"paths\": []}, \"c\": {\"paths\": []}, \"d\": {\"paths\": []}, \"e\": {\"paths\": []}}}", "too many profiles" },
+    }) |case| {
         var p: Parsed = .{};
         defer p.deinit();
-        try parseTest(&p, text);
-        try testing.expect(std.mem.startsWith(u8, p.problem.?, "entry 2 "));
-        try testing.expectEqual(@as(usize, 0), p.paths.items.len);
+        try p.parse(case[0]);
+        try testing.expect(std.mem.startsWith(u8, p.problem.?, case[1]));
+        try testing.expectEqual(@as(usize, 0), p.profiles.len);
     }
+}
+
+test "the profile table has room for FG_MAX_PROFILES" {
+    var p: Parsed = .{};
+    defer p.deinit();
+    for ([_][]const u8{ "a", "b", "c", "d" }) |name|
+        try testing.expect(try p.profiles.get(p.arena.allocator(), name) != null);
+    try testing.expect(try p.profiles.get(p.arena.allocator(), "a") != null);
+    try testing.expect(try p.profiles.get(p.arena.allocator(), "e") == null);
 }

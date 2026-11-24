@@ -13,34 +13,37 @@ use std::time::{Duration, Instant};
 
 use bao1x_api::iox::IoxHal;
 use bao1x_api::{IoGpio, IoSetup, IoxDir, IoxEnable, IoxFunction, IoxPort, IoxValue};
-use fanguard_dongle_core::Dongle;
+use fanguard_dongle_core::{Dongle, PROFILES};
 use usb_bao1x::UsbHid;
 
 const BUTTON_PORT: IoxPort = IoxPort::PB;
 const BUTTON_PIN: u8 = 1;
 const SAMPLE: Duration = Duration::from_millis(10);
 
-/// Application key slots (32 bytes each) holding the key seed and a marker
-/// that says the seed was written completely.
-const SEED_SLOT: usize = 64;
-const MARK_SLOT: usize = 65;
+/// Application key slots (32 bytes each): for each profile, its key seed and
+/// then a marker that says the seed was written completely. The first pair
+/// is where the single key of earlier firmware lives, so that key stays the
+/// personal one.
+const FIRST_SLOT: usize = 64;
 const MARK: &[u8; 32] = b"fanguard-dongle seed v1 written\0";
 
-/// Returns the Ed25519 seed, creating it on first boot. In developer mode
-/// these slots are readable by any firmware flashed onto the chip.
-fn load_or_create_seed(xns: &xous_names::XousNames) -> [u8; 32] {
+/// Returns the Ed25519 seed of the profile with this index, creating it on
+/// first boot. In developer mode these slots are readable by any firmware
+/// flashed onto the chip.
+fn load_or_create_seed(xns: &xous_names::XousNames, profile: usize) -> [u8; 32] {
+    let (seed_slot, mark_slot) = (FIRST_SLOT + 2 * profile, FIRST_SLOT + 2 * profile + 1);
     let keys = keystore::Keystore::new(xns);
-    if matches!(keys.read_app_key(MARK_SLOT), Ok(mark) if &mark == MARK) {
-        return keys.read_app_key(SEED_SLOT).expect("cannot read the key seed");
+    if matches!(keys.read_app_key(mark_slot), Ok(mark) if &mark == MARK) {
+        return keys.read_app_key(seed_slot).expect("cannot read the key seed");
     }
-    log::info!("no key yet, generating one");
+    log::info!("no {} key yet, generating one", PROFILES[profile]);
     let mut trng = bao1x_hal_service::trng::Trng::new(xns).expect("cannot reach the TRNG");
     let mut seed = [0u8; 32];
     trng.fill_bytes_via_next(&mut seed);
-    keys.write_app_key(SEED_SLOT, &seed).expect("cannot store the key seed");
-    let stored = keys.read_app_key(SEED_SLOT).expect("cannot read back the key seed");
+    keys.write_app_key(seed_slot, &seed).expect("cannot store the key seed");
+    let stored = keys.read_app_key(seed_slot).expect("cannot read back the key seed");
     assert!(stored == seed, "key seed did not read back as written");
-    keys.write_app_key(MARK_SLOT, MARK).expect("cannot store the key marker");
+    keys.write_app_key(mark_slot, MARK).expect("cannot store the key marker");
     seed
 }
 
@@ -76,7 +79,7 @@ fn main() -> ! {
         None,
     );
 
-    let mut dongle = Dongle::new(load_or_create_seed(&xns));
+    let mut dongle = Dongle::new(core::array::from_fn(|profile| load_or_create_seed(&xns, profile)));
 
     // USB serial is read on its own thread, so the button can be sampled
     // while waiting for the host.
@@ -93,7 +96,7 @@ fn main() -> ! {
     let usb = UsbHid::new();
     let start = Instant::now();
     loop {
-        let received = if dongle.is_armed() {
+        let received = if dongle.is_waiting() {
             rx.recv_timeout(SAMPLE).ok()
         } else {
             Some(rx.recv().expect("serial thread died"))
@@ -103,7 +106,7 @@ fn main() -> ! {
         if let Some(text) = received {
             reply.push_str(&dongle.receive(text.as_bytes(), now_ms));
         }
-        if dongle.is_armed() {
+        if dongle.is_waiting() {
             let pressed = iox.get_gpio_pin_value(BUTTON_PORT, BUTTON_PIN) == IoxValue::Low;
             reply.push_str(&dongle.tick(pressed, now_ms));
         }

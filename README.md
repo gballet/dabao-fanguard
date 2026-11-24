@@ -7,9 +7,10 @@ root.
 
 The event loop and system calls are in C (`src/daemon.c`). The command line,
 the configuration file and every string that comes from outside (`/proc`,
-`readlink()`, kernel event records, the dongle) are parsed in Zig on
-bounds-checked slices (`src/args.zig`, `src/config.zig`, `src/text.zig`,
-`src/dongle.zig`); `src/fanguard.h` is the interface between the two.
+`readlink()`, kernel event records, the dongle, the control socket) are
+parsed in Zig on bounds-checked slices (`src/args.zig`, `src/config.zig`,
+`src/text.zig`, `src/dongle.zig`, `src/control.zig`); `src/fanguard.h` is the
+interface between the two.
 
 ## Build
 
@@ -43,19 +44,25 @@ this with `FANGUARD_APPROVAL=warning`; see `approver.sh`.
 
 ## Configuration
 
-Instead of on the command line, the paths to watch can be listed in a file:
-a JSON array of absolute paths.
+Instead of on the command line, the paths to watch can be listed in a file,
+grouped into profiles:
 
 ```json
-[
-  "/home/me/.ssh",
-  "/home/me/.config/gh/hosts.yml"
-]
+{
+  "profiles": {
+    "personal": { "paths": ["/home/me/.ssh", "/home/me/.config/gh/hosts.yml"] },
+    "work": { "paths": ["/home/me/work/secrets"] }
+  }
+}
 ```
 
-Each entry means what a path on the command line means: a file, or a folder
-and the files directly inside it (with `--recursive`, its subfolders too).
-An entry that does not exist when the daemon starts is not protected, and is
+Each path is absolute and means what a path on the command line means: a
+file, or a folder and the files directly inside it (with `--recursive`, its
+subfolders too). A profile name is 1 to 16 of `a-z`, `0-9`, `-` and `_`;
+there can be four profiles. Paths given on the command line belong to
+profile `personal`.
+
+A path that does not exist when the daemon starts is not protected, and is
 not picked up later: the daemon warns about it, and has to be restarted once
 the path exists. For a file that is created later, list the folder it will
 be in.
@@ -71,6 +78,9 @@ the command line. The file must belong to root and be writable only by root,
 since whoever can edit it can take a file off the list. It is read once, at
 startup: restart the daemon after changing it.
 
+Without a dongle, profiles only label requests. With one, they separate
+what a press of the button can allow; see [Profiles](#profiles).
+
 ## Dongle
 
 The dongle is a [Dabao](https://baochip.com/) board running a small
@@ -78,8 +88,8 @@ The dongle is a [Dabao](https://baochip.com/) board running a small
 request the daemon sends it the SHA-256 of the request; when its button is
 pressed, the dongle signs that hash with an Ed25519 key that it generated
 itself. The daemon allows the access only if the signature verifies under the
-enrolled public key. The dialog still appears, to say what is being asked,
-but it can only deny.
+public key enrolled for the file's profile. The dialog still appears, to say
+what is being asked, but it can only deny.
 
 ### 1. Build the firmware
 
@@ -126,8 +136,8 @@ to be developed for, but it is a one-way step.
    ls /dev/serial/by-id/usb-Baochip_Dabao_*
    ```
 
-   (`lsusb` shows it as `1d50:6197`.) The key is generated on the first
-   start; flashing again keeps it.
+   (`lsusb` shows it as `1d50:6197`.) The keys are generated on the first
+   start; flashing again keeps them.
 
 All three files are needed the first time, and whenever `XOUS_REV` in
 `dongle/Containerfile` changes; they must come from the same build. If the
@@ -150,19 +160,46 @@ Once:
 sudo install -m 644 dongle/70-fanguard-dongle.rules /etc/udev/rules.d/
 sudo udevadm control --reload && sudo udevadm trigger
 sudo mkdir -p /etc/fanguard
-sudo zig-out/bin/dabao-fanguard --dongle /dev/fanguard-dongle --enroll
+sudo zig-out/bin/dabao-fanguard --dongle /dev/fanguard-dongle --enroll personal
+sudo zig-out/bin/dabao-fanguard --dongle /dev/fanguard-dongle --enroll work
 ```
 
 The udev rule makes the dongle's serial port root-only, keeps ModemManager
-away from it and names it `/dev/fanguard-dongle`. `--enroll` asks for a
-button press and stores the dongle's public key in
-`/etc/fanguard/dongle.pub`.
+away from it and names it `/dev/fanguard-dongle`. `--enroll PROFILE` stores
+the public half of the dongle's key for that profile in
+`/etc/fanguard/PROFILE.pub`. It asks for a long press (2 seconds) to activate
+the profile and then a short one to confirm. Enrol every profile that the
+configuration names; the dongle has keys for `personal` and `work`.
 
 ### 5. Run
 
 ```sh
-sudo zig-out/bin/dabao-fanguard --dongle /dev/fanguard-dongle --user "$USER" ~/.ssh
+sudo zig-out/bin/dabao-fanguard --dongle /dev/fanguard-dongle --user "$USER"
+dabao-fanguard --switch personal    # then hold the dongle's button for 2 seconds
 ```
+
+### Profiles
+
+The dongle has one key per profile and at most one active profile, and only
+the active profile's key signs. So while `personal` is active, no press can
+allow a `work` file, and the other way round: what gets tricked out of you in
+one setting cannot open the files of the other.
+
+- No profile is active when the dongle is plugged in. Until one is, every
+  request is denied.
+- `dabao-fanguard --switch PROFILE`, run as any user, asks the daemon to
+  activate a profile. The dongle does it only after its button has been held
+  down for 2 seconds. Approving an access is a short press, so one cannot be
+  taken for the other; being asked to hold the button when you did not ask to
+  switch means that something on the computer did.
+- `dabao-fanguard --switch none` deactivates, with no press, and
+  `dabao-fanguard --status` says which profile is active.
+- A request for a file of the profile that is not active is denied at once,
+  and a notice says which profile it needs (at most one notice per 10
+  seconds). If you did not open that file, something else tried to.
+- A file belongs to the profile it was first watched in, wherever it is moved
+  or linked afterwards. A file that ends up in the watched folders of two
+  profiles needs both, so it cannot be opened until the daemon is restarted.
 
 ### What a press proves, and what it does not
 
@@ -177,11 +214,13 @@ sudo zig-out/bin/dabao-fanguard --dongle /dev/fanguard-dongle --user "$USER" ~/.
 - The dialog program can deny but not allow, and it is itself refused every
   watched file. Neither it nor the dongle's device may be inside a watched
   folder.
-- In developer mode, any firmware flashed onto the board can read the key.
+- In developer mode, any firmware flashed onto the board can read the keys.
   Flashing needs the bootloader; by default a Dabao waits in the bootloader
   each time it is plugged in, until PROG is pressed. Typing `bootwait disable`
   on the bootloader's serial console makes it start the firmware directly, so
   that flashing needs PROG held down while plugging in.
+- Which profile is active is shown by the computer, not by the dongle, which
+  has no display or light. The long press is the part that cannot be faked.
 
 ## Test
 
