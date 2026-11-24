@@ -6,7 +6,9 @@ const c = @import("fanguard_h");
 const args = @import("args.zig");
 
 comptime {
-    _ = @import("text.zig"); // the fg_* helpers daemon.c calls
+    // the fg_* helpers daemon.c calls
+    _ = @import("text.zig");
+    _ = @import("dongle.zig");
 }
 
 fn writeAll(fd: c_int, bytes: []const u8) void {
@@ -50,6 +52,9 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         .timeout_s = o.timeout_s,
         .cache_s = o.cache_s,
         .recursive = o.recursive,
+        .dongle = if (o.dongle) |d| d.ptr else null,
+        .dongle_key = if (o.dongle_key) |k| k.ptr else c.DEFAULT_DONGLE_KEY,
+        .enroll = o.enroll,
         .paths = @ptrCast(o.paths.items.ptr),
         .n_paths = o.paths.items.len,
     };

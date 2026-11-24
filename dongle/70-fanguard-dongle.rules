@@ -1,0 +1,13 @@
+# udev rules for the fanguard dongle (a Dabao board running Xous).
+# Install as /etc/udev/rules.d/70-fanguard-dongle.rules, then run
+#   udevadm control --reload && udevadm trigger
+#
+# Any Dabao running Xous has these USB ids, whatever app it runs.
+
+# ModemManager would otherwise open the port and send it modem commands.
+SUBSYSTEM=="usb", ATTR{idVendor}=="1d50", ATTR{idProduct}=="6197", ENV{ID_MM_DEVICE_IGNORE}="1"
+
+# Only root (the fanguard daemon) may talk to the dongle. /dev/fanguard-dongle
+# is a name for it that does not change.
+SUBSYSTEM=="tty", ATTRS{idVendor}=="1d50", ATTRS{idProduct}=="6197", \
+  OWNER="root", GROUP="root", MODE="0600", ENV{ID_MM_PORT_IGNORE}="1", SYMLINK+="fanguard-dongle"

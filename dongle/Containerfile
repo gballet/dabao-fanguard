@@ -1,0 +1,64 @@
+# Builds the dongle firmware (and its simulator) without running any Rust
+# code on the host. Use ./build.sh.
+#
+# Everything that comes from the network is pinned: the Rust image by
+# digest, xous-core by commit, the Xous standard library by checksum, and
+# every crate by xous-core's Cargo.lock. The compile itself runs with the
+# network off, as a user that is not root.
+
+ARG RUST_IMAGE=docker.io/library/rust:1.100.0-slim-bookworm@sha256:476f6598b8d14a1f1bc7e58efc67af206ac8a559c37a3401ce512db2582d0ff7
+
+# ---- sources: the only stage that uses the network ----
+FROM ${RUST_IMAGE} AS sources
+ARG XOUS_REV=96ea02190b47568068e36793f96078f8274b035a
+# Prebuilt Rust std for the Xous target (it is not shipped by rustup); the
+# release must match the compiler version of RUST_IMAGE.
+ARG XOUS_STD_URL=https://github.com/betrusted-io/rust/releases/download/1.100.0.1/riscv32imac-unknown-xous_1.100.0.zip
+ARG XOUS_STD_SHA256=7e2e33061b7773d5b1975598ea467940573afffebd3a4d7649fd296922471338
+
+RUN apt-get update -qq \
+    && apt-get install -y -qq --no-install-recommends ca-certificates curl git unzip \
+    && rm -rf /var/lib/apt/lists/*
+RUN rustup target add riscv32imac-unknown-none-elf \
+    && curl -fsSL -o /tmp/xous-std.zip "$XOUS_STD_URL" \
+    && echo "$XOUS_STD_SHA256  /tmp/xous-std.zip" | sha256sum -c - \
+    && unzip -q /tmp/xous-std.zip -d "$(rustc --print sysroot)" \
+    && rm /tmp/xous-std.zip
+
+RUN useradd -m builder
+USER builder
+ENV CARGO_HOME=/home/builder/.cargo
+WORKDIR /home/builder
+# The history (not the files) of every commit is fetched, because the build
+# derives the version from the release tags.
+RUN git clone -q --filter=blob:none https://github.com/betrusted-io/xous-core.git \
+    && cd xous-core \
+    && git checkout -q --detach "$XOUS_REV" \
+    && test "$(git rev-parse HEAD)" = "$XOUS_REV"
+WORKDIR /home/builder/xous-core
+RUN cargo fetch --locked
+# These two are built by the firmware build but have lock files of their own.
+RUN cargo fetch --locked --manifest-path locales/Cargo.toml \
+    && cargo fetch --locked --manifest-path utralib/Cargo.toml
+
+# ---- build: no network ----
+FROM sources AS build
+ENV CARGO_NET_OFFLINE=true
+COPY --chown=builder fanguard-dongle-core apps-dabao/fanguard-dongle-core
+COPY --chown=builder fanguard-dongle apps-dabao/fanguard-dongle
+# Adds the two crates to the workspace and to Cargo.lock; nothing else.
+COPY xous-core.patch /tmp/xous-core.patch
+RUN git apply /tmp/xous-core.patch
+RUN --network=none --mount=type=cache,target=/home/builder/xous-core/target,uid=1000,gid=1000 \
+    cargo test --locked --release -p fanguard-dongle-core \
+    && cargo build --locked --release -p fanguard-dongle-core --bin fanguard-dongle-sim \
+    && cargo --locked xtask dabao fanguard-dongle --no-verify \
+    && mkdir /home/builder/out \
+    && cp target/release/fanguard-dongle-sim /home/builder/out/ \
+    && find target/riscv32imac-unknown-xous-elf/release target/riscv32imac-unknown-none-elf/release \
+        -maxdepth 1 -name '*.uf2' -exec cp {} /home/builder/out/ \; \
+    && cd /home/builder/out && sha256sum * > SHA256SUMS
+
+# ---- artifacts: what ./build.sh copies out ----
+FROM scratch AS artifacts
+COPY --from=build /home/builder/out/ /

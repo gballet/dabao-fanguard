@@ -1,0 +1,47 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index eec3589e..0ecd5838 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -2766,6 +2766,29 @@ dependencies = [
+  "once_cell",
+ ]
+ 
++[[package]]
++name = "fanguard-dongle"
++version = "0.1.0"
++dependencies = [
++ "bao1x-api 0.1.4",
++ "bao1x-hal-service",
++ "fanguard-dongle-core",
++ "keystore",
++ "log",
++ "usb-bao1x",
++ "utralib 0.1.27",
++ "xous 0.9.71 (registry+https://github.com/rust-lang/crates.io-index)",
++ "xous-api-log",
++ "xous-api-names",
++]
++
++[[package]]
++name = "fanguard-dongle-core"
++version = "0.1.0"
++dependencies = [
++ "ed25519-compact",
++]
++
+ [[package]]
+ name = "fastrand"
+ version = "2.0.1"
+diff --git a/Cargo.toml b/Cargo.toml
+index c0af1dee..7a49d746 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -135,6 +135,8 @@ members = [
+   "bao1x-boot/boot-updater",
+   "apps-dabao/helloworld",
+   "apps-dabao/dabao-console",
++  "apps-dabao/fanguard-dongle",
++  "apps-dabao/fanguard-dongle-core",
+   "services/swaptest1",
+   "services/swaptest2",
+   "apps-dabao/bio-stream",

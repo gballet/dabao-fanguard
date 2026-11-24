@@ -1,0 +1,114 @@
+//! fanguard dongle firmware for the Dabao board (Xous).
+//!
+//! Wiring: a push button between PB1 (header pin 29) and GND (header pin 28,
+//! right next to it). The pin has its pull-up enabled, so it reads low while
+//! the button is pressed. Bridging the two pins with a paperclip does the same.
+//!
+//! The protocol, the button logic and the signature are in
+//! fanguard-dongle-core; this file connects them to USB serial, the pin, the
+//! key slots and the random number generator.
+
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use bao1x_api::iox::IoxHal;
+use bao1x_api::{IoGpio, IoSetup, IoxDir, IoxEnable, IoxFunction, IoxPort, IoxValue};
+use fanguard_dongle_core::Dongle;
+use usb_bao1x::UsbHid;
+
+const BUTTON_PORT: IoxPort = IoxPort::PB;
+const BUTTON_PIN: u8 = 1;
+const SAMPLE: Duration = Duration::from_millis(10);
+
+/// Application key slots (32 bytes each) holding the key seed and a marker
+/// that says the seed was written completely.
+const SEED_SLOT: usize = 64;
+const MARK_SLOT: usize = 65;
+const MARK: &[u8; 32] = b"fanguard-dongle seed v1 written\0";
+
+/// Returns the Ed25519 seed, creating it on first boot. In developer mode
+/// these slots are readable by any firmware flashed onto the chip.
+fn load_or_create_seed(xns: &xous_names::XousNames) -> [u8; 32] {
+    let keys = keystore::Keystore::new(xns);
+    if matches!(keys.read_app_key(MARK_SLOT), Ok(mark) if &mark == MARK) {
+        return keys.read_app_key(SEED_SLOT).expect("cannot read the key seed");
+    }
+    log::info!("no key yet, generating one");
+    let mut trng = bao1x_hal_service::trng::Trng::new(xns).expect("cannot reach the TRNG");
+    let mut seed = [0u8; 32];
+    trng.fill_bytes_via_next(&mut seed);
+    keys.write_app_key(SEED_SLOT, &seed).expect("cannot store the key seed");
+    let stored = keys.read_app_key(SEED_SLOT).expect("cannot read back the key seed");
+    assert!(stored == seed, "key seed did not read back as written");
+    keys.write_app_key(MARK_SLOT, MARK).expect("cannot store the key marker");
+    seed
+}
+
+fn send(usb: &UsbHid, reply: &str) {
+    let mut rest = reply.as_bytes();
+    while !rest.is_empty() {
+        match usb.serial_send(rest) {
+            // 0: no host is listening; there is nobody to tell.
+            Ok(0) | Err(_) => return,
+            Ok(n) => rest = &rest[n..],
+        }
+    }
+}
+
+fn main() -> ! {
+    log_server::init_wait().unwrap();
+    log::set_max_level(log::LevelFilter::Info);
+    log::info!("fanguard dongle, PID {}", xous::process::id());
+
+    let hal = bao1x_hal_service::Hal::new();
+    hal.set_preemption(true);
+    let xns = xous_names::XousNames::new().unwrap();
+
+    let iox = IoxHal::new();
+    iox.setup_pin(
+        BUTTON_PORT,
+        BUTTON_PIN,
+        Some(IoxDir::Input),
+        Some(IoxFunction::Gpio),
+        Some(IoxEnable::Enable), // schmitt trigger
+        Some(IoxEnable::Enable), // pull-up
+        None,
+        None,
+    );
+
+    let mut dongle = Dongle::new(load_or_create_seed(&xns));
+
+    // USB serial is read on its own thread, so the button can be sampled
+    // while waiting for the host.
+    let (tx, rx) = mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        let usb = UsbHid::new();
+        loop {
+            if tx.send(usb.serial_wait_ascii(Some('\n'))).is_err() {
+                return;
+            }
+        }
+    });
+
+    let usb = UsbHid::new();
+    let start = Instant::now();
+    loop {
+        let received = if dongle.is_armed() {
+            rx.recv_timeout(SAMPLE).ok()
+        } else {
+            Some(rx.recv().expect("serial thread died"))
+        };
+        let now_ms = start.elapsed().as_millis() as u64;
+        let mut reply = String::new();
+        if let Some(text) = received {
+            reply.push_str(&dongle.receive(text.as_bytes(), now_ms));
+        }
+        if dongle.is_armed() {
+            let pressed = iox.get_gpio_pin_value(BUTTON_PORT, BUTTON_PIN) == IoxValue::Low;
+            reply.push_str(&dongle.tick(pressed, now_ms));
+        }
+        if !reply.is_empty() {
+            send(&usb, &reply);
+        }
+    }
+}
