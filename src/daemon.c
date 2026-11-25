@@ -996,12 +996,12 @@ static void follow_folder(const char *dir)
 }
 
 /*
- * Folders still to be marked and listed. Scanning runs in slices of
- * SCAN_BUDGET entries, so a large folder added at run time does not hold up
- * permission events, approver deadlines or shutdown. Each folder is marked
- * and followed before it is listed, so entries created meanwhile are either
- * listed or reported. Only stats and lists: it never opens a file, so it
- * cannot block on its own marks.
+ * Folders still to be listed. Scanning runs in slices of SCAN_BUDGET
+ * entries, so a large folder added at run time does not hold up permission
+ * events, approver deadlines or shutdown. Each folder is marked and followed
+ * when it is queued, before it is listed, so entries created meanwhile are
+ * either listed or reported. Only stats and lists: it never opens a file, so
+ * it cannot block on its own marks.
  */
 struct scan_job {
 	char *path;
@@ -1016,7 +1016,9 @@ static bool scan_pending(void)
 	return scan_dir || scan_len;
 }
 
-static void scan_push(const char *path, dev_t dev)
+/* Marks and follows a folder and queues it to be listed. Returns false,
+ * after logging why, if the folder is not watched. */
+static bool scan_push(const char *path, dev_t dev)
 {
 	if (scan_len == scan_cap) {
 		size_t ncap = scan_cap ? scan_cap * 2 : 16;
@@ -1029,29 +1031,32 @@ static void scan_push(const char *path, dev_t dev)
 	char *p = strdup(path);
 	if (!p)
 		goto oom;
+	if (mark(AT_FDCWD, p, true, p) < 0) {
+		free(p);
+		return false;
+	}
+	follow_folder(p);
 	scan_q[scan_len++] = (struct scan_job){ p, dev };
-	return;
+	return true;
 oom:
 	logmsg("warning: out of memory, not watching %s", esc(path));
+	return false;
 }
 
-/* Marks the next queued folder and starts listing it. A folder that cannot
- * be listed keeps its mark, so its files are still covered through it. */
+/* Starts listing the next queued folder. A folder that cannot be listed
+ * keeps its mark, so its files are still covered through it. */
 static void scan_next_dir(void)
 {
 	while (!scan_dir && scan_len) {
 		scan_cur = scan_q[--scan_len];
 		const char *p = scan_cur.path;
-		if (mark(AT_FDCWD, p, true, p) == 0) {
-			follow_folder(p);
-			int fd = open(p, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-			if (fd >= 0 && (scan_dir = fdopendir(fd)))
-				return;
-			logmsg("warning: cannot list %s: %s; its files are covered "
-			       "only through it", esc(p), strerror(errno));
-			if (fd >= 0)
-				close(fd);
-		}
+		int fd = open(p, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+		if (fd >= 0 && (scan_dir = fdopendir(fd)))
+			return;
+		logmsg("warning: cannot list %s: %s; its files are covered "
+		       "only through it", esc(p), strerror(errno));
+		if (fd >= 0)
+			close(fd);
 		free(scan_cur.path);
 	}
 }
@@ -1098,20 +1103,21 @@ static void scan_step(int budget)
 	}
 }
 
-static void watch_path(const char *path)
+/* Watches a path named on the command line or in the configuration file.
+ * Returns false, after logging why, if it cannot be watched. */
+static bool watch_path(const char *path)
 {
-	/* Resolve symlinks given on the command line; inside a folder, the
+	/* Resolve symlinks in a path that was named; inside a folder, the
 	 * scan does not follow them. */
 	char real[PATH_MAX];
 	struct stat st;
 	if (!realpath(path, real) || stat(real, &st) < 0) {
 		logmsg("cannot watch %s: %s", esc(path), strerror(errno));
-		return;
+		return false;
 	}
 	if (S_ISDIR(st.st_mode))
-		scan_push(real, st.st_dev);
-	else
-		mark(AT_FDCWD, real, false, real);
+		return scan_push(real, st.st_dev);
+	return mark(AT_FDCWD, real, false, real) == 0;
 }
 
 #ifdef FAN_REPORT_DFID_NAME
@@ -1329,8 +1335,16 @@ int fg_run(const struct fg_config *conf)
 #ifdef FAN_OPEN_EXEC_PERM
 	perm_mask |= FAN_OPEN_EXEC_PERM;
 #endif
+	/* A path that was named and is not watched is a secret left open, and
+	 * nobody reads the log of a daemon in the background: do not start. */
+	size_t unwatched = 0;
 	for (size_t i = 0; i < conf->n_paths; i++)
-		watch_path(conf->paths[i]);
+		unwatched += !watch_path(conf->paths[i]);
+	if (unwatched) {
+		logmsg("fanguard: not started: %zu of the %zu path(s) to watch cannot be "
+		       "watched", unwatched, conf->n_paths);
+		return 1;
+	}
 	while (scan_pending() && !stop)
 		scan_step(SCAN_BUDGET);
 	if (n_marks == 0) {

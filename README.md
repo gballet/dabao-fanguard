@@ -30,7 +30,8 @@ sudo zig-out/bin/dabao-fanguard --user "$USER" ~/.ssh
 ```
 
 The daemon runs in the foreground until it receives `SIGINT` or `SIGTERM`.
-See `--help` for the options.
+It does not start if a path it is given cannot be watched, a misspelled one
+for instance: it says which one and exits. See `--help` for the options.
 
 ## Configuration
 
@@ -46,6 +47,9 @@ a JSON array of absolute paths.
 
 Each entry means what a path on the command line means: a file, or a folder
 and the files directly inside it (with `--recursive`, its subfolders too).
+Each entry must exist when the daemon starts, or it does not start. For a
+file that is created later, list the folder it will be in; if a path is on a
+filesystem that is mounted later, start the daemon after the mount.
 
 ```sh
 sudo install -D -m 644 protected.json /etc/fanguard/protected.json

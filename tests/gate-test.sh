@@ -167,8 +167,9 @@ check "hard link made elsewhere (no -r)" "$H/hard-plain" SECRET-plain
 check "hard link to a file moved in after start (no -r)" "$H/hard-movedin2" SECRET-movedin2
 stop_fanguard
 
-# A configuration file that cannot be trusted or understood stops fanguard
-# at startup, with a message that says why.
+# A configuration file that cannot be trusted or understood, or that lists
+# a path that cannot be watched, stops fanguard at startup, with a message
+# that says why.
 bad_config() { # name, file mode, expected message, file content
 	printf '%s\n' "$4" >"$CONF"
 	chmod "$2" "$CONF"
@@ -187,6 +188,8 @@ bad_config "configuration with a relative path is refused" 644 'entry 2 is not a
 bad_config "configuration that is not a list of strings is refused" 644 \
 	'line [0-9]*, column [0-9]*: expected a JSON array' "{\"paths\": [\"$P\"]}"
 bad_config "configuration that lists nothing is refused" 644 'lists no paths' '[]'
+bad_config "configuration that lists a path that does not exist is refused" 644 \
+	"cannot watch $H/typo: No such file or directory" "[\"$P\", \"$H/typo\"]"
 
 # Without CAP_DAC_READ_SEARCH fanguard cannot follow new entries, so only
 # the marks made while an open is held cover new files.
