@@ -62,7 +62,8 @@ pub const usage =
     \\                       default:
 ++ " " ++ c.DEFAULT_SOCKET ++ "\n" ++
     \\      --switch PROFILE ask the running daemon to activate PROFILE on
-    \\                       the dongle, or no profile for "none"
+    \\                       the dongle, or no profile for "none"; for root
+    \\                       and the --user user
     \\      --status         ask the running daemon which profile is active
     \\  -h, --help           show this help
     \\

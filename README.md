@@ -187,13 +187,18 @@ one setting cannot open the files of the other.
 
 - No profile is active when the dongle is plugged in. Until one is, every
   request is denied.
-- `dabao-fanguard --switch PROFILE`, run as any user, asks the daemon to
-  activate a profile. The dongle does it only after its button has been held
-  down for 2 seconds. Approving an access is a short press, so one cannot be
-  taken for the other; being asked to hold the button when you did not ask to
-  switch means that something on the computer did.
-- `dabao-fanguard --switch none` deactivates, with no press, and
-  `dabao-fanguard --status` says which profile is active.
+- `dabao-fanguard --switch PROFILE`, run as root or as the user given with
+  `--user`, asks the daemon to activate a profile. The dongle does it only
+  after its button has been held down for 2 seconds. Approving an access is a
+  short press, so one cannot be taken for the other; being asked to hold the
+  button when you did not ask to switch means that something on the computer
+  did.
+- While it waits for the button to be held, the daemon answers no other
+  request. So after a switch that was not completed, the next one is refused
+  for twice as long as that one took.
+- `dabao-fanguard --switch none` deactivates, with no press; it is for the
+  same users. `dabao-fanguard --status`, for any user, says which profile is
+  active.
 - A request for a file of the profile that is not active is denied at once,
   and a notice says which profile it needs (at most one notice per 10
   seconds). If you did not open that file, something else tried to.

@@ -54,7 +54,7 @@ APPROVER=/usr/local/lib/fanguard-test-approver.sh
 
 id $U >/dev/null 2>&1 || useradd -m $U || exit 2
 rm -rf /home/fgtest-linked "$D" "$P" "$Q" "$H/token-link" "$H/sym" "$H/tree" \
-	"$H"/hard* "$H/moved" "$H"/incoming*
+	"$H"/hard* "$H/moved" "$H"/incoming* "$LOG-deny-profile"
 mkdir -p "$D" "$P" "$Q"
 echo SECRET-direct >"$D/id_direct"
 echo SECRET-rename >"$D/id_rename"
@@ -63,7 +63,8 @@ chown -R $U:$U "$H"
 
 # When asked about $Q/trigger, the approver also creates a file in $Q, as a
 # dialog that saves its state there might. A warning about paths that are
-# not watched is kept for the test to look at.
+# not watched is kept for the test to look at. It denies every request of the
+# profile that $LOG-deny-profile names, if that file is there.
 mkdir -p "$(dirname $APPROVER)"
 cat >$APPROVER <<EOF
 #!/bin/sh
@@ -72,6 +73,7 @@ if [ "\$FANGUARD_APPROVAL" = warning ]; then
 	printf '%s\n' "\$req" >"$LOG-warning.txt"
 	exit
 fi
+[ "\$FANGUARD_PROFILE" != "\$(cat "$LOG-deny-profile" 2>/dev/null)" ] || exit 1
 case "\$req" in *"path=$Q/trigger"*)
 	echo SECRET-approver >"$Q/id_approver"
 	chown $U:$U "$Q/id_approver" ;;
@@ -186,6 +188,31 @@ else
 	echo "FAIL  requests do not name the file's profile"
 	fails=$((fails + 1))
 fi
+
+# A file that two profiles watch needs the approval of both: an answer that
+# is remembered for one (-c 5) is not an answer for the other. The approver
+# denies each of the two in turn.
+start both -c 5 --config "$CONF"
+must sh -c "echo SECRET-both >'$P/id_both'"
+must mv "$P/id_both" "$H/spare/id_both"
+sleep 0.5
+for deny in work personal; do
+	echo $deny >"$LOG-deny-profile"
+	if out=$(cat "$H/spare/id_both" 2>&1); then
+		echo "FAIL  a file of two profiles was read although $deny denies: $out"
+		fails=$((fails + 1))
+	else
+		echo "ok    a file of two profiles is not read when $deny denies"
+	fi
+done
+rm -f "$LOG-deny-profile"
+if out=$(cat "$H/spare/id_both" 2>&1) && [ "$out" = SECRET-both ]; then
+	echo "ok    a file of two profiles is read when both allow"
+else
+	echo "FAIL  a file of two profiles is not read when both allow: $out"
+	fails=$((fails + 1))
+fi
+stop_fanguard
 
 # A configuration file that cannot be trusted or understood stops fanguard
 # at startup, with a message that says why.

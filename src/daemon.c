@@ -76,6 +76,11 @@
 #define REQ_MAX 32768 /* must stay below the pipe capacity (64 KiB) */
 #define DONGLE_RESEND_MS 500 /* repeat a command the dongle has not confirmed */
 #define NOTICE_INTERVAL_MS 10000 /* at most one "wrong profile" notice per this */
+#define APPROVER_HEAD_START_MS 300 /* the approver's time to deny, before an
+				    * answer the dongle had ready counts */
+#define CONTROL_RECV_MS 500 /* a control client has this long to send its command */
+#define SWITCH_BACKOFF 2 /* after a switch that failed, the next one waits
+			  * this many times as long as it took */
 #define MAX_FS 16
 #define SCAN_BUDGET 256 /* folder entries scanned per event-loop turn */
 
@@ -328,11 +333,14 @@ static bool pq_pop(struct pending *out)
 }
 
 /* ------------------------------------------------------- decision cache */
-/* Short-lived per-(pid, inode) memory so a program that opens the same file
- * several times in a row does not produce a burst of prompts. With a dongle
- * only denials are remembered: every access needs a press of its own. */
+/* Short-lived per-(profile, pid, inode) memory so a program that opens the
+ * same file several times in a row does not produce a burst of prompts. With
+ * a dongle only denials are remembered: every access needs a press of its
+ * own. A file marked by two profiles is asked about for each of them, and
+ * the answer for one is not the answer for the other. */
 
 struct cache_ent {
+	const struct profile *profile;
 	pid_t pid;
 	dev_t dev;
 	ino_t ino;
@@ -342,18 +350,21 @@ struct cache_ent {
 
 static struct cache_ent cache[CACHE_SLOTS];
 
-static int cache_get(pid_t pid, dev_t dev, ino_t ino) /* -1 miss, 0 deny, 1 allow */
+/* -1 miss, 0 deny, 1 allow */
+static int cache_get(const struct profile *p, pid_t pid, dev_t dev, ino_t ino)
 {
 	int64_t t = now_ms();
 	for (size_t i = 0; i < CACHE_SLOTS; i++) {
 		struct cache_ent *e = &cache[i];
-		if (e->expires > t && e->pid == pid && e->dev == dev && e->ino == ino)
+		if (e->expires > t && e->profile == p && e->pid == pid && e->dev == dev &&
+		    e->ino == ino)
 			return e->allow;
 	}
 	return -1;
 }
 
-static void cache_put(pid_t pid, dev_t dev, ino_t ino, bool allow, int ttl_s)
+static void cache_put(const struct profile *p, pid_t pid, dev_t dev, ino_t ino, bool allow,
+		      int ttl_s)
 {
 	if (ttl_s <= 0)
 		return;
@@ -367,7 +378,12 @@ static void cache_put(pid_t pid, dev_t dev, ino_t ino, bool allow, int ttl_s)
 		if (cache[i].expires < slot->expires)
 			slot = &cache[i];
 	}
-	*slot = (struct cache_ent){ pid, dev, ino, allow, t + (int64_t)ttl_s * 1000 };
+	*slot = (struct cache_ent){ p, pid, dev, ino, allow, t + (int64_t)ttl_s * 1000 };
+}
+
+static void cache_clear(void)
+{
+	memset(cache, 0, sizeof cache);
 }
 
 /* ------------------------------------------------------ exec follow-ups */
@@ -376,14 +392,15 @@ static void cache_put(pid_t pid, dev_t dev, ino_t ino, bool allow, int ttl_s)
  * raises FAN_OPEN_EXEC_PERM and then, from that same open, a plain
  * FAN_OPEN_PERM; a script is then opened once more, by its interpreter. So
  * an allowed exec covers the next EXEC_FOLLOW_UPS opens of that file by that
- * process, each once and only for a moment. Anything else asks again:
- * another process, another file, another exec.
+ * process in the same profile, each once and only for a moment. Anything else
+ * asks again: another process, another file, another exec, another profile.
  */
 #define EXEC_FOLLOW_UPS 2
 #define EXEC_FOLLOW_MS 2000
 #define EXEC_GRANTS 8
 
 struct exec_grant {
+	const struct profile *profile;
 	pid_t pid;
 	dev_t dev;
 	ino_t ino;
@@ -393,7 +410,7 @@ struct exec_grant {
 
 static struct exec_grant exec_grants[EXEC_GRANTS];
 
-static void exec_grant_put(pid_t pid, dev_t dev, ino_t ino)
+static void exec_grant_put(const struct profile *p, pid_t pid, dev_t dev, ino_t ino)
 {
 	int64_t t = now_ms();
 	struct exec_grant *slot = &exec_grants[0];
@@ -406,18 +423,19 @@ static void exec_grant_put(pid_t pid, dev_t dev, ino_t ino)
 		if (g->expires < slot->expires)
 			slot = g;
 	}
-	*slot = (struct exec_grant){ pid, dev, ino, EXEC_FOLLOW_UPS, t + EXEC_FOLLOW_MS };
+	*slot = (struct exec_grant){ p, pid, dev, ino, EXEC_FOLLOW_UPS, t + EXEC_FOLLOW_MS };
 }
 
-/* Uses up one follow-up open, if the process has one left for the file fd. */
-static bool exec_grant_take(pid_t pid, int fd)
+/* Uses up one follow-up open, if the process has one left in profile p for
+ * the file fd. */
+static bool exec_grant_take(const struct profile *p, pid_t pid, int fd)
 {
 	int64_t t = now_ms();
 	struct stat st;
 	bool have_st = false;
 	for (size_t i = 0; i < EXEC_GRANTS; i++) {
 		struct exec_grant *g = &exec_grants[i];
-		if (g->left == 0 || g->expires <= t || g->pid != pid)
+		if (g->left == 0 || g->expires <= t || g->profile != p || g->pid != pid)
 			continue;
 		if (!have_st && fstat(fd, &st) < 0)
 			return false;
@@ -487,7 +505,7 @@ static void drain_events(const struct profile *p)
 #ifdef FAN_OPEN_EXEC_PERM
 			is_exec = m->mask & FAN_OPEN_EXEC_PERM;
 #endif
-			if (!is_exec && exec_grant_take(m->pid, m->fd)) {
+			if (!is_exec && exec_grant_take(p, m->pid, m->fd)) {
 				respond(p, m->fd, true);
 				continue;
 			}
@@ -535,7 +553,7 @@ static int dongle_fd = -1;
 
 /* What the dongle has said since a command was sent. */
 struct dongle_reply {
-	bool confirmed;     /* it has the command and is waiting for the button */
+	bool confirmed;     /* it has the command and waits, or waited, for the button */
 	bool approved;      /* button pressed, signature verified */
 	bool denied;        /* it gave up on the request */
 	bool inactive;      /* it refused: the request's profile is not active */
@@ -616,7 +634,7 @@ static void dongle_read(const struct fg_dongle_expect *expect, struct dongle_rep
 		case FG_DONGLE_NONE: return;
 		case FG_DONGLE_ARMED:
 		case FG_DONGLE_SWITCHING: r->confirmed = true; break;
-		case FG_DONGLE_APPROVED: r->approved = true; break;
+		case FG_DONGLE_APPROVED: r->approved = r->confirmed = true; break;
 		case FG_DONGLE_DENIED: r->denied = true; break;
 		case FG_DONGLE_INACTIVE: r->inactive = true; break;
 		case FG_DONGLE_BAD_SIGNATURE: r->bad_signature = true; break;
@@ -867,6 +885,32 @@ enum outcome {
 	INACTIVE, /* denied by the dongle: the file's profile is not the active one */
 };
 
+/* What the dongle has said in answer to q, if anything yet: sets *out and
+ * returns the reason. */
+static const char *dongle_verdict(const struct question *q, const struct dongle_reply *r,
+				  enum outcome *out)
+{
+	*out = DENIED;
+	if (r->approved) {
+		*out = ALLOWED;
+		return "button pressed";
+	}
+	if (q->is_switch && r->profile && !strcmp(r->said.active, q->profile)) {
+		*out = ALLOWED;
+		return strcmp(q->profile, FG_NO_PROFILE) ? "it is the active profile now" :
+							   "no profile is active now";
+	}
+	if (r->inactive) {
+		*out = INACTIVE;
+		return "its profile is not the active one";
+	}
+	if (r->bad_signature)
+		return "signed by a key that is not the enrolled one";
+	if (r->denied || r->kept)
+		return "the dongle gave up";
+	return NULL;
+}
+
 /* Gets the answer to q: from the approver's exit status, or from the dongle
  * while the approver shows what is asked. */
 static enum outcome answer(const struct question *q)
@@ -883,6 +927,7 @@ static enum outcome answer(const struct question *q)
 	const char *why = NULL; /* set once the answer is known */
 	struct dongle_reply dongle = { 0 };
 	int64_t deadline = now_ms() + (int64_t)cfg.timeout_s * 1000, resend_at = 0;
+	int64_t shown_at = 0; /* when the approver was started */
 
 	/* Meanwhile, keep reading fanotify events: the approver's own accesses
 	 * are answered at once, all others are queued for later. */
@@ -923,6 +968,7 @@ static enum outcome answer(const struct question *q)
 			close(in[1]);
 			/* if < 0: poll every 100 ms */
 			pidfd = (int)syscall(SYS_pidfd_open, pid, 0);
+			shown_at = now;
 		}
 
 		struct pollfd fds[2 * FG_MAX_PROFILES + 2];
@@ -935,6 +981,10 @@ static enum outcome answer(const struct question *q)
 			wait = 100;
 		if (q->by_dongle && !dongle.confirmed && wait > DONGLE_RESEND_MS)
 			wait = DONGLE_RESEND_MS;
+		/* Look again when the approver's head start is over. */
+		int64_t head_start = shown_at + APPROVER_HEAD_START_MS - now;
+		if (q->by_dongle && running && head_start > 0 && wait > head_start)
+			wait = head_start;
 		if (scan_pending())
 			wait = 0;
 		if (poll(fds, n + 2, (int)wait) < 0) {
@@ -957,25 +1007,22 @@ static enum outcome answer(const struct question *q)
 				why = "approver denied";
 			}
 		}
-		/* After the approver, so that its denial stands even if the
-		 * dongle's answer arrived at the same moment. */
-		if (!why && fds[n + 1].revents) {
+		if (!why && fds[n + 1].revents)
 			dongle_read(&q->expect, &dongle);
-			if (dongle.approved) {
-				out = ALLOWED;
-				why = "button pressed";
-			} else if (q->is_switch && dongle.profile &&
-				   !strcmp(dongle.said.active, q->profile)) {
-				out = ALLOWED;
-				why = strcmp(q->profile, FG_NO_PROFILE) ? "it is the active profile now" :
-									  "no profile is active now";
-			} else if (dongle.inactive) {
-				out = INACTIVE;
-				why = "its profile is not the active one";
-			} else if (dongle.bad_signature) {
-				why = "signed by a key that is not the enrolled one";
-			} else if (dongle.denied || dongle.kept) {
-				why = "the dongle gave up";
+		/* After the approver, so that its denial stands even if the
+		 * dongle's answer arrived at the same moment. A yes that took
+		 * the button can even arrive together with the dongle's
+		 * confirmation, before anyone was shown the question: it is
+		 * kept until the approver has been started and has had its
+		 * head start to deny. */
+		if (!why) {
+			enum outcome said;
+			const char *reason = dongle_verdict(q, &dongle, &said);
+			bool shown = pid >= 0 &&
+				     (exited || now_ms() - shown_at >= APPROVER_HEAD_START_MS);
+			if (reason && (said != ALLOWED || !dongle.confirmed || shown)) {
+				out = said;
+				why = reason;
 			}
 		}
 	}
@@ -1026,7 +1073,11 @@ static bool switch_profile(const char *name)
 	};
 	q.cmd_len = fg_dongle_switch_cmd(cstr(name), q.cmd, sizeof q.cmd);
 	logmsg("request: activate profile %s", name);
-	return answer(&q) == ALLOWED;
+	if (answer(&q) != ALLOWED)
+		return false;
+	/* What was denied for want of this profile can be asked again at once. */
+	cache_clear();
+	return true;
 }
 
 /* Tells the user that an access was denied because its profile is not the
@@ -1143,7 +1194,7 @@ static void handle_event(const struct pending *ev)
 		return;
 	}
 
-	int cached = cache_get(ev->pid, st.st_dev, st.st_ino);
+	int cached = cache_get(p, ev->pid, st.st_dev, st.st_ino);
 	if (cached >= 0) {
 		respond(p, ev->fd, cached);
 		return;
@@ -1214,20 +1265,37 @@ static void handle_event(const struct pending *ev)
 		notify_inactive(p, req, n);
 
 	if (!allow || !cfg.dongle)
-		cache_put(ev->pid, st.st_dev, st.st_ino, allow, cfg.cache_s);
+		cache_put(p, ev->pid, st.st_dev, st.st_ino, allow, cfg.cache_s);
 	if (allow && is_exec)
-		exec_grant_put(ev->pid, st.st_dev, st.st_ino);
+		exec_grant_put(p, ev->pid, st.st_dev, st.st_ino);
 }
 
 /* -------------------------------------------------------- control socket */
 /*
  * Where "fanguard --switch" and "fanguard --status" reach the running daemon:
  * one command line per connection, one answer line back. Any user may
- * connect: a switch needs the dongle's button anyway, and switching to no
- * profile only takes rights away.
+ * connect and ask which profile is active. Switching, to no profile too, is
+ * for root and the user given with --user: a switch keeps the daemon from
+ * its other work until the button has been held or the time is up, and has
+ * the approver show a dialog, so not everyone gets to ask for one.
  */
 
 static int control_fd = -1;
+
+/* The client whose command is being received. One at a time: the others
+ * wait to be accepted. What it sends is taken as it comes, between other
+ * events, so a client that is slow holds nothing up; its whole line must be
+ * there by `deadline`. */
+static struct {
+	int fd; /* -1: none */
+	char line[64];
+	size_t len;
+	int64_t deadline;
+} client = { .fd = -1 };
+
+/* A switch that fails has kept the daemon busy for nothing, so the next one
+ * is refused until SWITCH_BACKOFF times as long has passed. */
+static int64_t switch_again_at;
 
 static void control_open(void)
 {
@@ -1250,48 +1318,84 @@ static void control_open(void)
 	control_fd = fd;
 }
 
-/* Serves one connection. A client that sends nothing is dropped after half
- * a second. */
-static void control_serve(void)
+static void control_accept(void)
 {
-	int fd = accept4(control_fd, NULL, NULL, SOCK_CLOEXEC);
+	int fd = accept4(control_fd, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
 	if (fd < 0)
 		return;
-	struct timeval tv = { .tv_usec = 500000 };
-	setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
-	setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+	client.fd = fd;
+	client.len = 0;
+	client.deadline = now_ms() + CONTROL_RECV_MS;
+}
 
-	char line[64], reply[128], name[FG_PROFILE_MAX + 1];
-	size_t len = 0;
-	ssize_t n;
-	while (len < sizeof line && !memchr(line, '\n', len) &&
-	       (n = read(fd, line + len, sizeof line - len)) > 0)
-		len += (size_t)n;
+static bool may_switch(int fd)
+{
+	struct ucred peer;
+	socklen_t len = sizeof peer;
+	return getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &len) == 0 &&
+	       (peer.uid == 0 || (cfg.run_as && peer.uid == cfg.uid));
+}
 
+/* Carries out the command that the client on fd sent, and answers it. The
+ * answer is short enough never to wait for the client to read. */
+static void control_answer(int fd, struct fg_str line)
+{
+	char reply[160], name[FG_PROFILE_MAX + 1];
 	struct fg_str arg;
-	switch (fg_parse_control((struct fg_str){ line, len }, &arg)) {
+	switch (fg_parse_control(line, &arg)) {
 	case FG_CONTROL_STATUS:
 		if (dongle_status(name))
 			snprintf(reply, sizeof reply, "ok %s\n", name);
 		else
 			snprintf(reply, sizeof reply, "error the dongle does not answer\n");
 		break;
-	case FG_CONTROL_SWITCH:
+	case FG_CONTROL_SWITCH: {
 		/* fg_parse_control() checked the length of the name */
 		memcpy(name, arg.ptr, arg.len);
 		name[arg.len] = '\0';
-		if (strcmp(name, FG_NO_PROFILE) && !find_profile(name))
+		/* Deactivating takes no press, so it cannot keep the daemon busy. */
+		bool press = strcmp(name, FG_NO_PROFILE);
+		int64_t t0 = now_ms();
+		if (!may_switch(fd)) {
+			snprintf(reply, sizeof reply, "error only root%s%s can switch profiles\n",
+				 cfg.run_as ? " and " : "", cfg.run_as ? cfg.run_as : "");
+		} else if (press && !find_profile(name)) {
 			snprintf(reply, sizeof reply, "error no profile \"%s\" is configured\n", name);
-		else if (switch_profile(name))
+		} else if (press && t0 < switch_again_at) {
+			snprintf(reply, sizeof reply, "error the last switch was not completed; "
+				 "try again in %lld second(s)\n",
+				 (long long)(switch_again_at - t0 + 999) / 1000);
+		} else if (switch_profile(name)) {
 			snprintf(reply, sizeof reply, "ok %s\n", name);
-		else
+		} else {
+			int64_t t1 = now_ms();
+			if (press)
+				switch_again_at = t1 + SWITCH_BACKOFF * (t1 - t0);
 			snprintf(reply, sizeof reply, "error profile \"%s\" was not activated\n", name);
+		}
 		break;
+	}
 	default:
 		snprintf(reply, sizeof reply, "error unknown command\n");
 	}
 	if (write(fd, reply, strlen(reply)) < 0)
 		logmsg("control: %s", strerror(errno));
+}
+
+/* Takes what the client has sent so far. Once its line is complete, or its
+ * time is up, carries out what it sent and drops it. */
+static void control_receive(void)
+{
+	ssize_t n = read(client.fd, client.line + client.len, sizeof client.line - client.len);
+	if (n > 0)
+		client.len += (size_t)n;
+	bool more = n > 0 || (n < 0 && (errno == EAGAIN || errno == EINTR));
+	if (more && client.len < sizeof client.line &&
+	    !memchr(client.line, '\n', client.len) && now_ms() < client.deadline)
+		return;
+	int fd = client.fd;
+	client.fd = -1;
+	control_answer(fd, (struct fg_str){ client.line, client.len });
 	close(fd);
 }
 
@@ -1776,11 +1880,20 @@ int fg_run(const struct fg_config *conf)
 		if (stop)
 			break;
 		stop_warner(false);
-		struct pollfd fds[2 * FG_MAX_PROFILES + 2];
+		struct pollfd fds[2 * FG_MAX_PROFILES + 3];
 		size_t n = poll_profiles(fds);
-		fds[n] = (struct pollfd){ .fd = control_fd, .events = POLLIN };
-		fds[n + 1] = (struct pollfd){ .fd = warner_fd, .events = POLLIN };
-		if (poll(fds, n + 2, scan_pending() ? 0 : -1) < 0) {
+		fds[n] = (struct pollfd){ .fd = client.fd < 0 ? control_fd : -1, .events = POLLIN };
+		fds[n + 1] = (struct pollfd){ .fd = client.fd, .events = POLLIN };
+		fds[n + 2] = (struct pollfd){ .fd = warner_fd, .events = POLLIN };
+		int64_t wait = -1;
+		if (scan_pending()) {
+			wait = 0;
+		} else if (client.fd >= 0) {
+			wait = client.deadline - now_ms();
+			if (wait < 0)
+				wait = 0;
+		}
+		if (poll(fds, n + 3, (int)wait) < 0) {
 			if (errno == EINTR)
 				continue;
 			perror("poll");
@@ -1788,7 +1901,9 @@ int fg_run(const struct fg_config *conf)
 		}
 		serve_profiles(fds);
 		if (fds[n].revents & POLLIN)
-			control_serve();
+			control_accept();
+		else if (client.fd >= 0 && (fds[n + 1].revents || now_ms() >= client.deadline))
+			control_receive();
 	}
 
 	/* Deny whatever is still queued. Closing the groups removes the marks,
