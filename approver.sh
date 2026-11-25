@@ -12,8 +12,9 @@
 #           the button is pressed or the request times out.
 #   warning Not a request: fanguard has started, but some of the paths it
 #           was given cannot be watched. stdin has "count=N" and one
-#           "unwatched=PATH" line for each. The exit status means nothing,
-#           and fanguard does not wait for the dialog to be closed.
+#           "unwatched=PATH" line for each. The exit status means nothing.
+#           fanguard does not wait: this may run until there is a user to
+#           tell, and fanguard ends it when fanguard itself stops.
 
 op= path= pid= uid= comm= exe= count= unwatched=
 while IFS='=' read -r k v; do
@@ -36,15 +37,39 @@ if [ "${FANGUARD_APPROVAL:-dialog}" = warning ]; then
 $unwatched
 
 Correct them in fanguard's configuration file or on its command line, then restart fanguard. Its log says why each one cannot be watched."
-	if [ -z "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
-		echo "fanguard: $msg" >&2
-	elif command -v zenity >/dev/null 2>&1; then
-		zenity --warning --no-markup --title="$title" --text="$msg"
-	elif command -v kdialog >/dev/null 2>&1; then
-		kdialog --title "$title" --sorry "$msg"
-	else
-		echo "fanguard: $msg" >&2
+	body=$(printf '%s\n' "$msg" | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g')
+
+	# A notification goes to the user's desktop session over its message
+	# bus, where systemd puts it. That takes no display, so it also works
+	# for a fanguard started at boot, once the user has logged in.
+	notify() {
+		command -v notify-send >/dev/null 2>&1 &&
+			DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=/run/user/$(id -u)/bus}" \
+				notify-send --urgency=critical --app-name=fanguard "$title" "$body" 2>/dev/null
+	}
+	dialog() {
+		[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] || return 1
+		if command -v zenity >/dev/null 2>&1; then
+			zenity --warning --no-markup --title="$title" --text="$msg"
+		elif command -v kdialog >/dev/null 2>&1; then
+			kdialog --title "$title" --sorry "$msg"
+		else
+			return 1
+		fi
+	}
+	if notify || dialog; then
+		exit 0
 	fi
+	if ! command -v notify-send >/dev/null 2>&1; then
+		echo "fanguard: cannot show the user this warning: that takes notify-send" >&2
+		exit 0
+	fi
+	# Nobody is logged in yet, or their desktop is not up: try again until
+	# the notification is taken.
+	echo "fanguard: no desktop session to show the warning in yet, waiting for one" >&2
+	until notify; do
+		sleep 5
+	done
 	exit 0
 fi
 

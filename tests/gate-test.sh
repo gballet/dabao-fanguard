@@ -213,6 +213,59 @@ else
 fi
 stop_fanguard
 
+# The real approver warns with a notification. While nobody is logged in
+# (here: while the stand-in for notify-send fails) it keeps the warning, and
+# gives it once somebody is, but not after fanguard has stopped. Nothing at
+# all can be watched this time: fanguard stays up all the same, to warn.
+REAL=/usr/local/lib/fanguard-test-approver-real.sh
+BIN=$LOG-bin
+install -m 755 "$(dirname "$0")/../approver.sh" $REAL
+mkdir -p "$BIN"
+cat >"$BIN/notify-send" <<EOF
+#!/bin/sh
+[ -e "$LOG-logged-in" ] || exit 1
+printf '%s\n' "\$@" >"$LOG-notified.txt"
+EOF
+chmod 755 "$BIN/notify-send"
+printf '["%s"]\n' "$H/typo" >"$CONF"
+notified() { # seconds to wait for a notification that names the path
+	for _ in $(seq $(($1 * 5))); do
+		grep -q "^ *$H/typo\$" "$LOG-notified.txt" 2>/dev/null && return
+		sleep 0.2
+	done
+	return 1
+}
+not() { ! "$@"; }
+expect() { # name, then a command that must succeed
+	name=$1
+	shift
+	if "$@"; then
+		echo "ok    $name"
+	else
+		echo "FAIL  $name"
+		fails=$((fails + 1))
+	fi
+}
+start_unseen() { # log name: fanguard with a warning that nobody can see yet
+	rm -f "$LOG-logged-in" "$LOG-notified.txt"
+	WRAP="env PATH=$BIN:$PATH"
+	start "$1" -a $REAL --config "$CONF"
+	WRAP=
+	for _ in $(seq 25); do
+		grep -q 'no desktop session' "$LOG-$1.log" && return
+		sleep 0.2
+	done
+}
+start_unseen login
+expect "no notification while nobody is logged in" not notified 1
+: >"$LOG-logged-in"
+expect "notification once somebody is logged in" notified 10
+stop_fanguard
+start_unseen stopped
+stop_fanguard
+: >"$LOG-logged-in"
+expect "no notification from a fanguard that has stopped" not notified 7
+
 # Without CAP_DAC_READ_SEARCH fanguard cannot follow new entries, so only
 # the marks made while an open is held cover new files.
 WRAP="setpriv --inh-caps=-dac_read_search --bounding-set=-dac_read_search"

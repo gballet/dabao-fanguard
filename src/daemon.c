@@ -869,38 +869,60 @@ static void note_unwatched(const char *path)
 		unwatched_len += (size_t)n;
 }
 
+/* The approver that is out to warn the user, while it runs. It may run for
+ * long: started at boot, it has nobody to tell until the user logs in. */
+static pid_t warner_pid;
+static int warner_fd = -1; /* its pidfd: readable once it has exited */
+
 /* Has the approver program tell the user which paths are not watched: a
  * line in the log of a daemon in the background is a line nobody reads.
- * Does not wait for the user to close the notice. */
+ * Does not wait for it. */
 static void warn_user(void)
 {
 	char head[64];
 	int head_len = snprintf(head, sizeof head, "fanguard-warning-v1\ncount=%zu\n",
 				n_unwatched);
-	int in[2], status = 0;
+	int in[2];
 	pid_t pid = -1;
 	if (pipe2(in, O_CLOEXEC) == 0 && (pid = fork()) < 0) {
 		close(in[0]);
 		close(in[1]);
 	}
-	if (pid == 0) {
-		/* Forks again and exits, so that the notice, which may stay up
-		 * for hours, is not a child that has to be waited for. */
-		pid = fork();
-		if (pid != 0)
-			_exit(pid < 0);
+	if (pid < 0) {
+		logmsg("warning: cannot start the approver to show this to the user: %s",
+		       strerror(errno));
+		return;
+	}
+	if (pid == 0)
 		exec_approver(in[0], "warning");
-	}
-	if (pid > 0) {
-		close(in[0]);
-		write_all(in[1], head, (size_t)head_len);
-		write_all(in[1], unwatched, unwatched_len);
-		close(in[1]);
-		while (waitpid(pid, &status, 0) < 0 && errno == EINTR)
-			;
-	}
-	if (pid < 0 || status != 0)
-		logmsg("warning: cannot start the approver to show this to the user");
+	/* Also here, so that stop_warner() finds the group however soon. */
+	setpgid(pid, pid);
+	close(in[0]);
+	write_all(in[1], head, (size_t)head_len);
+	write_all(in[1], unwatched, unwatched_len);
+	close(in[1]);
+	warner_pid = pid;
+	warner_fd = (int)syscall(SYS_pidfd_open, pid, 0);
+}
+
+/* Reaps the warning approver if it is done, or with `now` set kills it:
+ * a warning from a fanguard that has stopped would no longer be true. */
+static void stop_warner(bool now)
+{
+	if (!warner_pid)
+		return;
+	if (now)
+		kill(-warner_pid, SIGKILL);
+	pid_t r;
+	do
+		r = waitpid(warner_pid, NULL, now ? 0 : WNOHANG);
+	while (r < 0 && errno == EINTR);
+	if (r == 0)
+		return; /* still at it */
+	warner_pid = 0;
+	if (warner_fd >= 0)
+		close(warner_fd);
+	warner_fd = -1;
 }
 
 /* -------------------------------------------------------- one decision */
@@ -1391,7 +1413,8 @@ int fg_run(const struct fg_config *conf)
 		if (!watch_path(conf->paths[i]))
 			note_unwatched(conf->paths[i]);
 	/* Stopping here would leave the other paths without protection too, so
-	 * carry on with those, and make sure the user hears about the rest. */
+	 * carry on with those, and make sure the user hears about the rest:
+	 * even with nothing left to watch, stay up for that. */
 	if (n_unwatched) {
 		logmsg("warning: %zu of the %zu path(s) to watch cannot be watched and "
 		       "are NOT protected", n_unwatched, conf->n_paths);
@@ -1399,10 +1422,6 @@ int fg_run(const struct fg_config *conf)
 	}
 	while (scan_pending() && !stop)
 		scan_step(SCAN_BUDGET);
-	if (n_marks == 0) {
-		logmsg("nothing to watch, exiting");
-		return 1;
-	}
 	logmsg("fanguard: %d mark(s) active, approver %s%s%s%s", n_marks, cfg.approver,
 	       cfg.run_as ? " running as " : "", cfg.run_as ? cfg.run_as : "",
 	       cfg.dongle ? ", approval by dongle" : "");
@@ -1413,11 +1432,13 @@ int fg_run(const struct fg_config *conf)
 			handle_event(&ev);
 		if (stop)
 			break;
-		struct pollfd pfd[2] = {
+		stop_warner(false);
+		struct pollfd pfd[3] = {
 			{ .fd = fan_fd, .events = POLLIN },
 			{ .fd = notif_fd, .events = POLLIN },
+			{ .fd = warner_fd, .events = POLLIN },
 		};
-		if (poll(pfd, 2, scan_pending() ? 0 : -1) < 0) {
+		if (poll(pfd, 3, scan_pending() ? 0 : -1) < 0) {
 			if (errno == EINTR)
 				continue;
 			perror("poll");
@@ -1435,6 +1456,7 @@ int fg_run(const struct fg_config *conf)
 	drain_events();
 	while (pq_pop(&ev))
 		respond(ev.fd, false);
+	stop_warner(true);
 	close(fan_fd);
 	dongle_close();
 	logmsg("fanguard: stopped");

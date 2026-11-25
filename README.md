@@ -34,9 +34,12 @@ See `--help` for the options.
 
 A path that cannot be watched, a misspelled one for instance, does not stop
 the daemon: it protects the other paths, logs the one it cannot watch, and
-has the approver show a warning that lists what is left unprotected. A
-program given with `--approver` is run for this with
-`FANGUARD_APPROVAL=warning`; see `approver.sh`.
+has the approver warn the user with a list of what is left unprotected.
+`approver.sh` sends a desktop notification for this (it needs `notify-send`)
+to the user given with `--user`. If the daemon was started at boot, nobody is
+logged in to see it, so the approver keeps trying until that user's desktop
+session takes the notification. A program given with `--approver` is run for
+this with `FANGUARD_APPROVAL=warning`; see `approver.sh`.
 
 ## Configuration
 
