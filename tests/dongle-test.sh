@@ -11,9 +11,10 @@
 #
 # Two profiles are watched: "personal" (the folder vault) and "work" (the
 # folder office). The test approver never denies, except where a check below
-# says so. So an access succeeds exactly when the file's profile is the active
-# one and the simulated button is pressed. fanguard runs with its default
-# decision cache, which must not let a press count twice.
+# says so. So an access succeeds exactly when the simulated button is pressed
+# and the key that signs is the one enrolled for the file's profile. fanguard
+# runs with its default decision cache, which must not let a press count
+# twice.
 
 set -u
 export LC_ALL=C
@@ -33,9 +34,6 @@ command -v socat >/dev/null || { echo "socat is not installed"; exit 2; }
 id $U >/dev/null 2>&1 || useradd -m $U || exit 2
 rm -rf "$D" "$O" "$W"
 mkdir -p "$D" "$O" "$W/keys"
-: >"$W/shown"
-: >"$W/notices"
-chmod 666 "$W/shown" "$W/notices" # the approver may run as $U
 echo SECRET-vault >"$D/secret"
 echo SECRET-refused >"$D/refused"
 echo SECRET-snoop >"$D/snoop"
@@ -55,22 +53,15 @@ cat >"$W/protected.json" <<EOF
 }
 EOF
 
-# The approver shows nothing, but records in $W/shown what it is asked to
-# show. When asked to allow an access, it denies "refused"; for "snoop" it
-# tries to read the secret itself; for "late" it denies once $W/deny-now
-# exists. It cancels a profile switch if $W/cancel-switch exists, and it
-# records the notices it is given.
+# The approver shows nothing, but records in $W/shown the profile and the
+# file it is asked to show. It denies "refused"; for "snoop" it tries to read
+# the secret itself; for "late" it denies once $W/deny-now exists.
 mkdir -p "$(dirname $APPROVER)"
 cat >$APPROVER <<EOF
 #!/bin/sh
-case "\$FANGUARD_APPROVAL" in
-dongle) ;;
-switch) [ ! -e "$W/cancel-switch" ]; exit ;;
-inactive) echo "\$FANGUARD_PROFILE \$(grep '^path=')" >>"$W/notices"; exit 0 ;;
-*) exit 1 ;;
-esac
+[ "\$FANGUARD_APPROVAL" = dongle ] || exit 1
 req=\$(cat)
-printf '%s\n' "\$req" | grep '^path=' >>"$W/shown"
+echo "\$FANGUARD_PROFILE \$(printf '%s\n' "\$req" | grep '^path=')" >>"$W/shown"
 case "\$req" in
 *"path=$D/refused"*) exit 1 ;;
 *"path=$D/snoop"*) cat "$D/secret" >"$W/stolen" 2>/dev/null ;;
@@ -107,14 +98,11 @@ button() { # name, then pairs of seconds: wait, hold down
 	done) &
 	PRESS_PID=$!
 }
-press() { button "$1" "$2" 0.3; }  # name, seconds from now: a short press
-hold() { button "$1" "$2" 2.4; }   # name, seconds from now: a long press
-start() { # log name, dongle name, more arguments for fanguard
+press() { button "$1" "$2" 0.3; } # name, seconds from now
+start() { # log name, dongle name, key directory
 	log=$W/$1.log
-	tty=$W/$2.tty
-	shift 2
-	"$FANGUARD" -a $APPROVER -t 4 --dongle "$tty" --key-dir "$W/keys" \
-		--socket "$W/ctl.sock" --config "$W/protected.json" "$@" 2>"$log" &
+	"$FANGUARD" -a $APPROVER -t 4 --dongle "$W/$2.tty" --key-dir "$W/$3" \
+		--config "$W/protected.json" 2>"$log" &
 	FPID=$!
 	for _ in $(seq 25); do
 		grep -q 'mark(s) active' "$log" 2>/dev/null && return
@@ -126,8 +114,6 @@ start() { # log name, dongle name, more arguments for fanguard
 }
 stop_fanguard() { kill $FPID; wait $FPID 2>/dev/null; }
 as_user() { runuser -u $U -- "$@"; }
-ctl() { "$FANGUARD" --socket "$W/ctl.sock" "$@" 2>&1; } # as root
-user_ctl() { as_user "$FANGUARD" --socket "$W/ctl.sock" "$@" 2>&1; }
 
 fails=0
 ok() { echo "ok    $1"; }
@@ -147,127 +133,42 @@ denied() { # name, command...: fanguard must refuse
 		ok "$name"
 	fi
 }
-denied_at_once() { # as denied, and without waiting for the button
-	t0=$(date +%s%N)
-	denied "$@"
-	[ $((($(date +%s%N) - t0) / 1000000)) -lt 1500 ] || fail "$1: only after waiting"
-}
-is_active() { # name, profile; any user may ask
-	if [ "$(user_ctl --status)" = "$2" ]; then ok "$1"; else fail "$1: $(user_ctl --status)"; fi
-}
-switch() { # name, profile, yes|no: does the switch go through?, who asks (ctl)
-	out=$(${4:-ctl} --switch "$2")
-	rc=$?
-	if [ "$3" = yes ] && [ $rc -eq 0 ]; then
-		ok "$1"
-	elif [ "$3" = no ] && [ $rc -ne 0 ] && echo "$out" | grep -q 'not activated\|no profile'; then
-		ok "$1"
-	else
-		fail "$1: exit status $rc: $out"
-	fi
-}
 
-# ---- enrolling: a long press to activate the profile, a short one to confirm
-enroll() { "$FANGUARD" -t "$1" --dongle "$W/a.tty" --key-dir "$W/keys" --enroll "$2" 2>"$W/enroll-$3.log"; }
+# ---- enrolling: the key of each profile, confirmed with a press
+enroll() { # seconds to wait for the press, profile, log name
+	"$FANGUARD" -t "$1" --dongle "$W/a.tty" --key-dir "$W/keys" --enroll "$2" 2>"$W/enroll-$3.log"
+}
 
 start_sim a
 if enroll 2 personal none || [ -e "$W/keys/personal.pub" ]; then
-	fail "enrolling without touching the button: a key was stored"
+	fail "enrolling without a button press: a key was stored"
 else
-	ok "enrolling without touching the button stores nothing"
+	ok "enrolling without a button press stores nothing"
 fi
 stop_sim
 
 start_sim a
-hold a 0.5
-if enroll 4 personal hold-only || [ -e "$W/keys/personal.pub" ]; then
-	fail "enrolling with the long press only: a key was stored"
-else
-	ok "enrolling with the long press only stores nothing"
-fi
-wait $PRESS_PID
-stop_sim
-
 for profile in personal work; do
-	start_sim a
-	button a 0.5 2.4 0.7 0.3
+	press a 1
 	if enroll 5 $profile $profile && grep -Eqx '[0-9a-f]{64}' "$W/keys/$profile.pub"; then
-		ok "enrolling $profile with a long and a short press stores its key"
+		ok "enrolling $profile with a button press stores its key"
 	else
 		fail "enrolling $profile"
 		cat "$W/enroll-$profile.log"
 		exit 1
 	fi
 	wait $PRESS_PID
-	stop_sim
 done
+stop_sim
 if cmp -s "$W/keys/personal.pub" "$W/keys/work.pub"; then
 	fail "both profiles have the same key"
 else
 	ok "each profile has a key of its own"
 fi
 
-# ---- no profile is active when the dongle is plugged in
+# ---- approving
 start_sim a
-start approve a
-is_active "no profile is active at first" none
-press a 1
-denied_at_once "no profile active: denied, whatever the button does" as_user cat "$D/secret"
-wait $PRESS_PID
-sleep 0.5
-if grep -q "^personal path=$D/secret" "$W/notices" 2>/dev/null; then
-	ok "the user is told which profile the denied file needs"
-else
-	fail "no notice about the inactive profile: $(cat "$W/notices" 2>/dev/null)"
-fi
-
-# A client that takes its time over its command holds nothing up.
-(for _ in $(seq 12); do printf x; sleep 0.3; done) |
-	socat - "UNIX-CONNECT:$W/ctl.sock" >/dev/null 2>&1 &
-SLOW_PID=$!
-sleep 0.4
-denied_at_once "a slow client on the control socket does not hold up requests" \
-	as_user cat "$D/secret"
-wait $SLOW_PID
-
-# ---- switching is for root and the --user user (here: nobody)
-out=$(user_ctl --switch personal)
-if [ $? -ne 0 ] && echo "$out" | grep -q 'only root can switch'; then
-	ok "another user cannot ask for a switch"
-else
-	fail "another user asked for a switch: $out"
-fi
-
-# ---- activating a profile takes a long press
-press a 0.5
-switch "a short press does not activate a profile" personal no
-wait $PRESS_PID
-is_active "... and none is active after it" none
-# That attempt kept fanguard waiting for nothing, so the next one has to wait
-# twice as long as it took (4 seconds).
-t0=$(date +%s%N)
-out=$(ctl --switch personal)
-if [ $? -ne 0 ] && echo "$out" | grep -q 'try again in [0-9]* second' &&
-	[ $((($(date +%s%N) - t0) / 1000000)) -lt 1500 ]; then
-	ok "after a switch that failed, the next one is refused at once"
-else
-	fail "after a switch that failed, the next one is not refused at once: $out"
-fi
-sleep 8.5
-touch "$W/cancel-switch"
-hold a 0.5
-switch "the approver can cancel a switch" personal no
-wait $PRESS_PID
-rm "$W/cancel-switch"
-switch "a profile that is not configured cannot be activated" side-job no
-hold a 0.5
-switch "a long press activates the profile" personal yes
-wait $PRESS_PID
-is_active "... and it is reported as active" personal
-user_ctl --switch none >/dev/null
-is_active "another user cannot deactivate it" personal
-
-# ---- approving, in the active profile
+start approve a keys
 press a 1
 allowed "a button press allows" SECRET-vault as_user cat "$D/secret"
 wait $PRESS_PID
@@ -343,7 +244,7 @@ buffered() { # file to read
 }
 : >"$W/shown"
 allowed "a press that fanguard reads late allows" SECRET-vault buffered "$D/secret"
-if grep -q "^path=$D/secret" "$W/shown"; then
+if grep -qx "personal path=$D/secret" "$W/shown"; then
 	ok "... after the approver was shown the request"
 else
 	fail "a press that fanguard read late allowed a request nobody was shown"
@@ -360,71 +261,59 @@ allowed "one press runs a script" script-ran as_user "$D/run.sh"
 wait $PRESS_PID
 denied "running the script again needs another press" as_user "$D/run.sh"
 
-# ---- the other profile's files are out of reach
+# ---- profiles: the same press, the key of the file's profile
 press a 1
-denied_at_once "a press cannot allow a file of the inactive profile" as_user cat "$O/plans"
+allowed "a press allows a file of the other profile as well" SECRET-office as_user cat "$O/plans"
 wait $PRESS_PID
-# Moving a file takes no approval, but it does not change whose it is.
+if grep -qx "work path=$O/plans" "$W/shown"; then
+	ok "the approver is told which profile a file belongs to"
+else
+	fail "the approver is not told the profile: $(cat "$W/shown")"
+fi
+
+# Moving a file takes no approval, and does not change whose it is: in a
+# folder of the other profile it belongs to both, and takes a press for each.
 as_user mv "$O/moved" "$D/moved"
 sleep 0.5
 press a 1
-denied "a work file moved into a personal folder is still a work file" as_user cat "$D/moved"
+denied "one press does not allow a file of two profiles" as_user cat "$D/moved"
 wait $PRESS_PID
-
-# A denial is remembered for a few seconds, but not across a switch: the
-# process that was refused the work file asks again once work is active.
-as_user sh -c "{ read -r a <'$O/plans'; } 2>/dev/null
-	while [ ! -e '$W/retry' ]; do sleep 0.1; done
-	read -r b <'$O/plans'; echo \"\$b\"" >"$W/retry.out" 2>&1 &
-RETRY_PID=$!
-sleep 0.5
-hold a 0.5
-switch "a long press activates the other profile" work yes
+button a 1 0.3 1 0.3
+allowed "... a press for each profile does" SECRET-moved as_user cat "$D/moved"
 wait $PRESS_PID
-press a 1
-touch "$W/retry"
-wait $RETRY_PID
-if [ "$(cat "$W/retry.out")" = SECRET-office ]; then
-	ok "a denial from before the switch does not outlast it"
+if grep -q "request: open $D/moved (profile work)" "$W/approve.log" &&
+	grep -q "request: open $D/moved (profile personal)" "$W/approve.log"; then
+	ok "... each profile was asked for"
 else
-	fail "a denial from before the switch outlasts it: $(cat "$W/retry.out")"
+	fail "a file of two profiles: not asked for both"
 fi
-wait $PRESS_PID
-press a 1
-allowed "now a press allows the work file" SECRET-office as_user cat "$O/plans"
-wait $PRESS_PID
-press a 1
-denied_at_once "... and no longer a personal one" as_user cat "$D/secret"
-wait $PRESS_PID
-
-switch "deactivating needs no press" none yes
-is_active "... and leaves no profile active" none
-denied_at_once "... so nothing can be allowed" as_user cat "$O/plans"
 
 # ---- the dongle goes away and comes back
-hold a 0.5
-switch "(work is active again)" work yes
-wait $PRESS_PID
 stop_sim
-denied "dongle unplugged: denied" as_user cat "$O/plans"
+denied "dongle unplugged: denied" as_user cat "$D/secret"
 start_sim a
-is_active "dongle plugged in again: no profile is active" none
-hold a 0.5
-switch "... until one is activated" work yes
-wait $PRESS_PID
 press a 1
-allowed "... and then a button press allows" SECRET-office as_user cat "$O/plans"
+allowed "dongle plugged in again: a button press allows" SECRET-vault as_user cat "$D/secret"
+wait $PRESS_PID
+stop_fanguard
+grep -q 'ALLOWED (button pressed)' "$W/approve.log" || fail "the log does not show the button press"
+
+# ---- each profile has its own key: with the two public keys exchanged, the
+# dongle's signatures are by the wrong one
+mkdir "$W/swapped"
+cp "$W/keys/personal.pub" "$W/swapped/work.pub"
+cp "$W/keys/work.pub" "$W/swapped/personal.pub"
+start swapped a swapped
+press a 1
+denied "a signature by the key of another profile does not allow" as_user cat "$D/secret"
 wait $PRESS_PID
 stop_fanguard
 stop_sim
-grep -q 'ALLOWED (button pressed)' "$W/approve.log" || fail "the log does not show the button press"
+grep -q 'not the enrolled one' "$W/swapped.log" || fail "the log does not name the wrong key"
 
 # ---- another dongle, whose keys are not the enrolled ones
 start_sim b
-start other b --user $U
-hold b 0.5
-switch "(another dongle, personal active; the --user user may switch)" personal yes user_ctl
-wait $PRESS_PID
+start other b keys
 press b 1
 denied "a press on a dongle that is not enrolled does not allow" as_user cat "$D/secret"
 wait $PRESS_PID
@@ -435,7 +324,7 @@ grep -q 'not the enrolled one' "$W/other.log" || fail "the log does not name the
 # ---- the key files
 chmod 666 "$W/keys/work.pub"
 timeout 5 "$FANGUARD" -a $APPROVER --dongle "$W/a.tty" --key-dir "$W/keys" \
-	--socket "$W/ctl.sock" --config "$W/protected.json" 2>"$W/key.log"
+	--config "$W/protected.json" 2>"$W/key.log"
 rc=$?
 if [ $rc -eq 1 ] && grep -q 'only root can write' "$W/key.log"; then
 	ok "a key file that anyone can write is refused at startup"
@@ -444,7 +333,7 @@ else
 fi
 rm "$W/keys/work.pub"
 timeout 5 "$FANGUARD" -a $APPROVER --dongle "$W/a.tty" --key-dir "$W/keys" \
-	--socket "$W/ctl.sock" --config "$W/protected.json" 2>"$W/key.log"
+	--config "$W/protected.json" 2>"$W/key.log"
 rc=$?
 if [ $rc -eq 1 ] && grep -q 'profile "work" has no usable dongle key' "$W/key.log"; then
 	ok "a profile without an enrolled key is refused at startup"

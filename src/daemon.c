@@ -20,10 +20,9 @@
  *     is new every time).
  * Either way the access is denied after --timeout seconds.
  *
- * The dongle has a key for each profile and at most one active profile; only
- * that profile's key signs. So while one profile is active, no press of the
- * button can allow a file of another. Activating a profile is asked for over
- * the control socket (fanguard --switch) and takes a long press.
+ * The dongle has a key for each profile. A request names the profile of its
+ * file, the approver shows that name to the user, and the dongle is asked to
+ * sign with that profile's key.
  *
  * Needs root: CAP_SYS_ADMIN for fanotify, plus CAP_DAC_READ_SEARCH
  * (open_by_handle_at) to follow files linked or moved in after startup.
@@ -34,9 +33,8 @@
  *
  * This file holds the event loop and the system calls. Everything that comes
  * from outside as text (the command line, the configuration file, /proc,
- * readlink(), kernel event records, the dongle, the control socket) is
- * parsed and formatted by the Zig modules behind fanguard.h, on
- * bounds-checked slices.
+ * readlink(), kernel event records, the dongle) is parsed and formatted by
+ * the Zig modules behind fanguard.h, on bounds-checked slices.
  */
 #define _GNU_SOURCE
 #include <dirent.h>
@@ -57,14 +55,11 @@
 #include <sys/fanotify.h>
 #include <sys/ioctl.h>
 #include <sys/random.h>
-#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/syscall.h>
 #include <sys/sysmacros.h>
-#include <sys/time.h>
 #include <sys/types.h>
-#include <sys/un.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <time.h>
@@ -75,12 +70,6 @@
 #define CACHE_SLOTS 256
 #define REQ_MAX 32768 /* must stay below the pipe capacity (64 KiB) */
 #define DONGLE_RESEND_MS 500 /* repeat a command the dongle has not confirmed */
-#define NOTICE_INTERVAL_MS 10000 /* at most one "wrong profile" notice per this */
-#define APPROVER_HEAD_START_MS 300 /* the approver's time to deny, before an
-				    * answer the dongle had ready counts */
-#define CONTROL_RECV_MS 500 /* a control client has this long to send its command */
-#define SWITCH_BACKOFF 2 /* after a switch that failed, the next one waits
-			  * this many times as long as it took */
 #define MAX_FS 16
 #define SCAN_BUDGET 256 /* folder entries scanned per event-loop turn */
 
@@ -97,7 +86,6 @@ static struct {
 	bool recursive;
 	const char *dongle;  /* serial device of the dongle; NULL: no dongle */
 	const char *key_dir; /* holds PROFILE.pub for each profile */
-	const char *socket;  /* control socket */
 } cfg;
 
 /*
@@ -216,14 +204,6 @@ static const char *esc_str(struct fg_str s)
 static const char *esc(const char *s)
 {
 	return esc_str(cstr(s));
-}
-
-static struct profile *find_profile(const char *name)
-{
-	for (size_t i = 0; i < n_profiles; i++)
-		if (!strcmp(profiles[i].name, name))
-			return &profiles[i];
-	return NULL;
 }
 
 static void drain_notifications(struct profile *p);
@@ -379,11 +359,6 @@ static void cache_put(const struct profile *p, pid_t pid, dev_t dev, ino_t ino, 
 			slot = &cache[i];
 	}
 	*slot = (struct cache_ent){ p, pid, dev, ino, allow, t + (int64_t)ttl_s * 1000 };
-}
-
-static void cache_clear(void)
-{
-	memset(cache, 0, sizeof cache);
 }
 
 /* ------------------------------------------------------ exec follow-ups */
@@ -551,17 +526,12 @@ static void serve_profiles(const struct pollfd *fds)
 
 static int dongle_fd = -1;
 
-/* What the dongle has said since a command was sent. */
 struct dongle_reply {
-	bool confirmed;     /* it has the command and waits, or waited, for the button */
+	bool armed;         /* the dongle has the request, waiting for the button */
 	bool approved;      /* button pressed, signature verified */
-	bool denied;        /* it gave up on the request */
-	bool inactive;      /* it refused: the request's profile is not active */
+	bool denied;        /* the dongle gave up on the request */
 	bool bad_signature; /* signed by a key other than the expected one */
-	bool pubkey;        /* said.pubkey: the key of the profile asked about */
-	bool profile;       /* said.active: the active profile */
-	bool kept;          /* it gave up on a switch; said.active as above */
-	struct fg_dongle_said said;
+	bool pubkey;        /* the dongle reported the key of the profile asked about */
 };
 
 static void dongle_close(void)
@@ -616,8 +586,9 @@ static void dongle_send(const char *cmd, size_t len)
 }
 
 /* Reads what the dongle sent, once, and records in *r what it says about
- * what is expected. */
-static void dongle_read(const struct fg_dongle_expect *expect, struct dongle_reply *r)
+ * what is expected. A public key it reports is stored in pubkey_out. */
+static void dongle_read(const struct fg_dongle_expect *expect, uint8_t *pubkey_out,
+			struct dongle_reply *r)
 {
 	char buf[512];
 	ssize_t n = read(dongle_fd, buf, sizeof buf);
@@ -630,33 +601,27 @@ static void dongle_read(const struct fg_dongle_expect *expect, struct dongle_rep
 	}
 	struct fg_str bytes = { buf, (size_t)n };
 	for (;;) {
-		switch (fg_dongle_feed(&bytes, expect, &r->said)) {
+		switch (fg_dongle_feed(&bytes, expect, pubkey_out)) {
 		case FG_DONGLE_NONE: return;
-		case FG_DONGLE_ARMED:
-		case FG_DONGLE_SWITCHING: r->confirmed = true; break;
-		case FG_DONGLE_APPROVED: r->approved = r->confirmed = true; break;
+		case FG_DONGLE_ARMED: r->armed = true; break;
+		case FG_DONGLE_APPROVED: r->approved = true; break;
 		case FG_DONGLE_DENIED: r->denied = true; break;
-		case FG_DONGLE_INACTIVE: r->inactive = true; break;
 		case FG_DONGLE_BAD_SIGNATURE: r->bad_signature = true; break;
 		case FG_DONGLE_PUBKEY: r->pubkey = true; break;
-		case FG_DONGLE_PROFILE: r->profile = true; break;
-		case FG_DONGLE_KEPT: r->kept = true; break;
 		}
 	}
 }
 
 static bool dongle_answered(const struct dongle_reply *r)
 {
-	return r->approved || r->denied || r->inactive || r->bad_signature || r->pubkey ||
-	       r->profile || r->kept;
+	return r->approved || r->denied || r->bad_signature || r->pubkey;
 }
 
 /* Sends cmd, again every DONGLE_RESEND_MS until the dongle confirms it, and
- * waits for its answer, serving nothing else meanwhile: for use before the
- * marks exist, or for exchanges that take no button. False if no answer came
- * in time. */
+ * waits for an answer. Used before the marks exist, so nothing else needs
+ * serving meanwhile. False if no answer came in time. */
 static bool dongle_ask(const char *cmd, size_t len, const struct fg_dongle_expect *expect,
-		       int64_t timeout_ms, struct dongle_reply *r)
+		       uint8_t *pubkey_out, int64_t timeout_ms, struct dongle_reply *r)
 {
 	int64_t deadline = now_ms() + timeout_ms, resend_at = 0;
 	*r = (struct dongle_reply){ 0 };
@@ -664,54 +629,29 @@ static bool dongle_ask(const char *cmd, size_t len, const struct fg_dongle_expec
 		int64_t now = now_ms();
 		if (now >= deadline)
 			break;
-		if (!r->confirmed && now >= resend_at) {
+		if (!r->armed && now >= resend_at) {
 			dongle_send(cmd, len);
 			resend_at = now + DONGLE_RESEND_MS;
 		}
 		struct pollfd p = { .fd = dongle_fd, .events = POLLIN };
 		int64_t wait = deadline - now < DONGLE_RESEND_MS ? deadline - now : DONGLE_RESEND_MS;
 		if (poll(&p, 1, (int)wait) > 0)
-			dongle_read(expect, r);
+			dongle_read(expect, pubkey_out, r);
 		if (dongle_answered(r))
 			return true;
 	}
 	return false;
 }
 
-/* Asks the dongle which profile is active; "none" if none is. */
-static bool dongle_status(char active[static FG_PROFILE_MAX + 1])
-{
-	static const struct fg_dongle_expect nothing;
-	struct dongle_reply r;
-	if (!dongle_ready() ||
-	    !dongle_ask(FG_DONGLE_STATUS, sizeof FG_DONGLE_STATUS - 1, &nothing, 1000, &r) ||
-	    !(r.profile || r.kept))
-		return false;
-	memcpy(active, r.said.active, FG_PROFILE_MAX + 1);
-	return true;
-}
-
-/* Ends an exchange: whatever it was, the dongle stops waiting for the
- * button, and its answer to that has been read, so that nothing left over is
- * taken for the answer to the next command. */
-static void dongle_finish(void)
-{
-	char active[FG_PROFILE_MAX + 1];
-	dongle_send(FG_DONGLE_CANCEL, sizeof FG_DONGLE_CANCEL - 1);
-	if (dongle_fd >= 0 && !dongle_status(active))
-		logmsg("warning: the dongle does not answer");
-}
-
 /* --enroll: stores the public key that the dongle on cfg.dongle has for a
  * profile in the key directory. A signature over a random challenge, which
- * needs the profile active and a button press, shows that the dongle holds
- * the matching private key and that the button works. */
+ * needs a button press, shows that the dongle holds the matching private key
+ * and that the button works. */
 static int enroll(const char *name)
 {
 	const struct fg_str profile = cstr(name);
 	uint8_t pubkey[FG_PUBKEY_LEN], challenge[FG_DIGEST_LEN];
 	char path[PATH_MAX], cmd[FG_DONGLE_CMD_MAX], hex[2 * FG_PUBKEY_LEN + 2];
-	char active[FG_PROFILE_MAX + 1];
 	struct fg_dongle_expect expect = { .profile = profile };
 	struct dongle_reply r;
 
@@ -727,33 +667,21 @@ static int enroll(const char *name)
 	if (!dongle_ready())
 		return 1;
 	size_t len = fg_dongle_pubkey_cmd(profile, cmd, sizeof cmd);
-	if (!dongle_ask(cmd, len, &expect, 5000, &r) || !r.pubkey || !dongle_status(active)) {
+	if (!dongle_ask(cmd, len, &expect, pubkey, 5000, &r)) {
 		fprintf(stderr, "fanguard: the dongle on %s has no key for a profile \"%s\", "
 				"or does not answer\n", cfg.dongle, name);
 		return 1;
 	}
-	memcpy(pubkey, r.said.pubkey, sizeof pubkey);
-
-	if (strcmp(active, name)) {
-		fprintf(stderr, "Hold the dongle's button for 2 seconds to activate profile "
-				"\"%s\" (within %d seconds)...\n", name, cfg.timeout_s);
-		len = fg_dongle_switch_cmd(profile, cmd, sizeof cmd);
-		dongle_ask(cmd, len, &expect, (int64_t)cfg.timeout_s * 1000, &r);
-		if (!r.profile || strcmp(r.said.active, name)) {
-			dongle_finish();
-			fprintf(stderr, "fanguard: the button was not held, nothing enrolled\n");
-			return 1;
-		}
-	}
-
 	if (getrandom(challenge, sizeof challenge, 0) != (ssize_t)sizeof challenge)
 		return 1;
 	len = fg_dongle_sign_cmd(profile, challenge, cmd, sizeof cmd);
 	expect = (struct fg_dongle_expect){ .digest = challenge, .pubkey = pubkey };
-	fprintf(stderr, "Press the button once to confirm (within %d seconds)...\n", cfg.timeout_s);
-	dongle_ask(cmd, len, &expect, (int64_t)cfg.timeout_s * 1000, &r);
-	dongle_finish();
+	fprintf(stderr, "Press the button on the dongle to confirm (within %d seconds)...\n",
+		cfg.timeout_s);
+	bool answered = dongle_ask(cmd, len, &expect, NULL, (int64_t)cfg.timeout_s * 1000, &r);
 	if (!r.approved) {
+		if (!answered)
+			dongle_send(FG_DONGLE_CANCEL, sizeof FG_DONGLE_CANCEL - 1);
 		fprintf(stderr, "fanguard: %s, nothing enrolled\n",
 			r.bad_signature ? "the dongle's signature does not match its key" :
 					  "the button was not pressed");
@@ -865,126 +793,76 @@ static void exec_approver(int in_fd, const char *mode, const char *profile)
 	_exit(127);
 }
 
-/* Something to get an answer to: may a file be accessed, or (with `target`)
- * should the dongle activate a profile. */
-struct question {
-	const char *mode;    /* for the approver: "dialog", "dongle" or "switch" */
-	const char *profile; /* the file's profile, or the one to activate */
-	const char *req;     /* the approver's stdin */
-	size_t reqlen;
-	bool by_dongle;      /* the dongle answers; else the approver does */
-	bool is_switch;
-	char cmd[FG_DONGLE_CMD_MAX]; /* what to send the dongle */
-	size_t cmd_len;
-	struct fg_dongle_expect expect;
-};
-
-enum outcome {
-	DENIED,
-	ALLOWED,
-	INACTIVE, /* denied by the dongle: the file's profile is not the active one */
-};
-
-/* What the dongle has said in answer to q, if anything yet: sets *out and
- * returns the reason. */
-static const char *dongle_verdict(const struct question *q, const struct dongle_reply *r,
-				  enum outcome *out)
+/* May the file of profile p that req describes be accessed? The approver
+ * says, or with a dongle the button: the dongle signs with p's key. */
+static bool decide(const struct profile *p, const char *req, size_t reqlen)
 {
-	*out = DENIED;
-	if (r->approved) {
-		*out = ALLOWED;
-		return "button pressed";
-	}
-	if (q->is_switch && r->profile && !strcmp(r->said.active, q->profile)) {
-		*out = ALLOWED;
-		return strcmp(q->profile, FG_NO_PROFILE) ? "it is the active profile now" :
-							   "no profile is active now";
-	}
-	if (r->inactive) {
-		*out = INACTIVE;
-		return "its profile is not the active one";
-	}
-	if (r->bad_signature)
-		return "signed by a key that is not the enrolled one";
-	if (r->denied || r->kept)
-		return "the dongle gave up";
-	return NULL;
-}
-
-/* Gets the answer to q: from the approver's exit status, or from the dongle
- * while the approver shows what is asked. */
-static enum outcome answer(const struct question *q)
-{
-	if (q->by_dongle && !dongle_ready()) {
-		logmsg("  -> DENIED (dongle not connected)");
-		return DENIED;
+	uint8_t digest[FG_DIGEST_LEN];
+	char sign_cmd[FG_DONGLE_CMD_MAX];
+	size_t sign_len = 0;
+	struct fg_dongle_expect expect = { 0 };
+	if (cfg.dongle) {
+		if (!dongle_ready()) {
+			logmsg("  -> DENIED (dongle not connected)");
+			return false;
+		}
+		fg_sha256((struct fg_str){ req, reqlen }, digest);
+		sign_len = fg_dongle_sign_cmd(cstr(p->name), digest, sign_cmd, sizeof sign_cmd);
+		expect = (struct fg_dongle_expect){ .digest = digest, .pubkey = p->pubkey };
 	}
 
+	int in[2];
 	pid_t pid = -1;
-	int pidfd = -1, status = 0;
+	if (pipe2(in, O_CLOEXEC) == 0 && (pid = fork()) < 0) {
+		close(in[0]);
+		close(in[1]);
+	}
+	if (pid < 0) {
+		logmsg("  -> DENIED (cannot start the approver: %s)", strerror(errno));
+		return false;
+	}
+	if (pid == 0)
+		exec_approver(in[0], cfg.dongle ? "dongle" : "dialog", p->name);
+
+	approver_pid = pid;
+	close(in[0]);
+	write_all(in[1], req, reqlen);
+	close(in[1]);
+
+	int pidfd = (int)syscall(SYS_pidfd_open, pid, 0); /* if < 0: poll every 100 ms */
+	int status = 0;
 	bool exited = false; /* the approver has exited and been reaped */
-	enum outcome out = DENIED;
-	const char *why = NULL; /* set once the answer is known */
+	bool allow = false;
+	const char *why = NULL; /* set once the decision is made */
 	struct dongle_reply dongle = { 0 };
 	int64_t deadline = now_ms() + (int64_t)cfg.timeout_s * 1000, resend_at = 0;
-	int64_t shown_at = 0; /* when the approver was started */
 
-	/* Meanwhile, keep reading fanotify events: the approver's own accesses
-	 * are answered at once, all others are queued for later. */
+	/* While the user decides, keep reading fanotify events: the approver's
+	 * own accesses are answered at once, all others are queued for later. */
 	while (!why) {
 		int64_t now = now_ms(), left = deadline - now;
 		if (stop)
 			why = "interrupted";
 		else if (left <= 0)
-			why = !q->by_dongle ? "approver timed out" :
-			      q->is_switch ? "the button was not held down in time" :
-					     "the button was not pressed in time";
-		else if (q->by_dongle && dongle_fd < 0)
+			why = cfg.dongle ? "the button was not pressed in time" : "approver timed out";
+		else if (cfg.dongle && dongle_fd < 0)
 			why = "dongle not connected";
 		if (why)
 			break;
-
-		if (q->by_dongle && !dongle.confirmed && now >= resend_at) {
-			dongle_send(q->cmd, q->cmd_len);
+		if (cfg.dongle && !dongle.armed && now >= resend_at) {
+			dongle_send(sign_cmd, sign_len);
 			resend_at = now + DONGLE_RESEND_MS;
-		}
-		/* The approver shows the question once the dongle waits for the
-		 * button; without a dongle, at once. */
-		if (pid < 0 && (!q->by_dongle || dongle.confirmed)) {
-			int in[2];
-			if (pipe2(in, O_CLOEXEC) == 0 && (pid = fork()) < 0) {
-				close(in[0]);
-				close(in[1]);
-			}
-			if (pid < 0) {
-				why = "cannot start the approver";
-				break;
-			}
-			if (pid == 0)
-				exec_approver(in[0], q->mode, q->profile);
-			approver_pid = pid;
-			close(in[0]);
-			write_all(in[1], q->req, q->reqlen);
-			close(in[1]);
-			/* if < 0: poll every 100 ms */
-			pidfd = (int)syscall(SYS_pidfd_open, pid, 0);
-			shown_at = now;
 		}
 
 		struct pollfd fds[2 * FG_MAX_PROFILES + 2];
 		size_t n = poll_profiles(fds);
-		bool running = pid >= 0 && !exited;
-		fds[n] = (struct pollfd){ .fd = running ? pidfd : -1, .events = POLLIN };
-		fds[n + 1] = (struct pollfd){ .fd = q->by_dongle ? dongle_fd : -1, .events = POLLIN };
+		fds[n] = (struct pollfd){ .fd = exited ? -1 : pidfd, .events = POLLIN };
+		fds[n + 1] = (struct pollfd){ .fd = dongle_fd, .events = POLLIN };
 		int64_t wait = left;
-		if (running && pidfd < 0 && wait > 100)
+		if (!exited && pidfd < 0 && wait > 100)
 			wait = 100;
-		if (q->by_dongle && !dongle.confirmed && wait > DONGLE_RESEND_MS)
+		if (cfg.dongle && !dongle.armed && wait > DONGLE_RESEND_MS)
 			wait = DONGLE_RESEND_MS;
-		/* Look again when the approver's head start is over. */
-		int64_t head_start = shown_at + APPROVER_HEAD_START_MS - now;
-		if (q->by_dongle && running && head_start > 0 && wait > head_start)
-			wait = head_start;
 		if (scan_pending())
 			wait = 0;
 		if (poll(fds, n + 2, (int)wait) < 0) {
@@ -996,117 +874,43 @@ static enum outcome answer(const struct question *q)
 		}
 		serve_profiles(fds);
 
-		if (running && waitpid(pid, &status, WNOHANG) == pid) {
+		if (!exited && waitpid(pid, &status, WNOHANG) == pid) {
 			exited = true;
 			bool ok = WIFEXITED(status) && WEXITSTATUS(status) == 0;
-			if (!q->by_dongle) {
-				out = ok ? ALLOWED : DENIED;
+			if (!cfg.dongle) {
+				allow = ok;
 				why = ok ? "approver allowed" : "approver denied";
 			} else if (!ok) {
 				/* Exit status 0 only means that the notice is gone. */
 				why = "approver denied";
 			}
 		}
-		if (!why && fds[n + 1].revents)
-			dongle_read(&q->expect, &dongle);
-		/* After the approver, so that its denial stands even if the
-		 * dongle's answer arrived at the same moment. A yes that took
-		 * the button can even arrive together with the dongle's
-		 * confirmation, before anyone was shown the question: it is
-		 * kept until the approver has been started and has had its
-		 * head start to deny. */
-		if (!why) {
-			enum outcome said;
-			const char *reason = dongle_verdict(q, &dongle, &said);
-			bool shown = pid >= 0 &&
-				     (exited || now_ms() - shown_at >= APPROVER_HEAD_START_MS);
-			if (reason && (said != ALLOWED || !dongle.confirmed || shown)) {
-				out = said;
-				why = reason;
+		/* After the approver, so that its denial stands even if a
+		 * signature arrived at the same moment. */
+		if (!why && fds[n + 1].revents) {
+			dongle_read(&expect, NULL, &dongle);
+			if (dongle.approved) {
+				allow = true;
+				why = "button pressed";
+			} else if (dongle.bad_signature) {
+				why = "signed by a key that is not the enrolled one";
+			} else if (dongle.denied) {
+				why = "the dongle gave up";
 			}
 		}
 	}
 
-	if (q->by_dongle)
-		dongle_finish();
-	if (pid >= 0 && !exited) {
+	if (cfg.dongle && !allow)
+		dongle_send(FG_DONGLE_CANCEL, sizeof FG_DONGLE_CANCEL - 1);
+	if (!exited) {
 		kill(-pid, SIGKILL);
 		waitpid(pid, &status, 0);
 	}
 	if (pidfd >= 0)
 		close(pidfd);
 	approver_pid = 0;
-	logmsg("  -> %s (%s)", out == ALLOWED ? "ALLOWED" : "DENIED", why);
-	return out;
-}
-
-/* May the file of profile p that req describes be accessed? */
-static enum outcome decide(const struct profile *p, const char *req, size_t reqlen)
-{
-	uint8_t digest[FG_DIGEST_LEN];
-	struct question q = {
-		.mode = cfg.dongle ? "dongle" : "dialog",
-		.profile = p->name,
-		.req = req,
-		.reqlen = reqlen,
-		.by_dongle = cfg.dongle != NULL,
-	};
-	if (q.by_dongle) {
-		fg_sha256((struct fg_str){ req, reqlen }, digest);
-		q.cmd_len = fg_dongle_sign_cmd(cstr(p->name), digest, q.cmd, sizeof q.cmd);
-		q.expect = (struct fg_dongle_expect){ .digest = digest, .pubkey = p->pubkey };
-	}
-	return answer(&q);
-}
-
-/* Has the dongle activate a profile, or none for "none". That takes a long
- * press of its button, except for "none". */
-static bool switch_profile(const char *name)
-{
-	struct question q = {
-		.mode = "switch",
-		.profile = name,
-		.req = "",
-		.by_dongle = true,
-		.is_switch = true,
-		.expect = { .profile = cstr(name) },
-	};
-	q.cmd_len = fg_dongle_switch_cmd(cstr(name), q.cmd, sizeof q.cmd);
-	logmsg("request: activate profile %s", name);
-	if (answer(&q) != ALLOWED)
-		return false;
-	/* What was denied for want of this profile can be asked again at once. */
-	cache_clear();
-	return true;
-}
-
-/* Tells the user that an access was denied because its profile is not the
- * active one: without this they would only see a failed open, and an attempt
- * on the other profile's files is worth knowing about. The approver shows
- * the notice on its own time; nobody waits for it. */
-static void notify_inactive(const struct profile *p, const char *req, size_t reqlen)
-{
-	static int64_t last;
-	int64_t now = now_ms();
-	if (last && now - last < NOTICE_INTERVAL_MS)
-		return;
-	last = now;
-
-	int in[2];
-	if (pipe2(in, O_CLOEXEC) < 0)
-		return;
-	pid_t pid = fork();
-	if (pid == 0) {
-		if (fork() != 0) /* the notice is not our child: init reaps it */
-			_exit(0);
-		exec_approver(in[0], "inactive", p->name);
-	}
-	close(in[0]);
-	if (pid > 0) {
-		write_all(in[1], req, reqlen); /* fits the pipe, so does not block */
-		waitpid(pid, NULL, 0);
-	}
-	close(in[1]);
+	logmsg("  -> %s (%s)", allow ? "ALLOWED" : "DENIED", why);
+	return allow;
 }
 
 /* -------------------------------------------------------------- warning */
@@ -1258,174 +1062,13 @@ static void handle_event(const struct pending *ev)
 	fg_escape(path_s, e_path, sizeof e_path);
 	fg_escape(exe_s, e_exe, sizeof e_exe);
 	logmsg("request: %s %s (profile %s) by pid %d (%s)", op, e_path, p->name, ev->pid, e_exe);
-	enum outcome out = decide(p, req, n);
-	bool allow = out == ALLOWED;
+	bool allow = decide(p, req, n);
 	respond(p, ev->fd, allow);
-	if (out == INACTIVE)
-		notify_inactive(p, req, n);
 
 	if (!allow || !cfg.dongle)
 		cache_put(p, ev->pid, st.st_dev, st.st_ino, allow, cfg.cache_s);
 	if (allow && is_exec)
 		exec_grant_put(p, ev->pid, st.st_dev, st.st_ino);
-}
-
-/* -------------------------------------------------------- control socket */
-/*
- * Where "fanguard --switch" and "fanguard --status" reach the running daemon:
- * one command line per connection, one answer line back. Any user may
- * connect and ask which profile is active. Switching, to no profile too, is
- * for root and the user given with --user: a switch keeps the daemon from
- * its other work until the button has been held or the time is up, and has
- * the approver show a dialog, so not everyone gets to ask for one.
- */
-
-static int control_fd = -1;
-
-/* The client whose command is being received. One at a time: the others
- * wait to be accepted. What it sends is taken as it comes, between other
- * events, so a client that is slow holds nothing up; its whole line must be
- * there by `deadline`. */
-static struct {
-	int fd; /* -1: none */
-	char line[64];
-	size_t len;
-	int64_t deadline;
-} client = { .fd = -1 };
-
-/* A switch that fails has kept the daemon busy for nothing, so the next one
- * is refused until SWITCH_BACKOFF times as long has passed. */
-static int64_t switch_again_at;
-
-static void control_open(void)
-{
-	struct sockaddr_un addr = { .sun_family = AF_UNIX };
-	if (strlen(cfg.socket) >= sizeof addr.sun_path) {
-		logmsg("warning: socket path too long; --switch will not work");
-		return;
-	}
-	strcpy(addr.sun_path, cfg.socket);
-	unlink(cfg.socket);
-	int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
-	if (fd < 0 || bind(fd, (struct sockaddr *)&addr, sizeof addr) < 0 ||
-	    chmod(cfg.socket, 0666) < 0 || listen(fd, 8) < 0) {
-		logmsg("warning: cannot listen on %s: %s; --switch will not work",
-		       esc(cfg.socket), strerror(errno));
-		if (fd >= 0)
-			close(fd);
-		return;
-	}
-	control_fd = fd;
-}
-
-static void control_accept(void)
-{
-	int fd = accept4(control_fd, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
-	if (fd < 0)
-		return;
-	client.fd = fd;
-	client.len = 0;
-	client.deadline = now_ms() + CONTROL_RECV_MS;
-}
-
-static bool may_switch(int fd)
-{
-	struct ucred peer;
-	socklen_t len = sizeof peer;
-	return getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &len) == 0 &&
-	       (peer.uid == 0 || (cfg.run_as && peer.uid == cfg.uid));
-}
-
-/* Carries out the command that the client on fd sent, and answers it. The
- * answer is short enough never to wait for the client to read. */
-static void control_answer(int fd, struct fg_str line)
-{
-	char reply[160], name[FG_PROFILE_MAX + 1];
-	struct fg_str arg;
-	switch (fg_parse_control(line, &arg)) {
-	case FG_CONTROL_STATUS:
-		if (dongle_status(name))
-			snprintf(reply, sizeof reply, "ok %s\n", name);
-		else
-			snprintf(reply, sizeof reply, "error the dongle does not answer\n");
-		break;
-	case FG_CONTROL_SWITCH: {
-		/* fg_parse_control() checked the length of the name */
-		memcpy(name, arg.ptr, arg.len);
-		name[arg.len] = '\0';
-		/* Deactivating takes no press, so it cannot keep the daemon busy. */
-		bool press = strcmp(name, FG_NO_PROFILE);
-		int64_t t0 = now_ms();
-		if (!may_switch(fd)) {
-			snprintf(reply, sizeof reply, "error only root%s%s can switch profiles\n",
-				 cfg.run_as ? " and " : "", cfg.run_as ? cfg.run_as : "");
-		} else if (press && !find_profile(name)) {
-			snprintf(reply, sizeof reply, "error no profile \"%s\" is configured\n", name);
-		} else if (press && t0 < switch_again_at) {
-			snprintf(reply, sizeof reply, "error the last switch was not completed; "
-				 "try again in %lld second(s)\n",
-				 (long long)(switch_again_at - t0 + 999) / 1000);
-		} else if (switch_profile(name)) {
-			snprintf(reply, sizeof reply, "ok %s\n", name);
-		} else {
-			int64_t t1 = now_ms();
-			if (press)
-				switch_again_at = t1 + SWITCH_BACKOFF * (t1 - t0);
-			snprintf(reply, sizeof reply, "error profile \"%s\" was not activated\n", name);
-		}
-		break;
-	}
-	default:
-		snprintf(reply, sizeof reply, "error unknown command\n");
-	}
-	if (write(fd, reply, strlen(reply)) < 0)
-		logmsg("control: %s", strerror(errno));
-}
-
-/* Takes what the client has sent so far. Once its line is complete, or its
- * time is up, carries out what it sent and drops it. */
-static void control_receive(void)
-{
-	ssize_t n = read(client.fd, client.line + client.len, sizeof client.line - client.len);
-	if (n > 0)
-		client.len += (size_t)n;
-	bool more = n > 0 || (n < 0 && (errno == EAGAIN || errno == EINTR));
-	if (more && client.len < sizeof client.line &&
-	    !memchr(client.line, '\n', client.len) && now_ms() < client.deadline)
-		return;
-	int fd = client.fd;
-	client.fd = -1;
-	control_answer(fd, (struct fg_str){ client.line, client.len });
-	close(fd);
-}
-
-int fg_control(const char *path, const char *command)
-{
-	struct sockaddr_un addr = { .sun_family = AF_UNIX };
-	char reply[256];
-	size_t len = 0;
-	ssize_t n;
-	if (strlen(path) >= sizeof addr.sun_path) {
-		fprintf(stderr, "fanguard: socket path too long\n");
-		return 1;
-	}
-	strcpy(addr.sun_path, path);
-	int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-	if (fd < 0 || connect(fd, (struct sockaddr *)&addr, sizeof addr) < 0 ||
-	    write(fd, command, strlen(command)) < 0) {
-		fprintf(stderr, "fanguard: cannot reach the daemon on %s: %s\n", path, strerror(errno));
-		return 1;
-	}
-	if (!strncmp(command, "switch ", 7) && strcmp(command, "switch " FG_NO_PROFILE "\n"))
-		fprintf(stderr, "Hold the dongle's button for 2 seconds...\n");
-	while (len < sizeof reply - 1 && (n = read(fd, reply + len, sizeof reply - 1 - len)) > 0)
-		len += (size_t)n;
-	close(fd);
-	reply[len] = '\0';
-	bool ok = !strncmp(reply, "ok ", 3);
-	fprintf(ok ? stdout : stderr, "%s%s", ok ? "" : "fanguard: ",
-		len ? reply + (ok ? 3 : 0) : "no answer from the daemon\n");
-	return ok ? 0 : 1;
 }
 
 /* ----------------------------------------------------------- marking */
@@ -1769,7 +1412,6 @@ int fg_run(const struct fg_config *conf)
 	cfg.recursive = conf->recursive;
 	cfg.dongle = conf->dongle;
 	cfg.key_dir = conf->key_dir;
-	cfg.socket = conf->socket;
 	if (geteuid() != 0) {
 		fprintf(stderr, "fanguard: must run as root "
 				"(fanotify permission events need CAP_SYS_ADMIN)\n");
@@ -1867,8 +1509,6 @@ int fg_run(const struct fg_config *conf)
 	}
 	while (scan_pending() && !stop)
 		scan_step(SCAN_BUDGET);
-	if (cfg.dongle)
-		control_open();
 	logmsg("fanguard: %d mark(s) active in %zu profile(s), approver %s%s%s%s", n_marks,
 	       n_profiles, cfg.approver, cfg.run_as ? " running as " : "",
 	       cfg.run_as ? cfg.run_as : "", cfg.dongle ? ", approval by dongle" : "");
@@ -1880,30 +1520,16 @@ int fg_run(const struct fg_config *conf)
 		if (stop)
 			break;
 		stop_warner(false);
-		struct pollfd fds[2 * FG_MAX_PROFILES + 3];
+		struct pollfd fds[2 * FG_MAX_PROFILES + 1];
 		size_t n = poll_profiles(fds);
-		fds[n] = (struct pollfd){ .fd = client.fd < 0 ? control_fd : -1, .events = POLLIN };
-		fds[n + 1] = (struct pollfd){ .fd = client.fd, .events = POLLIN };
-		fds[n + 2] = (struct pollfd){ .fd = warner_fd, .events = POLLIN };
-		int64_t wait = -1;
-		if (scan_pending()) {
-			wait = 0;
-		} else if (client.fd >= 0) {
-			wait = client.deadline - now_ms();
-			if (wait < 0)
-				wait = 0;
-		}
-		if (poll(fds, n + 3, (int)wait) < 0) {
+		fds[n] = (struct pollfd){ .fd = warner_fd, .events = POLLIN };
+		if (poll(fds, n + 1, scan_pending() ? 0 : -1) < 0) {
 			if (errno == EINTR)
 				continue;
 			perror("poll");
 			break;
 		}
 		serve_profiles(fds);
-		if (fds[n].revents & POLLIN)
-			control_accept();
-		else if (client.fd >= 0 && (fds[n + 1].revents || now_ms() >= client.deadline))
-			control_receive();
 	}
 
 	/* Deny whatever is still queued. Closing the groups removes the marks,
@@ -1917,8 +1543,6 @@ int fg_run(const struct fg_config *conf)
 	for (size_t i = 0; i < n_profiles; i++)
 		close(profiles[i].fan_fd);
 	dongle_close();
-	if (control_fd >= 0)
-		unlink(cfg.socket);
 	logmsg("fanguard: stopped");
 	return 0;
 }

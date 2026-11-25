@@ -4,12 +4,11 @@
 
 const std = @import("std");
 const c = @import("fanguard_h");
-const control = @import("control.zig");
+const config = @import("config.zig");
 
 pub const usage =
     \\usage: fanguard [options] [PATH...]
     \\       fanguard --dongle DEV [--key-dir DIR] --enroll PROFILE
-    \\       fanguard [--socket PATH] --switch PROFILE | --status
     \\
     \\Ask for approval whenever a watched file is opened or executed.
     \\A directory PATH covers the files directly inside it, including
@@ -30,10 +29,9 @@ pub const usage =
     \\Without --dongle, the approval program decides: exit status 0 allows.
     \\With --dongle, only a press of the dongle's button allows; the
     \\approval program shows what is asked for and can only deny (exit
-    \\status other than 0). The dongle has a key for each profile and one
-    \\active profile at most, none when it is plugged in: only files of the
-    \\active profile can be allowed. --switch asks the running daemon to
-    \\activate a profile, which takes holding the button for 2 seconds.
+    \\status other than 0). The dongle has a key for each profile: the
+    \\approval program is told which profile the file belongs to, and
+    \\that profile's key signs when the button is pressed.
     \\
     \\  -f, --config FILE    watch the paths listed in FILE, a JSON file like
     \\                       {"profiles": {"work": {"paths": ["/home/me/w"]}}}
@@ -57,14 +55,6 @@ pub const usage =
     \\      --enroll PROFILE read that profile's public key from the dongle,
     \\                       confirm it with the button, write it to the
     \\                       key directory and exit
-    \\  -s, --socket PATH    where the daemon listens for --switch and
-    \\                       --status (absolute path)
-    \\                       default:
-++ " " ++ c.DEFAULT_SOCKET ++ "\n" ++
-    \\      --switch PROFILE ask the running daemon to activate PROFILE on
-    \\                       the dongle, or no profile for "none"; for root
-    \\                       and the --user user
-    \\      --status         ask the running daemon which profile is active
     \\  -h, --help           show this help
     \\
 ;
@@ -80,16 +70,7 @@ pub const Options = struct {
     key_dir: ?[:0]const u8 = null,
     /// The profile to enrol, instead of running the daemon.
     enroll: ?[:0]const u8 = null,
-    socket: ?[:0]const u8 = null,
-    /// The profile (or "none") to ask the running daemon for.
-    switch_to: ?[:0]const u8 = null,
-    status: bool = false,
     paths: std.ArrayList([*:0]const u8) = .empty,
-
-    /// This invocation talks to a running daemon instead of being one.
-    pub fn isClient(o: *const Options) bool {
-        return o.switch_to != null or o.status;
-    }
 };
 
 pub const Result = union(enum) {
@@ -109,9 +90,6 @@ const Opt = enum {
     dongle,
     @"key-dir",
     enroll,
-    socket,
-    @"switch",
-    status,
     help,
 };
 
@@ -125,7 +103,6 @@ fn shortOpt(ch: u8) ?Opt {
         'r' => .recursive,
         'd' => .dongle,
         'k' => .@"key-dir",
-        's' => .socket,
         'h' => .help,
         else => null,
     };
@@ -133,7 +110,7 @@ fn shortOpt(ch: u8) ?Opt {
 
 fn takesValue(opt: Opt) bool {
     return switch (opt) {
-        .recursive, .status, .help => false,
+        .recursive, .help => false,
         else => true,
     };
 }
@@ -143,7 +120,6 @@ fn flag(o: *Options, opt: Opt) bool {
     switch (opt) {
         .help => return true,
         .recursive => o.recursive = true,
-        .status => o.status = true,
         else => unreachable,
     }
     return false;
@@ -214,29 +190,17 @@ pub fn parse(
     for ([_]struct { []const u8, ?[:0]const u8 }{
         .{ "configuration file", o.config },
         .{ "key directory", o.key_dir },
-        .{ "socket", o.socket },
     }) |path| {
         const value = path[1] orelse continue;
         if (value.len == 0 or value[0] != '/')
             return invalid(msg, "{s} path must be absolute: {s}", .{ path[0], value });
-    }
-    if (o.isClient()) {
-        if (o.switch_to != null and o.status)
-            return invalid(msg, "--switch and --status do not go together", .{});
-        if (o.paths.items.len != 0 or o.config != null or o.dongle != null or o.enroll != null)
-            return invalid(msg, "--switch and --status only take --socket", .{});
-        if (o.switch_to) |name| {
-            if (!control.validProfile(name) and !std.mem.eql(u8, name, control.no_profile))
-                return invalid(msg, "not a profile name: {s}", .{name});
-        }
-        return .run;
     }
     if (o.key_dir != null and o.dongle == null) return invalid(msg, "--key-dir needs --dongle", .{});
     if (o.enroll) |name| {
         if (o.dongle == null) return invalid(msg, "--enroll needs --dongle", .{});
         if (o.paths.items.len != 0 or o.config != null)
             return invalid(msg, "--enroll takes no PATH and no --config", .{});
-        if (!control.validProfile(name)) return invalid(msg, "not a profile name: {s}", .{name});
+        if (!config.validProfile(name)) return invalid(msg, "not a profile name: {s}", .{name});
     }
     return .run;
 }
@@ -253,9 +217,7 @@ fn apply(o: *Options, opt: Opt, value: [:0]const u8, msg: []u8) std.mem.Allocato
         .dongle => o.dongle = value,
         .@"key-dir" => o.key_dir = value,
         .enroll => o.enroll = value,
-        .socket => o.socket = value,
-        .@"switch" => o.switch_to = value,
-        .recursive, .status, .help => unreachable,
+        .recursive, .help => unreachable,
     }
     return null;
 }
@@ -346,7 +308,7 @@ test "dongle options" {
     try testing.expectEqual(Result.run, try parseTest(&o, &.{ "-d", "/dev/ttyACM0", "--key-dir=/etc/k", "/a" }));
     try testing.expectEqualStrings("/dev/ttyACM0", o.dongle.?);
     try testing.expectEqualStrings("/etc/k", o.key_dir.?);
-    try testing.expect(o.enroll == null and !o.isClient());
+    try testing.expect(o.enroll == null);
 
     var e: Options = .{};
     defer e.paths.deinit(testing.allocator);
@@ -356,42 +318,10 @@ test "dongle options" {
     for ([_][]const [*:0]const u8{
         &.{ "--enroll", "work" },
         &.{ "--enroll", "work", "-d", "/dev/ttyACM0", "/a" },
-        &.{ "--enroll", "none", "-d", "/dev/ttyACM0" },
         &.{ "--enroll", "My Work", "-d", "/dev/ttyACM0" },
         &.{ "--enroll", "-d", "/dev/ttyACM0" },
         &.{ "-k", "/etc/k", "/a" },
         &.{ "-d", "/dev/ttyACM0", "-k", "relative", "/a" },
-    }) |args| {
-        var bad: Options = .{};
-        defer bad.paths.deinit(testing.allocator);
-        try testing.expect(try parseTest(&bad, args) == .invalid);
-    }
-}
-
-test "asking the running daemon" {
-    var s: Options = .{};
-    defer s.paths.deinit(testing.allocator);
-    try testing.expectEqual(Result.run, try parseTest(&s, &.{ "--switch", "work", "-s", "/run/x.sock" }));
-    try testing.expectEqualStrings("work", s.switch_to.?);
-    try testing.expectEqualStrings("/run/x.sock", s.socket.?);
-    try testing.expect(s.isClient());
-
-    var n: Options = .{};
-    defer n.paths.deinit(testing.allocator);
-    try testing.expectEqual(Result.run, try parseTest(&n, &.{"--switch=none"}));
-
-    var t: Options = .{};
-    defer t.paths.deinit(testing.allocator);
-    try testing.expectEqual(Result.run, try parseTest(&t, &.{"--status"}));
-    try testing.expect(t.isClient());
-
-    for ([_][]const [*:0]const u8{
-        &.{ "--switch", "Work" },
-        &.{ "--switch", "work", "--status" },
-        &.{ "--switch", "work", "/a" },
-        &.{ "--status", "-d", "/dev/ttyACM0" },
-        &.{ "--status", "-s", "x.sock" },
-        &.{"--switch"},
     }) |args| {
         var bad: Options = .{};
         defer bad.paths.deinit(testing.allocator);

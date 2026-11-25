@@ -7,10 +7,9 @@ root.
 
 The event loop and system calls are in C (`src/daemon.c`). The command line,
 the configuration file and every string that comes from outside (`/proc`,
-`readlink()`, kernel event records, the dongle, the control socket) are
-parsed in Zig on bounds-checked slices (`src/args.zig`, `src/config.zig`,
-`src/text.zig`, `src/dongle.zig`, `src/control.zig`); `src/fanguard.h` is the
-interface between the two.
+`readlink()`, kernel event records, the dongle) are parsed in Zig on
+bounds-checked slices (`src/args.zig`, `src/config.zig`, `src/text.zig`,
+`src/dongle.zig`); `src/fanguard.h` is the interface between the two.
 
 ## Build
 
@@ -78,18 +77,20 @@ the command line. The file must belong to root and be writable only by root,
 since whoever can edit it can take a file off the list. It is read once, at
 startup: restart the daemon after changing it.
 
-Without a dongle, profiles only label requests. With one, they separate
-what a press of the button can allow; see [Profiles](#profiles).
+A profile is a name for a group of files. Every request says which profile
+its file belongs to, and the dialog shows it. With a dongle, each profile
+also has a key of its own; see [Profiles](#profiles).
 
 ## Dongle
 
 The dongle is a [Dabao](https://baochip.com/) board running a small
 [Xous](https://github.com/betrusted-io/xous-core/) app (`dongle/`). For every
-request the daemon sends it the SHA-256 of the request; when its button is
-pressed, the dongle signs that hash with an Ed25519 key that it generated
-itself. The daemon allows the access only if the signature verifies under the
-public key enrolled for the file's profile. The dialog still appears, to say
-what is being asked, but it can only deny.
+request the daemon sends it the SHA-256 of the request and the name of the
+file's profile; when its button is pressed, the dongle signs that hash with
+the Ed25519 key it holds for that profile. It generated its keys itself. The
+daemon allows the access only if the signature verifies under the public key
+enrolled for the file's profile. The dialog still appears, to say what is
+being asked, but it can only deny.
 
 ### 1. Build the firmware
 
@@ -167,44 +168,31 @@ sudo zig-out/bin/dabao-fanguard --dongle /dev/fanguard-dongle --enroll work
 The udev rule makes the dongle's serial port root-only, keeps ModemManager
 away from it and names it `/dev/fanguard-dongle`. `--enroll PROFILE` stores
 the public half of the dongle's key for that profile in
-`/etc/fanguard/PROFILE.pub`. It asks for a long press (2 seconds) to activate
-the profile and then a short one to confirm. Enrol every profile that the
-configuration names; the dongle has keys for `personal` and `work`.
+`/etc/fanguard/PROFILE.pub`, after a press of the button to confirm. Enrol
+every profile that the configuration names; the dongle has keys for
+`personal` and `work`.
 
 ### 5. Run
 
 ```sh
 sudo zig-out/bin/dabao-fanguard --dongle /dev/fanguard-dongle --user "$USER"
-dabao-fanguard --switch personal    # then hold the dongle's button for 2 seconds
 ```
 
 ### Profiles
 
-The dongle has one key per profile and at most one active profile, and only
-the active profile's key signs. So while `personal` is active, no press can
-allow a `work` file, and the other way round: what gets tricked out of you in
-one setting cannot open the files of the other.
+The dongle has one key per profile. The daemon names the profile of the file
+when it asks for a signature, and the dongle signs with that profile's key
+when its button is pressed. The press is the same for every profile, and
+there is nothing to switch.
 
-- No profile is active when the dongle is plugged in. Until one is, every
-  request is denied.
-- `dabao-fanguard --switch PROFILE`, run as root or as the user given with
-  `--user`, asks the daemon to activate a profile. The dongle does it only
-  after its button has been held down for 2 seconds. Approving an access is a
-  short press, so one cannot be taken for the other; being asked to hold the
-  button when you did not ask to switch means that something on the computer
-  did.
-- While it waits for the button to be held, the daemon answers no other
-  request. So after a switch that was not completed, the next one is refused
-  for twice as long as that one took.
-- `dabao-fanguard --switch none` deactivates, with no press; it is for the
-  same users. `dabao-fanguard --status`, for any user, says which profile is
-  active.
-- A request for a file of the profile that is not active is denied at once,
-  and a notice says which profile it needs (at most one notice per 10
-  seconds). If you did not open that file, something else tried to.
+- The dialog names the profile next to the file, so you can see whether a
+  `personal` or a `work` file is being asked for before you press.
+- A signature made with one profile's key does not allow a file of another
+  profile: the daemon checks it against the key enrolled for the file's own
+  profile.
 - A file belongs to the profile it was first watched in, wherever it is moved
   or linked afterwards. A file that ends up in the watched folders of two
-  profiles needs both, so it cannot be opened until the daemon is restarted.
+  profiles needs the approval of both, one after the other.
 
 ### What a press proves, and what it does not
 
@@ -224,8 +212,9 @@ one setting cannot open the files of the other.
   each time it is plugged in, until PROG is pressed. Typing `bootwait disable`
   on the bootloader's serial console makes it start the firmware directly, so
   that flashing needs PROG held down while plugging in.
-- Which profile is active is shown by the computer, not by the dongle, which
-  has no display or light. The long press is the part that cannot be faked.
+- The dongle signs with the key of whichever profile the computer names, and
+  has no display to say which. Profiles tell you what is being asked; they do
+  not limit what a press can allow.
 
 ## Test
 

@@ -234,7 +234,7 @@ bad_config "configuration anyone can write is refused" 666 'only root can write'
 bad_config "configuration with a relative path is refused" 644 \
 	'profile "personal": entry 2 is not an absolute path' "$(one personal "\"$P\", \"plain\"")"
 bad_config "configuration with a bad profile name is refused" 644 \
-	'"none" cannot be a profile name' "$(one none "\"$P\"")"
+	'"My Work" cannot be a profile name' "$(one 'My Work' "\"$P\"")"
 bad_config "configuration of another shape is refused" 644 \
 	'line [0-9]*, column [0-9]*: expected {"profiles": ' "[\"$P\"]"
 bad_config "configuration that lists nothing is refused" 644 'lists no paths' "$(one personal '')"

@@ -3,14 +3,14 @@
 //! including the signature check. daemon.c owns the serial device and calls
 //! the `fg_*` exports declared in fanguard.h.
 //!
-//! The dongle signs `context ++ SHA-256(request)` with the Ed25519 key of its
-//! active profile. An answer only counts if it names the digest of the
-//! request being decided and its signature verifies under the public key
-//! enrolled for the request's profile.
+//! The dongle has a key for each profile and signs `context ++
+//! SHA-256(request)` with the Ed25519 key of the profile that the command
+//! names. An answer only counts if it names the digest of the request being
+//! decided and its signature verifies under the public key enrolled for the
+//! request's profile.
 
 const std = @import("std");
 const c = @import("fanguard_h");
-const control = @import("control.zig");
 
 const Ed25519 = std.crypto.sign.Ed25519;
 const Sha256 = std.crypto.hash.sha2.Sha256;
@@ -27,7 +27,6 @@ const max_line = 256;
 
 comptime {
     std.debug.assert(digest_len == c.FG_DIGEST_LEN and pubkey_len == c.FG_PUBKEY_LEN);
-    std.debug.assert(std.mem.startsWith(u8, c.FG_DONGLE_STATUS, magic ++ " "));
     std.debug.assert(std.mem.startsWith(u8, c.FG_DONGLE_CANCEL, magic ++ " "));
 }
 
@@ -37,20 +36,12 @@ pub const Event = enum(c_uint) {
     armed = c.FG_DONGLE_ARMED,
     /// The button was pressed and the signature verifies.
     approved = c.FG_DONGLE_APPROVED,
-    /// The dongle gave up on the request (timeout, cancelled, replaced, busy).
+    /// The dongle gave up on the request (timeout, cancelled, replaced).
     denied = c.FG_DONGLE_DENIED,
-    /// The dongle refused the request: its profile is not the active one.
-    inactive = c.FG_DONGLE_INACTIVE,
     /// A signature for the request that does not verify under the enrolled key.
     bad_signature = c.FG_DONGLE_BAD_SIGNATURE,
     /// The dongle reported the public key of the expected profile.
     pubkey = c.FG_DONGLE_PUBKEY,
-    /// The dongle is waiting for a long press to activate the expected profile.
-    switching = c.FG_DONGLE_SWITCHING,
-    /// The dongle reported which profile is active.
-    profile = c.FG_DONGLE_PROFILE,
-    /// The dongle gave up on activating a profile.
-    kept = c.FG_DONGLE_KEPT,
 };
 
 /// What the daemon is waiting to hear about.
@@ -58,15 +49,8 @@ pub const Expect = struct {
     /// The request to sign, and the key its signature must verify under.
     digest: ?*const [digest_len]u8 = null,
     pubkey: ?*const [pubkey_len]u8 = null,
-    /// The profile a PUBKEY or SWITCHING line must name.
+    /// The profile a PUBKEY line must name.
     profile: []const u8 = "",
-};
-
-/// What a line said, beyond the event itself.
-pub const Said = struct {
-    pubkey: [pubkey_len]u8 = undefined,
-    /// The active profile, or "none"; a slice of the line.
-    active: []const u8 = "",
 };
 
 fn parseHex(comptime n: usize, hex: []const u8) ?[n]u8 {
@@ -77,24 +61,20 @@ fn parseHex(comptime n: usize, hex: []const u8) ?[n]u8 {
 }
 
 /// What one line from the dongle means, given what is expected. Lines that
-/// are not well-formed, or that are about something else, mean nothing.
-pub fn classify(line: []const u8, expect: Expect, said: *Said) Event {
+/// are not well-formed, or that are about something else, mean nothing. A
+/// reported public key is stored in `pubkey_out`.
+pub fn classify(line: []const u8, expect: Expect, pubkey_out: ?*[pubkey_len]u8) Event {
     var words = std.mem.tokenizeAny(u8, line, " \r");
     if (!std.mem.eql(u8, words.next() orelse return .none, magic)) return .none;
     const verb = words.next() orelse return .none;
     const arg = words.next() orelse return .none;
 
-    if (std.mem.eql(u8, verb, "PROFILE") or std.mem.eql(u8, verb, "KEPT")) {
-        if (!control.validProfile(arg) and !std.mem.eql(u8, arg, control.no_profile)) return .none;
-        said.active = arg;
-        if (verb[0] == 'K') return .kept; // a reason follows
-        return if (words.next() == null) .profile else .none;
-    }
-    if (std.mem.eql(u8, verb, "PUBKEY") or std.mem.eql(u8, verb, "SWITCHING")) {
+    if (std.mem.eql(u8, verb, "PUBKEY")) {
         if (expect.profile.len == 0 or !std.mem.eql(u8, arg, expect.profile)) return .none;
-        if (verb[0] == 'S') return if (words.next() == null) .switching else .none;
-        said.pubkey = parseHex(pubkey_len, words.next() orelse return .none) orelse return .none;
-        return if (words.next() == null) .pubkey else .none;
+        const key = parseHex(pubkey_len, words.next() orelse return .none) orelse return .none;
+        if (words.next() != null) return .none;
+        (pubkey_out orelse return .none).* = key;
+        return .pubkey;
     }
 
     const want = expect.digest orelse return .none;
@@ -102,10 +82,7 @@ pub fn classify(line: []const u8, expect: Expect, said: *Said) Event {
     if (!std.mem.eql(u8, &got, want)) return .none;
 
     if (std.mem.eql(u8, verb, "ARMED")) return if (words.next() == null) .armed else .none;
-    if (std.mem.eql(u8, verb, "DENY")) {
-        const reason = words.next() orelse return .denied;
-        return if (std.mem.eql(u8, reason, "inactive")) .inactive else .denied;
-    }
+    if (std.mem.eql(u8, verb, "DENY")) return .denied;
     if (std.mem.eql(u8, verb, "SIG")) {
         const sig = parseHex(sig_len, words.next() orelse return .none) orelse return .none;
         if (words.next() != null) return .none;
@@ -192,11 +169,6 @@ export fn fg_dongle_pubkey_cmd(profile: c.struct_fg_str, out: [*c]u8, cap: usize
     return cmd.len;
 }
 
-export fn fg_dongle_switch_cmd(profile: c.struct_fg_str, out: [*c]u8, cap: usize) usize {
-    const cmd = std.fmt.bufPrint(out[0..cap], magic ++ " SWITCH {s}\n", .{slice(profile)}) catch return 0;
-    return cmd.len;
-}
-
 export fn fg_dongle_reset() void {
     lines = .{};
 }
@@ -204,7 +176,7 @@ export fn fg_dongle_reset() void {
 export fn fg_dongle_feed(
     bytes: [*c]c.struct_fg_str,
     expect: [*c]const c.struct_fg_dongle_expect,
-    said_out: [*c]c.struct_fg_dongle_said,
+    pubkey_out: [*c]u8,
 ) c.enum_fg_dongle_event {
     var in = slice(bytes.*);
     defer bytes.* = .{ .ptr = in.ptr, .len = in.len };
@@ -213,22 +185,9 @@ export fn fg_dongle_feed(
         .pubkey = if (expect.*.pubkey != null) expect.*.pubkey[0..pubkey_len] else null,
         .profile = slice(expect.*.profile),
     };
-    const out: *c.struct_fg_dongle_said = said_out;
     while (lines.next(&in)) |line| {
-        var said: Said = .{};
-        const what = classify(line, e, &said);
-        switch (what) {
-            .none => continue,
-            .pubkey => out.pubkey = said.pubkey,
-            .profile, .kept => {
-                // classify() checked the length of the name
-                const name: *[c.FG_PROFILE_MAX + 1]u8 = @ptrCast(&out.active);
-                @memcpy(name[0..said.active.len], said.active);
-                name[said.active.len] = 0;
-            },
-            else => {},
-        }
-        return @intFromEnum(what);
+        const what = classify(line, e, if (pubkey_out != null) pubkey_out[0..pubkey_len] else null);
+        if (what != .none) return @intFromEnum(what);
     }
     return c.FG_DONGLE_NONE;
 }
@@ -246,7 +205,6 @@ comptime {
         .{ fg_key_path, c.fg_key_path },
         .{ fg_dongle_sign_cmd, c.fg_dongle_sign_cmd },
         .{ fg_dongle_pubkey_cmd, c.fg_dongle_pubkey_cmd },
-        .{ fg_dongle_switch_cmd, c.fg_dongle_switch_cmd },
         .{ fg_dongle_reset, c.fg_dongle_reset },
         .{ fg_dongle_feed, c.fg_dongle_feed },
         .{ fg_parse_pubkey, c.fg_parse_pubkey },
@@ -272,8 +230,7 @@ const kat_line = "FG2 SIG " ++ kat_digest_hex ++ " " ++ kat_sig_hex;
 const signing: Expect = .{ .digest = &kat_digest, .pubkey = &kat_pubkey };
 
 fn event(line: []const u8, expect: Expect) Event {
-    var said: Said = .{};
-    return classify(line, expect, &said);
+    return classify(line, expect, null);
 }
 
 test "a signature from the firmware verifies" {
@@ -299,29 +256,20 @@ test "a signature for another request means nothing" {
     try testing.expectEqual(Event.none, event(kat_line, .{ .pubkey = &kat_pubkey }));
 }
 
-test "armed and deny lines, with the reason that matters" {
+test "armed and deny lines" {
     try testing.expectEqual(Event.armed, event("FG2 ARMED " ++ kat_digest_hex, signing));
     try testing.expectEqual(Event.denied, event("FG2 DENY " ++ kat_digest_hex ++ " timeout", signing));
-    try testing.expectEqual(Event.denied, event("FG2 DENY " ++ kat_digest_hex ++ " busy", signing));
-    try testing.expectEqual(Event.inactive, event("FG2 DENY " ++ kat_digest_hex ++ " inactive", signing));
+    try testing.expectEqual(Event.denied, event("FG2 DENY " ++ kat_digest_hex, signing));
 }
 
-test "profile lines" {
-    var said: Said = .{};
-    try testing.expectEqual(Event.profile, classify("FG2 PROFILE work", .{}, &said));
-    try testing.expectEqualStrings("work", said.active);
-    try testing.expectEqual(Event.profile, classify("FG2 PROFILE none", .{}, &said));
-    try testing.expectEqualStrings("none", said.active);
-    try testing.expectEqual(Event.kept, classify("FG2 KEPT personal timeout", .{}, &said));
-    try testing.expectEqualStrings("personal", said.active);
-
-    try testing.expectEqual(Event.switching, event("FG2 SWITCHING work", .{ .profile = "work" }));
-    try testing.expectEqual(Event.none, event("FG2 SWITCHING work", .{ .profile = "personal" }));
-    try testing.expectEqual(Event.none, event("FG2 SWITCHING work", .{}));
-
-    try testing.expectEqual(Event.pubkey, classify("FG2 PUBKEY work " ++ kat_pubkey_hex, .{ .profile = "work" }, &said));
-    try testing.expectEqualSlices(u8, &kat_pubkey, &said.pubkey);
-    try testing.expectEqual(Event.none, event("FG2 PUBKEY work " ++ kat_pubkey_hex, .{ .profile = "personal" }));
+test "a public key counts only for the profile asked about" {
+    var key: [pubkey_len]u8 = undefined;
+    const line = "FG2 PUBKEY work " ++ kat_pubkey_hex;
+    try testing.expectEqual(Event.pubkey, classify(line, .{ .profile = "work" }, &key));
+    try testing.expectEqualSlices(u8, &kat_pubkey, &key);
+    try testing.expectEqual(Event.none, classify(line, .{ .profile = "personal" }, &key));
+    try testing.expectEqual(Event.none, classify(line, .{}, &key));
+    try testing.expectEqual(Event.none, classify(line, .{ .profile = "work" }, null));
 }
 
 test "malformed lines mean nothing" {
@@ -338,9 +286,7 @@ test "malformed lines mean nothing" {
         "FG2 PUBKEY work zz" ++ kat_pubkey_hex[2..],
         "FG2 PUBKEY work " ++ kat_pubkey_hex ++ " extra",
         "FG2 PUBKEY " ++ kat_pubkey_hex,
-        "FG2 PROFILE Work",
-        "FG2 PROFILE a-name-that-is-too-long",
-        "FG2 PROFILE work extra",
+        "FG2 PROFILE work",
         "FG2 ERR unknown command",
         "[INFO] some log line",
     }) |line| {
@@ -366,19 +312,20 @@ test "lines are reassembled from pieces and overlong ones dropped" {
 
 test "fg_dongle_feed stops at the first event and keeps the rest" {
     fg_dongle_reset();
-    const stream = "noise\nFG2 ARMED " ++ kat_digest_hex ++ "\n" ++ kat_line ++ "\nFG2 PROFILE work\n";
+    const stream = "noise\nFG2 ARMED " ++ kat_digest_hex ++ "\n" ++ kat_line ++ "\nFG2 PUBKEY work " ++
+        kat_pubkey_hex ++ "\n";
     var bytes: c.struct_fg_str = .{ .ptr = stream.ptr, .len = stream.len };
     const expect: c.struct_fg_dongle_expect = .{
         .digest = &kat_digest,
         .pubkey = &kat_pubkey,
-        .profile = .{ .ptr = null, .len = 0 },
+        .profile = .{ .ptr = "work", .len = 4 },
     };
-    var said: c.struct_fg_dongle_said = undefined;
-    try testing.expectEqual(@as(c_uint, c.FG_DONGLE_ARMED), fg_dongle_feed(&bytes, &expect, &said));
-    try testing.expectEqual(@as(c_uint, c.FG_DONGLE_APPROVED), fg_dongle_feed(&bytes, &expect, &said));
-    try testing.expectEqual(@as(c_uint, c.FG_DONGLE_PROFILE), fg_dongle_feed(&bytes, &expect, &said));
-    try testing.expectEqualStrings("work", std.mem.span(@as([*:0]const u8, @ptrCast(&said.active))));
-    try testing.expectEqual(@as(c_uint, c.FG_DONGLE_NONE), fg_dongle_feed(&bytes, &expect, &said));
+    var key: [pubkey_len]u8 = undefined;
+    try testing.expectEqual(@as(c_uint, c.FG_DONGLE_ARMED), fg_dongle_feed(&bytes, &expect, &key));
+    try testing.expectEqual(@as(c_uint, c.FG_DONGLE_APPROVED), fg_dongle_feed(&bytes, &expect, &key));
+    try testing.expectEqual(@as(c_uint, c.FG_DONGLE_PUBKEY), fg_dongle_feed(&bytes, &expect, &key));
+    try testing.expectEqualSlices(u8, &kat_pubkey, &key);
+    try testing.expectEqual(@as(c_uint, c.FG_DONGLE_NONE), fg_dongle_feed(&bytes, &expect, &key));
     try testing.expectEqual(@as(usize, 0), bytes.len);
 }
 
@@ -390,8 +337,6 @@ test "commands and the key file" {
     try testing.expectEqual(@as(usize, 0), fg_dongle_sign_cmd(work, &kat_digest, &buf, 20));
     n = fg_dongle_pubkey_cmd(work, &buf, buf.len);
     try testing.expectEqualStrings("FG2 PUBKEY work\n", buf[0..n]);
-    n = fg_dongle_switch_cmd(work, &buf, buf.len);
-    try testing.expectEqualStrings("FG2 SWITCH work\n", buf[0..n]);
     n = fg_key_path(.{ .ptr = "/etc/fanguard", .len = 13 }, work, &buf, buf.len);
     try testing.expectEqualStrings("/etc/fanguard/work.pub", buf[0..n]);
 

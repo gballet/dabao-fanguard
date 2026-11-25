@@ -70,7 +70,7 @@ fn main() -> std::io::Result<()> {
     let start = Instant::now();
     let mut stdout = std::io::stdout();
     loop {
-        let received = if dongle.is_waiting() {
+        let received = if dongle.is_armed() {
             match rx.recv_timeout(SAMPLE) {
                 Ok(bytes) => Some(bytes),
                 Err(mpsc::RecvTimeoutError::Timeout) => None,

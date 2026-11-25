@@ -96,7 +96,7 @@ fn main() -> ! {
     let usb = UsbHid::new();
     let start = Instant::now();
     loop {
-        let received = if dongle.is_waiting() {
+        let received = if dongle.is_armed() {
             rx.recv_timeout(SAMPLE).ok()
         } else {
             Some(rx.recv().expect("serial thread died"))
@@ -106,7 +106,7 @@ fn main() -> ! {
         if let Some(text) = received {
             reply.push_str(&dongle.receive(text.as_bytes(), now_ms));
         }
-        if dongle.is_waiting() {
+        if dongle.is_armed() {
             let pressed = iox.get_gpio_pin_value(BUTTON_PORT, BUTTON_PIN) == IoxValue::Low;
             reply.push_str(&dongle.tick(pressed, now_ms));
         }

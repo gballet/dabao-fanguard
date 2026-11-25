@@ -108,7 +108,7 @@ pub const Request = struct {
     nonce: []const u8, // random bytes, written in hex
     time: i64,
     host: []const u8, // /etc/machine-id
-    profile: []const u8, // a name checked by control.validProfile()
+    profile: []const u8, // a name checked by config.validProfile()
     op: []const u8,
     path: []const u8,
     comm: []const u8, // contents of /proc/PID/comm; only the first line is used

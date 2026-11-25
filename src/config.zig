@@ -13,10 +13,20 @@
 
 const std = @import("std");
 const c = @import("fanguard_h");
-const control = @import("control.zig");
 
 /// Larger files are refused.
 pub const max_size = 1 << 20;
+
+/// A profile name: 1 to 16 of a-z, 0-9, '-' and '_'. It is shown to the
+/// user, names the key file (PROFILE.pub) and is sent to the dongle.
+pub fn validProfile(name: []const u8) bool {
+    if (name.len == 0 or name.len > c.FG_PROFILE_MAX) return false;
+    for (name) |ch| switch (ch) {
+        'a'...'z', '0'...'9', '-', '_' => {},
+        else => return false,
+    };
+    return true;
+}
 
 pub const Profile = struct {
     name: [:0]const u8,
@@ -82,9 +92,9 @@ pub fn parse(
 
     var new: usize = 0;
     for (map.keys(), map.values()) |name, profile| {
-        if (!control.validProfile(name))
-            return problem(msg, "\"{s}\" cannot be a profile name: use 1 to {d} of a-z, 0-9, '-' and '_', and not \"{s}\"", .{
-                name, c.FG_PROFILE_MAX, control.no_profile,
+        if (!validProfile(name))
+            return problem(msg, "\"{s}\" cannot be a profile name: use 1 to {d} of a-z, 0-9, '-' and '_'", .{
+                name, c.FG_PROFILE_MAX,
             });
         if (profiles.find(name) == null) new += 1;
         for (profile.paths, 1..) |path, n| {
@@ -192,7 +202,7 @@ test "bad names and paths are refused, and nothing is added" {
         .{ "{\"profiles\": {\"work\": {\"paths\": [\"\"]}}}", "profile \"work\": entry 1 is not an absolute path" },
         .{ "{\"profiles\": {\"work\": {\"paths\": [\"/a\\u0000b\"]}}}", "profile \"work\": entry 1 contains a NUL" },
         .{ "{\"profiles\": {\"ok\": {\"paths\": [\"/a\"]}, \"My Work\": {\"paths\": []}}}", "\"My Work\" cannot be a profile name" },
-        .{ "{\"profiles\": {\"none\": {\"paths\": [\"/a\"]}}}", "\"none\" cannot be a profile name" },
+        .{ "{\"profiles\": {\"\": {\"paths\": [\"/a\"]}}}", "\"\" cannot be a profile name" },
         .{ "{\"profiles\": {\"a\": {\"paths\": []}, \"b\": {\"paths\": []}, \"c\": {\"paths\": []}, \"d\": {\"paths\": []}, \"e\": {\"paths\": []}}}", "too many profiles" },
     }) |case| {
         var p: Parsed = .{};
@@ -210,4 +220,11 @@ test "the profile table has room for FG_MAX_PROFILES" {
         try testing.expect(try p.profiles.get(p.arena.allocator(), name) != null);
     try testing.expect(try p.profiles.get(p.arena.allocator(), "a") != null);
     try testing.expect(try p.profiles.get(p.arena.allocator(), "e") == null);
+}
+
+test "profile names" {
+    for ([_][]const u8{ "personal", "work", "a", "side-job_2", "0123456789abcdef" }) |name|
+        try testing.expect(validProfile(name));
+    for ([_][]const u8{ "", "Work", "my work", "a/b", "..", "0123456789abcdefg", "caf\xc3\xa9", "x\n" }) |name|
+        try testing.expect(!validProfile(name));
 }

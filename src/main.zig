@@ -1,7 +1,6 @@
 //! fanguard entry point: parses the command line (src/args.zig), reads the
 //! configuration file (src/config.zig) and runs the C daemon core
-//! (src/daemon.c) with the result. With --switch or --status it instead
-//! passes one command to the daemon that is already running.
+//! (src/daemon.c) with the result.
 
 const std = @import("std");
 const c = @import("fanguard_h");
@@ -12,7 +11,6 @@ comptime {
     // the fg_* helpers daemon.c calls
     _ = @import("text.zig");
     _ = @import("dongle.zig");
-    _ = @import("control.zig");
 }
 
 fn writeAll(fd: c_int, bytes: []const u8) void {
@@ -58,16 +56,7 @@ fn loadConfig(gpa: std.mem.Allocator, o: *const args.Options, profiles: *config.
 }
 
 fn run(gpa: std.mem.Allocator, o: *const args.Options) error{OutOfMemory}!u8 {
-    const socket: [:0]const u8 = o.socket orelse c.DEFAULT_SOCKET;
     const key_dir: [:0]const u8 = o.key_dir orelse c.DEFAULT_KEY_DIR;
-    if (o.isClient()) {
-        var buf: [64]u8 = undefined;
-        const command: [:0]const u8 = if (o.switch_to) |name|
-            std.fmt.bufPrintZ(&buf, "switch {s}\n", .{name}) catch unreachable // args checked the name
-        else
-            "status\n";
-        return @intCast(c.fg_control(socket.ptr, command.ptr));
-    }
 
     var profiles: config.Profiles = .{};
     if (o.paths.items.len > 0) {
@@ -92,7 +81,6 @@ fn run(gpa: std.mem.Allocator, o: *const args.Options) error{OutOfMemory}!u8 {
         .dongle = if (o.dongle) |d| d.ptr else null,
         .key_dir = key_dir.ptr,
         .enroll = if (o.enroll) |e| e.ptr else null,
-        .socket = socket.ptr,
         .profiles = &list,
         .n_profiles = profiles.len,
     };
