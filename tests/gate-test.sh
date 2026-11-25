@@ -3,8 +3,9 @@
 # process reaches it: directly, through a symlink, through a hard link made
 # elsewhere, after a rename out of the watched folder, and for files and
 # folders created or moved in after fanguard started. Runs three times: with
-# -r, without -r, and without new-file reports (as on kernels older than 5.9
-# or without CAP_DAC_READ_SEARCH).
+# -r, without -r (the paths then come from a configuration file), and without
+# new-file reports (as on kernels older than 5.9 or without
+# CAP_DAC_READ_SEARCH).
 #
 # Needs root on Linux, with a kernel built with
 # CONFIG_FANOTIFY_ACCESS_PERMISSIONS (Debian, Ubuntu and Fedora kernels are;
@@ -61,11 +62,16 @@ echo SECRET-plain >"$P/id_plain"
 chown -R $U:$U "$H"
 
 # When asked about $Q/trigger, the approver also creates a file in $Q, as a
-# dialog that saves its state there might.
+# dialog that saves its state there might. A warning about paths that are
+# not watched is kept for the test to look at.
 mkdir -p "$(dirname $APPROVER)"
 cat >$APPROVER <<EOF
 #!/bin/sh
 req=\$(cat)
+if [ "\$FANGUARD_APPROVAL" = warning ]; then
+	printf '%s\n' "\$req" >"$LOG-warning.txt"
+	exit
+fi
 case "\$req" in *"path=$Q/trigger"*)
 	echo SECRET-approver >"$Q/id_approver"
 	chown $U:$U "$Q/id_approver" ;;
@@ -151,7 +157,10 @@ check "hard link to a file in a folder tree moved in (-r)" "$H/hard-tree" SECRET
 check "symlink given on the command line" /home/fgtest-linked/token SECRET-linked
 stop_fanguard
 
-start plain "$P"
+# This time the folder to watch is named in a configuration file.
+CONF=$LOG-protected.json
+printf '[\n  "%s"\n]\n' "$P" >"$CONF"
+start plain --config "$CONF"
 must as_user ln "$P/id_plain" "$H/hard-plain"
 must sh -c "echo SECRET-movedin2 >'$H/incoming2'"
 must chown $U:$U "$H/incoming2"
@@ -162,6 +171,100 @@ must as_user ln "$P/id_movedin2" "$H/hard-movedin2"
 check "hard link made elsewhere (no -r)" "$H/hard-plain" SECRET-plain
 check "hard link to a file moved in after start (no -r)" "$H/hard-movedin2" SECRET-movedin2
 stop_fanguard
+
+# A configuration file that cannot be trusted or understood stops fanguard
+# at startup, with a message that says why.
+bad_config() { # name, file mode, expected message, file content
+	printf '%s\n' "$4" >"$CONF"
+	chmod "$2" "$CONF"
+	timeout 5 "$FANGUARD" -a $APPROVER --config "$CONF" 2>"$LOG-config.log"
+	rc=$?
+	if [ $rc -eq 1 ] && grep -q "$3" "$LOG-config.log"; then
+		echo "ok    $1"
+	else
+		echo "FAIL  $1: exit status $rc: $(cat "$LOG-config.log")"
+		fails=$((fails + 1))
+	fi
+}
+bad_config "configuration anyone can write is refused" 666 'only root can write' "[\"$P\"]"
+bad_config "configuration with a relative path is refused" 644 'entry 2 is not an absolute path' \
+	"[\"$P\", \"plain\"]"
+bad_config "configuration that is not a list of strings is refused" 644 \
+	'line [0-9]*, column [0-9]*: expected a JSON array' "{\"paths\": [\"$P\"]}"
+bad_config "configuration that lists nothing is refused" 644 'lists no paths' '[]'
+
+# A path that cannot be watched does not stop fanguard: the other paths are
+# protected, and the approver is run to warn the user about that one.
+printf '["%s", "%s"]\n' "$P" "$H/typo" >"$CONF"
+rm -f "$LOG-warning.txt"
+start typo --config "$CONF"
+check "protected next to a path that does not exist" "$P/id_plain" SECRET-plain
+for _ in $(seq 25); do
+	[ -s "$LOG-warning.txt" ] && break
+	sleep 0.2
+done
+if [ "$(grep -x -e 'count=.*' -e 'unwatched=.*' "$LOG-warning.txt" 2>&1 | tr '\n' ' ')" = \
+	"count=1 unwatched=$H/typo " ]; then
+	echo "ok    the approver warns about a path that does not exist"
+else
+	echo "FAIL  the approver warns about a path that does not exist:" \
+		"$(cat "$LOG-warning.txt" 2>&1)"
+	fails=$((fails + 1))
+fi
+stop_fanguard
+
+# The real approver warns with a notification. While nobody is logged in
+# (here: while the stand-in for notify-send fails) it keeps the warning, and
+# gives it once somebody is, but not after fanguard has stopped. Nothing at
+# all can be watched this time: fanguard stays up all the same, to warn.
+REAL=/usr/local/lib/fanguard-test-approver-real.sh
+BIN=$LOG-bin
+install -m 755 "$(dirname "$0")/../approver.sh" $REAL
+mkdir -p "$BIN"
+cat >"$BIN/notify-send" <<EOF
+#!/bin/sh
+[ -e "$LOG-logged-in" ] || exit 1
+printf '%s\n' "\$@" >"$LOG-notified.txt"
+EOF
+chmod 755 "$BIN/notify-send"
+printf '["%s"]\n' "$H/typo" >"$CONF"
+notified() { # seconds to wait for a notification that names the path
+	for _ in $(seq $(($1 * 5))); do
+		grep -q "^ *$H/typo\$" "$LOG-notified.txt" 2>/dev/null && return
+		sleep 0.2
+	done
+	return 1
+}
+not() { ! "$@"; }
+expect() { # name, then a command that must succeed
+	name=$1
+	shift
+	if "$@"; then
+		echo "ok    $name"
+	else
+		echo "FAIL  $name"
+		fails=$((fails + 1))
+	fi
+}
+start_unseen() { # log name: fanguard with a warning that nobody can see yet
+	rm -f "$LOG-logged-in" "$LOG-notified.txt"
+	WRAP="env PATH=$BIN:$PATH"
+	start "$1" -a $REAL --config "$CONF"
+	WRAP=
+	for _ in $(seq 25); do
+		grep -q 'no desktop session' "$LOG-$1.log" && return
+		sleep 0.2
+	done
+}
+start_unseen login
+expect "no notification while nobody is logged in" not notified 1
+: >"$LOG-logged-in"
+expect "notification once somebody is logged in" notified 10
+stop_fanguard
+start_unseen stopped
+stop_fanguard
+: >"$LOG-logged-in"
+expect "no notification from a fanguard that has stopped" not notified 7
 
 # Without CAP_DAC_READ_SEARCH fanguard cannot follow new entries, so only
 # the marks made while an open is held cover new files.

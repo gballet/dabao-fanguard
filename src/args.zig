@@ -5,7 +5,7 @@ const std = @import("std");
 const c = @import("fanguard_h");
 
 pub const usage =
-    \\usage: fanguard [options] PATH...
+    \\usage: fanguard [options] [PATH...]
     \\       fanguard --dongle DEV [--dongle-key FILE] --enroll
     \\
     \\Ask for approval whenever a watched file is opened or executed.
@@ -15,11 +15,21 @@ pub const usage =
     \\stops. Files linked or moved in are followed a moment after they
     \\arrive, and only with Linux 5.9+ and CAP_DAC_READ_SEARCH.
     \\
+    \\The paths to watch come from the command line, from the file given
+    \\with --config, or from both. With neither, they come from
+++ " " ++ c.DEFAULT_CONFIG ++ ".\n" ++
+    \\One that cannot be watched, because it does not exist for instance,
+    \\is not protected: fanguard watches the others and has the approval
+    \\program warn the user.
+    \\
     \\Without --dongle, the approval program decides: exit status 0 allows.
     \\With --dongle, only a press of the dongle's button allows; the
     \\approval program shows what is asked for and can only deny (exit
     \\status other than 0).
     \\
+    \\  -f, --config FILE    watch the paths listed in FILE: a JSON array of
+    \\                       absolute paths, like ["/home/me/.ssh"]. FILE
+    \\                       must be root's, and writable only by root
     \\  -a, --approver PROG  approval program (absolute path)
     \\                       default:
 ++ " " ++ c.DEFAULT_APPROVER ++ "\n" ++
@@ -48,6 +58,7 @@ pub const Options = struct {
     timeout_s: i32 = 30,
     cache_s: i32 = 5,
     recursive: bool = false,
+    config: ?[:0]const u8 = null,
     dongle: ?[:0]const u8 = null,
     dongle_key: ?[:0]const u8 = null,
     enroll: bool = false,
@@ -61,10 +72,11 @@ pub const Result = union(enum) {
     invalid: []const u8,
 };
 
-const Opt = enum { approver, user, timeout, cache, recursive, dongle, @"dongle-key", enroll, help };
+const Opt = enum { config, approver, user, timeout, cache, recursive, dongle, @"dongle-key", enroll, help };
 
 fn shortOpt(ch: u8) ?Opt {
     return switch (ch) {
+        'f' => .config,
         'a' => .approver,
         'u' => .user,
         't' => .timeout,
@@ -79,7 +91,7 @@ fn shortOpt(ch: u8) ?Opt {
 
 fn takesValue(opt: Opt) bool {
     return switch (opt) {
-        .approver, .user, .timeout, .cache, .dongle, .@"dongle-key" => true,
+        .config, .approver, .user, .timeout, .cache, .dongle, .@"dongle-key" => true,
         .recursive, .enroll, .help => false,
     };
 }
@@ -90,7 +102,7 @@ fn flag(o: *Options, opt: Opt) bool {
         .help => return true,
         .recursive => o.recursive = true,
         .enroll => o.enroll = true,
-        .approver, .user, .timeout, .cache, .dongle, .@"dongle-key" => unreachable,
+        .config, .approver, .user, .timeout, .cache, .dongle, .@"dongle-key" => unreachable,
     }
     return false;
 }
@@ -162,17 +174,21 @@ pub fn parse(
         if (key.len == 0 or key[0] != '/')
             return invalid(msg, "dongle key path must be absolute: {s}", .{key});
     }
+    if (o.config) |file| {
+        if (file.len == 0 or file[0] != '/')
+            return invalid(msg, "configuration file path must be absolute: {s}", .{file});
+    }
     if (o.enroll) {
         if (o.dongle == null) return invalid(msg, "--enroll needs --dongle", .{});
-        if (o.paths.items.len != 0) return invalid(msg, "--enroll takes no PATH", .{});
-        return .run;
+        if (o.paths.items.len != 0 or o.config != null)
+            return invalid(msg, "--enroll takes no PATH and no --config", .{});
     }
-    if (o.paths.items.len == 0) return invalid(msg, "no PATH given", .{});
     return .run;
 }
 
 fn apply(o: *Options, opt: Opt, value: [:0]const u8, msg: []u8) std.mem.Allocator.Error!?Result {
     switch (opt) {
+        .config => o.config = value,
         .approver => o.approver = value,
         .user => o.run_as = value,
         .timeout => o.timeout_s = seconds(value, 1) orelse
@@ -238,14 +254,15 @@ test "numbers must parse completely and be in range" {
     }
 }
 
-test "missing values, unknown options, relative approver, no paths" {
+test "missing values, unknown options, relative approver or config" {
     for ([_][]const [*:0]const u8{
         &.{ "/a", "-t" },
         &.{ "/a", "--approver" },
         &.{ "-x", "/a" },
         &.{ "--recursive=yes", "/a" },
         &.{ "-a", "approve.sh", "/a" },
-        &.{"-r"},
+        &.{ "-f", "protected.json" },
+        &.{ "--enroll", "-d", "/dev/ttyACM0", "-f", "/etc/p.json" },
     }) |args| {
         var o: Options = .{};
         defer o.paths.deinit(testing.allocator);
@@ -283,10 +300,22 @@ test "dongle options" {
         &.{ "--enroll", "-d", "/dev/ttyACM0", "/a" },
         &.{ "-k", "/etc/k", "/a" },
         &.{ "-d", "/dev/ttyACM0", "-k", "relative.pub", "/a" },
-        &.{ "-d", "/dev/ttyACM0" },
     }) |args| {
         var bad: Options = .{};
         defer bad.paths.deinit(testing.allocator);
         try testing.expect(try parseTest(&bad, args) == .invalid);
     }
+}
+
+test "paths may come from a configuration file instead of the command line" {
+    var none: Options = .{};
+    defer none.paths.deinit(testing.allocator);
+    try testing.expectEqual(Result.run, try parseTest(&none, &.{"-r"}));
+    try testing.expect(none.config == null and none.paths.items.len == 0);
+
+    var both: Options = .{};
+    defer both.paths.deinit(testing.allocator);
+    try testing.expectEqual(Result.run, try parseTest(&both, &.{ "--config=/etc/p.json", "/a" }));
+    try testing.expectEqualStrings("/etc/p.json", both.config.?);
+    try testing.expectEqual(@as(usize, 1), both.paths.items.len);
 }

@@ -640,27 +640,54 @@ static int enroll(void)
 	return 0;
 }
 
+int64_t fg_read_trusted_file(const char *what, const char *path, char *buf, size_t cap)
+{
+	struct stat st;
+	size_t len = 0;
+	int fd = open(path, O_RDONLY | O_CLOEXEC);
+	if (fd < 0 || fstat(fd, &st) < 0)
+		goto unreadable;
+	if (!S_ISREG(st.st_mode) || st.st_uid != 0 || (st.st_mode & (S_IWGRP | S_IWOTH))) {
+		fprintf(stderr, "fanguard: %s %s must be a file owned by root "
+				"that only root can write\n", what, path);
+		close(fd);
+		return -1;
+	}
+	while (len < cap) {
+		ssize_t n = read(fd, buf + len, cap - len);
+		if (n < 0 && errno == EINTR)
+			continue;
+		if (n < 0)
+			goto unreadable;
+		if (n == 0)
+			break;
+		len += (size_t)n;
+	}
+	close(fd);
+	if (len == cap) {
+		fprintf(stderr, "fanguard: %s %s is too large\n", what, path);
+		return -1;
+	}
+	return (int64_t)len;
+unreadable:
+	fprintf(stderr, "fanguard: cannot read %s %s: %s\n", what, path, strerror(errno));
+	if (fd >= 0)
+		close(fd);
+	return -1;
+}
+
 /* Reads the enrolled public key. Whoever can replace this file can approve
- * every request with a dongle of their own, so it has to be root's. */
+ * every request with a dongle of their own. */
 static void load_dongle_key(void)
 {
 	char buf[256];
-	struct stat st;
-	ssize_t n = -1;
-	int fd = open(cfg.dongle_key, O_RDONLY | O_CLOEXEC);
-	if (fd < 0 || fstat(fd, &st) < 0) {
-		fprintf(stderr, "fanguard: cannot read dongle key %s: %s (run --enroll first)\n",
-			cfg.dongle_key, strerror(errno));
+	int64_t n = fg_read_trusted_file("dongle key", cfg.dongle_key, buf, sizeof buf);
+	if (n < 0) {
+		if (access(cfg.dongle_key, F_OK) != 0)
+			fprintf(stderr, "fanguard: run with --enroll first\n");
 		exit(1);
 	}
-	if (!S_ISREG(st.st_mode) || st.st_uid != 0 || (st.st_mode & (S_IWGRP | S_IWOTH))) {
-		fprintf(stderr, "fanguard: dongle key %s must be a file owned by root "
-				"that only root can write\n", cfg.dongle_key);
-		exit(1);
-	}
-	n = read(fd, buf, sizeof buf);
-	close(fd);
-	if (n < 0 || !fg_parse_pubkey((struct fg_str){ buf, (size_t)n }, dongle_pubkey)) {
+	if (!fg_parse_pubkey((struct fg_str){ buf, (size_t)n }, dongle_pubkey)) {
 		fprintf(stderr, "fanguard: %s does not hold a dongle public key\n", cfg.dongle_key);
 		exit(1);
 	}
@@ -682,7 +709,8 @@ static void write_all(int fd, const char *p, size_t n)
 	}
 }
 
-static void exec_approver(int in_fd)
+/* mode tells the approver what it is run for; see approver.sh. */
+static void exec_approver(int in_fd, const char *mode)
 {
 	setpgid(0, 0); /* own process group, so that all of it can be killed */
 	signal(SIGPIPE, SIG_DFL);
@@ -696,8 +724,7 @@ static void exec_approver(int in_fd)
 		setenv("USER", cfg.run_as, 1);
 		setenv("LOGNAME", cfg.run_as, 1);
 	}
-	/* Tells the approver what its exit status means. */
-	setenv("FANGUARD_APPROVAL", cfg.dongle ? "dongle" : "dialog", 1);
+	setenv("FANGUARD_APPROVAL", mode, 1);
 	execl(cfg.approver, cfg.approver, (char *)NULL);
 	_exit(127);
 }
@@ -729,7 +756,7 @@ static bool decide(const char *req, size_t reqlen)
 		return false;
 	}
 	if (pid == 0)
-		exec_approver(in[0]);
+		exec_approver(in[0], cfg.dongle ? "dongle" : "dialog");
 
 	approver_pid = pid;
 	close(in[0]);
@@ -822,6 +849,80 @@ static bool decide(const char *req, size_t reqlen)
 	approver_pid = 0;
 	logmsg("  -> %s (%s)", allow ? "ALLOWED" : "DENIED", why);
 	return allow;
+}
+
+/* -------------------------------------------------------------- warning */
+
+/* The paths that were named but are not watched, as the approver gets them:
+ * one "unwatched=PATH" line each. Smaller than what a pipe holds, so that
+ * writing it to an approver that does not read cannot block; paths that do
+ * not fit are counted, and logged, but not listed. */
+static char unwatched[32 * 1024];
+static size_t unwatched_len, n_unwatched;
+
+static void note_unwatched(const char *path)
+{
+	size_t room = sizeof unwatched - unwatched_len;
+	int n = snprintf(unwatched + unwatched_len, room, "unwatched=%s\n", esc(path));
+	n_unwatched++;
+	if (n > 0 && (size_t)n < room)
+		unwatched_len += (size_t)n;
+}
+
+/* The approver that is out to warn the user, while it runs. It may run for
+ * long: started at boot, it has nobody to tell until the user logs in. */
+static pid_t warner_pid;
+static int warner_fd = -1; /* its pidfd: readable once it has exited */
+
+/* Has the approver program tell the user which paths are not watched: a
+ * line in the log of a daemon in the background is a line nobody reads.
+ * Does not wait for it. */
+static void warn_user(void)
+{
+	char head[64];
+	int head_len = snprintf(head, sizeof head, "fanguard-warning-v1\ncount=%zu\n",
+				n_unwatched);
+	int in[2];
+	pid_t pid = -1;
+	if (pipe2(in, O_CLOEXEC) == 0 && (pid = fork()) < 0) {
+		close(in[0]);
+		close(in[1]);
+	}
+	if (pid < 0) {
+		logmsg("warning: cannot start the approver to show this to the user: %s",
+		       strerror(errno));
+		return;
+	}
+	if (pid == 0)
+		exec_approver(in[0], "warning");
+	/* Also here, so that stop_warner() finds the group however soon. */
+	setpgid(pid, pid);
+	close(in[0]);
+	write_all(in[1], head, (size_t)head_len);
+	write_all(in[1], unwatched, unwatched_len);
+	close(in[1]);
+	warner_pid = pid;
+	warner_fd = (int)syscall(SYS_pidfd_open, pid, 0);
+}
+
+/* Reaps the warning approver if it is done, or with `now` set kills it:
+ * a warning from a fanguard that has stopped would no longer be true. */
+static void stop_warner(bool now)
+{
+	if (!warner_pid)
+		return;
+	if (now)
+		kill(-warner_pid, SIGKILL);
+	pid_t r;
+	do
+		r = waitpid(warner_pid, NULL, now ? 0 : WNOHANG);
+	while (r < 0 && errno == EINTR);
+	if (r == 0)
+		return; /* still at it */
+	warner_pid = 0;
+	if (warner_fd >= 0)
+		close(warner_fd);
+	warner_fd = -1;
 }
 
 /* -------------------------------------------------------- one decision */
@@ -969,12 +1070,12 @@ static void follow_folder(const char *dir)
 }
 
 /*
- * Folders still to be marked and listed. Scanning runs in slices of
- * SCAN_BUDGET entries, so a large folder added at run time does not hold up
- * permission events, approver deadlines or shutdown. Each folder is marked
- * and followed before it is listed, so entries created meanwhile are either
- * listed or reported. Only stats and lists: it never opens a file, so it
- * cannot block on its own marks.
+ * Folders still to be listed. Scanning runs in slices of SCAN_BUDGET
+ * entries, so a large folder added at run time does not hold up permission
+ * events, approver deadlines or shutdown. Each folder is marked and followed
+ * when it is queued, before it is listed, so entries created meanwhile are
+ * either listed or reported. Only stats and lists: it never opens a file, so
+ * it cannot block on its own marks.
  */
 struct scan_job {
 	char *path;
@@ -989,7 +1090,9 @@ static bool scan_pending(void)
 	return scan_dir || scan_len;
 }
 
-static void scan_push(const char *path, dev_t dev)
+/* Marks and follows a folder and queues it to be listed. Returns false,
+ * after logging why, if the folder is not watched. */
+static bool scan_push(const char *path, dev_t dev)
 {
 	if (scan_len == scan_cap) {
 		size_t ncap = scan_cap ? scan_cap * 2 : 16;
@@ -1002,29 +1105,32 @@ static void scan_push(const char *path, dev_t dev)
 	char *p = strdup(path);
 	if (!p)
 		goto oom;
+	if (mark(AT_FDCWD, p, true, p) < 0) {
+		free(p);
+		return false;
+	}
+	follow_folder(p);
 	scan_q[scan_len++] = (struct scan_job){ p, dev };
-	return;
+	return true;
 oom:
 	logmsg("warning: out of memory, not watching %s", esc(path));
+	return false;
 }
 
-/* Marks the next queued folder and starts listing it. A folder that cannot
- * be listed keeps its mark, so its files are still covered through it. */
+/* Starts listing the next queued folder. A folder that cannot be listed
+ * keeps its mark, so its files are still covered through it. */
 static void scan_next_dir(void)
 {
 	while (!scan_dir && scan_len) {
 		scan_cur = scan_q[--scan_len];
 		const char *p = scan_cur.path;
-		if (mark(AT_FDCWD, p, true, p) == 0) {
-			follow_folder(p);
-			int fd = open(p, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-			if (fd >= 0 && (scan_dir = fdopendir(fd)))
-				return;
-			logmsg("warning: cannot list %s: %s; its files are covered "
-			       "only through it", esc(p), strerror(errno));
-			if (fd >= 0)
-				close(fd);
-		}
+		int fd = open(p, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+		if (fd >= 0 && (scan_dir = fdopendir(fd)))
+			return;
+		logmsg("warning: cannot list %s: %s; its files are covered "
+		       "only through it", esc(p), strerror(errno));
+		if (fd >= 0)
+			close(fd);
 		free(scan_cur.path);
 	}
 }
@@ -1071,20 +1177,21 @@ static void scan_step(int budget)
 	}
 }
 
-static void watch_path(const char *path)
+/* Watches a path named on the command line or in the configuration file.
+ * Returns false, after logging why, if it cannot be watched. */
+static bool watch_path(const char *path)
 {
-	/* Resolve symlinks given on the command line; inside a folder, the
+	/* Resolve symlinks in a path that was named; inside a folder, the
 	 * scan does not follow them. */
 	char real[PATH_MAX];
 	struct stat st;
 	if (!realpath(path, real) || stat(real, &st) < 0) {
 		logmsg("cannot watch %s: %s", esc(path), strerror(errno));
-		return;
+		return false;
 	}
 	if (S_ISDIR(st.st_mode))
-		scan_push(real, st.st_dev);
-	else
-		mark(AT_FDCWD, real, false, real);
+		return scan_push(real, st.st_dev);
+	return mark(AT_FDCWD, real, false, real) == 0;
 }
 
 #ifdef FAN_REPORT_DFID_NAME
@@ -1303,13 +1410,18 @@ int fg_run(const struct fg_config *conf)
 	perm_mask |= FAN_OPEN_EXEC_PERM;
 #endif
 	for (size_t i = 0; i < conf->n_paths; i++)
-		watch_path(conf->paths[i]);
+		if (!watch_path(conf->paths[i]))
+			note_unwatched(conf->paths[i]);
+	/* Stopping here would leave the other paths without protection too, so
+	 * carry on with those, and make sure the user hears about the rest:
+	 * even with nothing left to watch, stay up for that. */
+	if (n_unwatched) {
+		logmsg("warning: %zu of the %zu path(s) to watch cannot be watched and "
+		       "are NOT protected", n_unwatched, conf->n_paths);
+		warn_user();
+	}
 	while (scan_pending() && !stop)
 		scan_step(SCAN_BUDGET);
-	if (n_marks == 0) {
-		logmsg("nothing to watch, exiting");
-		return 1;
-	}
 	logmsg("fanguard: %d mark(s) active, approver %s%s%s%s", n_marks, cfg.approver,
 	       cfg.run_as ? " running as " : "", cfg.run_as ? cfg.run_as : "",
 	       cfg.dongle ? ", approval by dongle" : "");
@@ -1320,11 +1432,13 @@ int fg_run(const struct fg_config *conf)
 			handle_event(&ev);
 		if (stop)
 			break;
-		struct pollfd pfd[2] = {
+		stop_warner(false);
+		struct pollfd pfd[3] = {
 			{ .fd = fan_fd, .events = POLLIN },
 			{ .fd = notif_fd, .events = POLLIN },
+			{ .fd = warner_fd, .events = POLLIN },
 		};
-		if (poll(pfd, 2, scan_pending() ? 0 : -1) < 0) {
+		if (poll(pfd, 3, scan_pending() ? 0 : -1) < 0) {
 			if (errno == EINTR)
 				continue;
 			perror("poll");
@@ -1342,6 +1456,7 @@ int fg_run(const struct fg_config *conf)
 	drain_events();
 	while (pq_pop(&ev))
 		respond(ev.fd, false);
+	stop_warner(true);
 	close(fan_fd);
 	dongle_close();
 	logmsg("fanguard: stopped");
