@@ -18,8 +18,9 @@ pub const usage =
     \\The paths to watch come from the command line, from the file given
     \\with --config, or from both. With neither, they come from
 ++ " " ++ c.DEFAULT_CONFIG ++ ".\n" ++
-    \\If one of them cannot be watched, because it does not exist for
-    \\instance, fanguard says which and does not start.
+    \\One that cannot be watched, because it does not exist for instance,
+    \\is not protected: fanguard watches the others and has the approval
+    \\program warn the user.
     \\
     \\Without --dongle, the approval program decides: exit status 0 allows.
     \\With --dongle, only a press of the dongle's button allows; the

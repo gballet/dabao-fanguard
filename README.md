@@ -30,8 +30,13 @@ sudo zig-out/bin/dabao-fanguard --user "$USER" ~/.ssh
 ```
 
 The daemon runs in the foreground until it receives `SIGINT` or `SIGTERM`.
-It does not start if a path it is given cannot be watched, a misspelled one
-for instance: it says which one and exits. See `--help` for the options.
+See `--help` for the options.
+
+A path that cannot be watched, a misspelled one for instance, does not stop
+the daemon: it protects the other paths, logs the one it cannot watch, and
+has the approver show a warning that lists what is left unprotected. A
+program given with `--approver` is run for this with
+`FANGUARD_APPROVAL=warning`; see `approver.sh`.
 
 ## Configuration
 
@@ -47,9 +52,10 @@ a JSON array of absolute paths.
 
 Each entry means what a path on the command line means: a file, or a folder
 and the files directly inside it (with `--recursive`, its subfolders too).
-Each entry must exist when the daemon starts, or it does not start. For a
-file that is created later, list the folder it will be in; if a path is on a
-filesystem that is mounted later, start the daemon after the mount.
+An entry that does not exist when the daemon starts is not protected, and is
+not picked up later: the daemon warns about it, and has to be restarted once
+the path exists. For a file that is created later, list the folder it will
+be in.
 
 ```sh
 sudo install -D -m 644 protected.json /etc/fanguard/protected.json

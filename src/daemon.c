@@ -709,7 +709,8 @@ static void write_all(int fd, const char *p, size_t n)
 	}
 }
 
-static void exec_approver(int in_fd)
+/* mode tells the approver what it is run for; see approver.sh. */
+static void exec_approver(int in_fd, const char *mode)
 {
 	setpgid(0, 0); /* own process group, so that all of it can be killed */
 	signal(SIGPIPE, SIG_DFL);
@@ -723,8 +724,7 @@ static void exec_approver(int in_fd)
 		setenv("USER", cfg.run_as, 1);
 		setenv("LOGNAME", cfg.run_as, 1);
 	}
-	/* Tells the approver what its exit status means. */
-	setenv("FANGUARD_APPROVAL", cfg.dongle ? "dongle" : "dialog", 1);
+	setenv("FANGUARD_APPROVAL", mode, 1);
 	execl(cfg.approver, cfg.approver, (char *)NULL);
 	_exit(127);
 }
@@ -756,7 +756,7 @@ static bool decide(const char *req, size_t reqlen)
 		return false;
 	}
 	if (pid == 0)
-		exec_approver(in[0]);
+		exec_approver(in[0], cfg.dongle ? "dongle" : "dialog");
 
 	approver_pid = pid;
 	close(in[0]);
@@ -849,6 +849,58 @@ static bool decide(const char *req, size_t reqlen)
 	approver_pid = 0;
 	logmsg("  -> %s (%s)", allow ? "ALLOWED" : "DENIED", why);
 	return allow;
+}
+
+/* -------------------------------------------------------------- warning */
+
+/* The paths that were named but are not watched, as the approver gets them:
+ * one "unwatched=PATH" line each. Smaller than what a pipe holds, so that
+ * writing it to an approver that does not read cannot block; paths that do
+ * not fit are counted, and logged, but not listed. */
+static char unwatched[32 * 1024];
+static size_t unwatched_len, n_unwatched;
+
+static void note_unwatched(const char *path)
+{
+	size_t room = sizeof unwatched - unwatched_len;
+	int n = snprintf(unwatched + unwatched_len, room, "unwatched=%s\n", esc(path));
+	n_unwatched++;
+	if (n > 0 && (size_t)n < room)
+		unwatched_len += (size_t)n;
+}
+
+/* Has the approver program tell the user which paths are not watched: a
+ * line in the log of a daemon in the background is a line nobody reads.
+ * Does not wait for the user to close the notice. */
+static void warn_user(void)
+{
+	char head[64];
+	int head_len = snprintf(head, sizeof head, "fanguard-warning-v1\ncount=%zu\n",
+				n_unwatched);
+	int in[2], status = 0;
+	pid_t pid = -1;
+	if (pipe2(in, O_CLOEXEC) == 0 && (pid = fork()) < 0) {
+		close(in[0]);
+		close(in[1]);
+	}
+	if (pid == 0) {
+		/* Forks again and exits, so that the notice, which may stay up
+		 * for hours, is not a child that has to be waited for. */
+		pid = fork();
+		if (pid != 0)
+			_exit(pid < 0);
+		exec_approver(in[0], "warning");
+	}
+	if (pid > 0) {
+		close(in[0]);
+		write_all(in[1], head, (size_t)head_len);
+		write_all(in[1], unwatched, unwatched_len);
+		close(in[1]);
+		while (waitpid(pid, &status, 0) < 0 && errno == EINTR)
+			;
+	}
+	if (pid < 0 || status != 0)
+		logmsg("warning: cannot start the approver to show this to the user");
 }
 
 /* -------------------------------------------------------- one decision */
@@ -1335,15 +1387,15 @@ int fg_run(const struct fg_config *conf)
 #ifdef FAN_OPEN_EXEC_PERM
 	perm_mask |= FAN_OPEN_EXEC_PERM;
 #endif
-	/* A path that was named and is not watched is a secret left open, and
-	 * nobody reads the log of a daemon in the background: do not start. */
-	size_t unwatched = 0;
 	for (size_t i = 0; i < conf->n_paths; i++)
-		unwatched += !watch_path(conf->paths[i]);
-	if (unwatched) {
-		logmsg("fanguard: not started: %zu of the %zu path(s) to watch cannot be "
-		       "watched", unwatched, conf->n_paths);
-		return 1;
+		if (!watch_path(conf->paths[i]))
+			note_unwatched(conf->paths[i]);
+	/* Stopping here would leave the other paths without protection too, so
+	 * carry on with those, and make sure the user hears about the rest. */
+	if (n_unwatched) {
+		logmsg("warning: %zu of the %zu path(s) to watch cannot be watched and "
+		       "are NOT protected", n_unwatched, conf->n_paths);
+		warn_user();
 	}
 	while (scan_pending() && !stop)
 		scan_step(SCAN_BUDGET);
