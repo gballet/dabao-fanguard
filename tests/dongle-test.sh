@@ -9,6 +9,11 @@
 #   FANGUARD=/src/zig-out/bin/dabao-fanguard \
 #   DONGLE_SIM=/src/dongle/out/fanguard-dongle-sim sh /src/tests/dongle-test.sh
 #
+# The simulator is built for x86-64 (dongle/Containerfile pins an amd64 Rust
+# image), so on an Apple Silicon Mac build fanguard with
+# -Dtarget=x86_64-linux-gnu.2.36 and run the container with
+# --platform linux/amd64.
+#
 # Two profiles are watched: "personal" (the folder vault) and "work" (the
 # folder office). The test approver never denies, except where a check below
 # says so. So an access succeeds exactly when the simulated button is pressed
@@ -75,13 +80,19 @@ chmod 755 $APPROVER
 
 SIM_PID=
 FPID=
-start_sim() { # name: the dongle with keys $W/NAME.seed appears as $W/NAME.tty
+start_sim() { # name [open]: the dongle with keys $W/NAME.seed appears as $W/NAME.tty
 	echo 0 >"$W/$1.button"
 	rm -f "$W/$1.tty"
 	socat "PTY,link=$W/$1.tty,raw,echo=0" "EXEC:$DONGLE_SIM $W/$1.seed $W/$1.button" &
 	SIM_PID=$!
 	for _ in $(seq 25); do
-		[ -e "$W/$1.tty" ] && return
+		if [ -e "$W/$1.tty" ]; then
+			# A pty starts out writable by group tty; fanguard wants the
+			# device root's alone, as the udev rule makes the real one.
+			# "open" leaves it as it is.
+			[ "${2-}" = open ] || chmod 600 "$(readlink -f "$W/$1.tty")"
+			return
+		fi
 		sleep 0.2
 	done
 	echo "the simulator did not start"
@@ -326,11 +337,60 @@ chmod 666 "$W/keys/work.pub"
 timeout 5 "$FANGUARD" -a $APPROVER --dongle "$W/a.tty" --key-dir "$W/keys" \
 	--config "$W/protected.json" 2>"$W/key.log"
 rc=$?
-if [ $rc -eq 1 ] && grep -q 'only root can write' "$W/key.log"; then
+if [ $rc -eq 1 ] && grep -q "dongle key $W/keys/work.pub is not protected from other users" "$W/key.log"; then
 	ok "a key file that anyone can write is refused at startup"
 else
 	fail "a key file that anyone can write: exit status $rc (124: fanguard kept running)"
 fi
+chmod 644 "$W/keys/work.pub"
+
+# ---- self-protection: the keys' folder, and the dongle's device
+NP='is not protected from other users'
+refused() { # name, message (a grep pattern), log name, fanguard arguments...
+	name=$1; want=$2; log=$W/$3.log; shift 3
+	timeout 5 "$FANGUARD" -a $APPROVER -t 3 "$@" 2>"$log"
+	rc=$?
+	if [ $rc -eq 1 ] && grep -q "$want" "$log"; then
+		ok "$name"
+	else
+		fail "$name: exit status $rc (124: fanguard kept running): $(cat "$log")"
+	fi
+}
+rm -rf "$H/keys" "$H/keys-new"
+as_user mkdir "$H/keys" "$H/keys-new"
+cp -p "$W/keys/personal.pub" "$W/keys/work.pub" "$H/keys/" # root's files, in the user's folder
+
+start_sim a
+refused "keys in a folder another user can write are refused" "dongle key $H/keys/[a-z]*.pub $NP" \
+	keydir --dongle "$W/a.tty" --key-dir "$H/keys" --config "$W/protected.json"
+press a 1
+refused "enrolling into a folder another user can write is refused" \
+	"dongle key $H/keys-new/personal.pub $NP" enroll-userdir --dongle "$W/a.tty" \
+	--key-dir "$H/keys-new" --enroll personal
+wait $PRESS_PID
+if [ -e "$H/keys-new/personal.pub" ]; then fail "enrolling into the user's folder stored a key"; fi
+as_user ln -s "$W/a.tty" "$H/keys/dongle"
+refused "a dongle reached through the user's folder is refused" "dongle $H/keys/dongle $NP" \
+	devlink --dongle "$H/keys/dongle" --key-dir "$W/keys" --config "$W/protected.json"
+stop_sim
+
+start_sim a open
+refused "a dongle device other users can write is refused at startup" "dongle $W/a.tty $NP" \
+	devperm --dongle "$W/a.tty" --key-dir "$W/keys" --config "$W/protected.json"
+stop_sim
+
+# The device is checked again when it comes back: here, writable by group tty.
+start_sim a
+start replug a keys
+stop_sim
+start_sim a open
+press a 1
+denied "a dongle that comes back writable by others is not used" as_user cat "$D/secret"
+wait $PRESS_PID
+stop_fanguard
+stop_sim
+grep -q 'refusing dongle' "$W/replug.log" || fail "the log does not say why the dongle was refused"
+
 rm "$W/keys/work.pub"
 timeout 5 "$FANGUARD" -a $APPROVER --dongle "$W/a.tty" --key-dir "$W/keys" \
 	--config "$W/protected.json" 2>"$W/key.log"

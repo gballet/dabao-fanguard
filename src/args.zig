@@ -189,6 +189,7 @@ pub fn parse(
         return invalid(msg, "approver path must be absolute: {s}", .{o.approver});
     for ([_]struct { []const u8, ?[:0]const u8 }{
         .{ "configuration file", o.config },
+        .{ "dongle device", o.dongle },
         .{ "key directory", o.key_dir },
     }) |path| {
         const value = path[1] orelse continue;
@@ -322,6 +323,8 @@ test "dongle options" {
         &.{ "--enroll", "-d", "/dev/ttyACM0" },
         &.{ "-k", "/etc/k", "/a" },
         &.{ "-d", "/dev/ttyACM0", "-k", "relative", "/a" },
+        &.{ "-d", "ttyACM0", "/a" },
+        &.{ "--enroll", "work", "-d", "dev/ttyACM0" },
     }) |args| {
         var bad: Options = .{};
         defer bad.paths.deinit(testing.allocator);

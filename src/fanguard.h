@@ -84,6 +84,12 @@ bool fg_parse_cap_eff(struct fg_str status, uint64_t *eff);
  * NUL), or 0 if it does not fit. */
 size_t fg_join_path(struct fg_str dir, struct fg_str name, char *out, size_t cap);
 
+/* Finds the next component of path after byte `from`, skipping slashes. On
+ * success sets *start and *end: path[0..end] is the path up to and including
+ * that component, path[0..start] the folder that holds it. False when only
+ * slashes, or nothing, are left. */
+bool fg_next_component(struct fg_str path, size_t from, size_t *start, size_t *end);
+
 /* Checks the info record that follows a fanotify event (struct
  * fanotify_event_info_fid, then struct file_handle, then the entry name): its
  * type, its length, the handle size, and that the name is NUL-terminated
