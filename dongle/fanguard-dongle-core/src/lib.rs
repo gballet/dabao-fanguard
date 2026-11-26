@@ -3,21 +3,26 @@
 //! from USB serial and samples of the button pin; the simulator
 //! (`fanguard-dongle-sim`) feeds it stdin and a file. Both run this code.
 //!
+//! The dongle holds one key per profile (`PROFILES`). The host names the
+//! profile whose key is to sign; the dongle keeps no other state about
+//! profiles.
+//!
 //! Protocol: ASCII lines ending in '\n' ('\r' is ignored).
 //!
 //! ```text
 //! host -> dongle                 dongle -> host
-//! FG1 PUBKEY                     FG1 PUBKEY <pubkey>
-//! FG1 SIGN <digest>              FG1 ARMED <digest>
-//!   ... button pressed ...       FG1 SIG <digest> <signature>
-//!   ... or no press in time ...  FG1 DENY <digest> timeout
-//! FG1 CANCEL                     FG1 DENY <digest> cancelled
-//! anything else                  FG1 ERR <reason>
+//! FG2 PUBKEY <profile>           FG2 PUBKEY <profile> <pubkey>
+//! FG2 SIGN <profile> <digest>    FG2 ARMED <digest>
+//!   ... button pressed ...       FG2 SIG <digest> <signature>
+//!   ... or no press in time ...  FG2 DENY <digest> timeout
+//! FG2 CANCEL                     FG2 DENY <digest> cancelled
+//! anything else                  FG2 ERR <reason>
 //! ```
 //!
 //! `<digest>` is the SHA-256 of the daemon's request (64 hex digits). The
-//! signature is Ed25519 over `CONTEXT || digest`; the fixed context means
-//! this key can never sign anything but a fanguard approval.
+//! signature is Ed25519 over `CONTEXT || digest`, with the key of the profile
+//! that `SIGN` named; the fixed context means these keys can never sign
+//! anything but a fanguard approval.
 //!
 //! One press signs one request. The press must start after the request
 //! arrived: a button that is already down when `SIGN` comes in does not
@@ -28,6 +33,8 @@ use ed25519_compact::{KeyPair, Seed};
 /// Prefix of every signed message.
 pub const CONTEXT: &[u8] = b"fanguard-approval-v1\0";
 pub const DIGEST_LEN: usize = 32;
+/// The profiles, in the order of their key seeds.
+pub const PROFILES: [&str; 2] = ["personal", "work"];
 /// The button must read as pressed for this long before it counts.
 pub const DEBOUNCE_MS: u64 = 30;
 /// A request the host never cancels is dropped after this long.
@@ -36,6 +43,8 @@ pub const ARM_TIMEOUT_MS: u64 = 120_000;
 pub const MAX_LINE: usize = 128;
 
 struct Armed {
+    /// Index of the profile whose key is to sign.
+    profile: usize,
     digest: [u8; DIGEST_LEN],
     deadline_ms: u64,
     /// The button has been seen up since the request arrived.
@@ -45,7 +54,7 @@ struct Armed {
 }
 
 pub struct Dongle {
-    key: KeyPair,
+    keys: [KeyPair; PROFILES.len()],
     line: Vec<u8>,
     /// The current line is too long; drop bytes until the next newline.
     overflow: bool,
@@ -53,16 +62,17 @@ pub struct Dongle {
 }
 
 impl Dongle {
-    pub fn new(seed: [u8; 32]) -> Self {
+    /// `seeds`: the key seed of each profile, in the order of `PROFILES`.
+    pub fn new(seeds: [[u8; 32]; PROFILES.len()]) -> Self {
         Dongle {
-            key: KeyPair::from_seed(Seed::new(seed)),
+            keys: seeds.map(|seed| KeyPair::from_seed(Seed::new(seed))),
             line: Vec::with_capacity(MAX_LINE),
             overflow: false,
             armed: None,
         }
     }
 
-    pub fn public_key(&self) -> [u8; 32] { *self.key.pk }
+    pub fn public_key(&self, profile: usize) -> [u8; 32] { *self.keys[profile].pk }
 
     /// A request is waiting for the button; call `tick` regularly.
     pub fn is_armed(&self) -> bool { self.armed.is_some() }
@@ -74,7 +84,7 @@ impl Dongle {
             match b {
                 b'\n' => {
                     if self.overflow {
-                        out.push_str("FG1 ERR line too long\n");
+                        out.push_str("FG2 ERR line too long\n");
                     } else if !self.line.is_empty() {
                         let line = core::mem::take(&mut self.line);
                         self.command(&line, now_ms, &mut out);
@@ -109,8 +119,8 @@ impl Dongle {
                 let mut msg = [0u8; CONTEXT.len() + DIGEST_LEN];
                 msg[..CONTEXT.len()].copy_from_slice(CONTEXT);
                 msg[CONTEXT.len()..].copy_from_slice(&armed.digest);
-                let sig = self.key.sk.sign(msg, None);
-                out.push_str("FG1 SIG ");
+                let sig = self.keys[armed.profile].sk.sign(msg, None);
+                out.push_str("FG2 SIG ");
                 push_hex(&mut out, &armed.digest);
                 out.push(' ');
                 push_hex(&mut out, &sig[..]);
@@ -123,33 +133,40 @@ impl Dongle {
 
     fn command(&mut self, line: &[u8], now_ms: u64, out: &mut String) {
         let Ok(line) = core::str::from_utf8(line) else {
-            out.push_str("FG1 ERR not ascii\n");
+            out.push_str("FG2 ERR not ascii\n");
             return;
         };
         let mut words = line.split(' ').filter(|w| !w.is_empty());
-        if words.next() != Some("FG1") {
-            out.push_str("FG1 ERR unknown protocol\n");
+        if words.next() != Some("FG2") {
+            out.push_str("FG2 ERR unknown protocol\n");
             return;
         }
-        match (words.next(), words.next(), words.next()) {
-            (Some("PUBKEY"), None, None) => {
-                out.push_str("FG1 PUBKEY ");
-                push_hex(out, &self.public_key());
-                out.push('\n');
-            }
-            (Some("SIGN"), Some(hex), None) => {
-                let Some(digest) = parse_digest(hex) else {
-                    out.push_str("FG1 ERR bad digest\n");
+        let profile = |name: &str| PROFILES.iter().position(|p| *p == name);
+        match (words.next(), words.next(), words.next(), words.next()) {
+            (Some("PUBKEY"), Some(name), None, None) => match profile(name) {
+                Some(p) => {
+                    out.push_str("FG2 PUBKEY ");
+                    out.push_str(name);
+                    out.push(' ');
+                    push_hex(out, &self.public_key(p));
+                    out.push('\n');
+                }
+                None => out.push_str("FG2 ERR unknown profile\n"),
+            },
+            (Some("SIGN"), Some(name), Some(hex), None) => {
+                let (Some(p), Some(digest)) = (profile(name), parse_hex::<DIGEST_LEN>(hex)) else {
+                    out.push_str("FG2 ERR bad profile or digest\n");
                     return;
                 };
                 match &self.armed {
                     // The host repeats SIGN until it sees ARMED; keep the state.
-                    Some(a) if a.digest == digest => {}
+                    Some(a) if a.profile == p && a.digest == digest => {}
                     other => {
                         if let Some(old) = other {
                             deny(out, &old.digest, "replaced");
                         }
                         self.armed = Some(Armed {
+                            profile: p,
                             digest,
                             deadline_ms: now_ms + ARM_TIMEOUT_MS,
                             released: false,
@@ -157,21 +174,21 @@ impl Dongle {
                         });
                     }
                 }
-                out.push_str("FG1 ARMED ");
+                out.push_str("FG2 ARMED ");
                 push_hex(out, &digest);
                 out.push('\n');
             }
-            (Some("CANCEL"), None, None) => match self.armed.take() {
+            (Some("CANCEL"), None, None, None) => match self.armed.take() {
                 Some(a) => deny(out, &a.digest, "cancelled"),
-                None => out.push_str("FG1 ERR nothing to cancel\n"),
+                None => out.push_str("FG2 ERR nothing to cancel\n"),
             },
-            _ => out.push_str("FG1 ERR unknown command\n"),
+            _ => out.push_str("FG2 ERR unknown command\n"),
         }
     }
 }
 
 fn deny(out: &mut String, digest: &[u8; DIGEST_LEN], reason: &str) {
-    out.push_str("FG1 DENY ");
+    out.push_str("FG2 DENY ");
     push_hex(out, digest);
     out.push(' ');
     out.push_str(reason);
@@ -201,22 +218,20 @@ pub fn parse_hex<const N: usize>(hex: &str) -> Option<[u8; N]> {
     Some(out)
 }
 
-fn parse_digest(hex: &str) -> Option<[u8; DIGEST_LEN]> { parse_hex(hex) }
-
 #[cfg(test)]
 mod tests {
     use ed25519_compact::{PublicKey, Signature};
 
     use super::*;
 
-    const SEED: [u8; 32] = [7; 32];
+    const SEEDS: [[u8; 32]; 2] = [[7; 32], [8; 32]];
     const D1: &str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
     const D2: &str = "ff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
 
-    fn armed(digest: &str) -> Dongle {
-        let mut d = Dongle::new(SEED);
-        let reply = d.receive(format!("FG1 SIGN {digest}\n").as_bytes(), 0);
-        assert_eq!(reply, format!("FG1 ARMED {digest}\n"));
+    fn armed(profile: &str, digest: &str) -> Dongle {
+        let mut d = Dongle::new(SEEDS);
+        let reply = d.receive(format!("FG2 SIGN {profile} {digest}\n").as_bytes(), 0);
+        assert_eq!(reply, format!("FG2 ARMED {digest}\n"));
         d
     }
 
@@ -227,26 +242,44 @@ mod tests {
         d.tick(true, t + 1 + DEBOUNCE_MS)
     }
 
+    /// Does `reply` hold a signature for `digest` by the key of this profile?
+    fn verify(d: &Dongle, profile: usize, digest: &str, reply: &str, context: &[u8]) -> bool {
+        let sig_hex = reply.strip_prefix(&format!("FG2 SIG {digest} ")).unwrap().trim_end();
+        let sig = Signature::from_slice(&parse_hex::<64>(sig_hex).unwrap()).unwrap();
+        let mut msg = context.to_vec();
+        msg.extend_from_slice(&parse_hex::<32>(digest).unwrap());
+        PublicKey::new(d.public_key(profile)).verify(&msg, &sig).is_ok()
+    }
+
     #[test]
     fn signature_verifies_over_context_and_digest() {
-        let mut d = armed(D1);
+        let mut d = armed("personal", D1);
         let reply = press(&mut d, 10);
-        let sig_hex = reply.strip_prefix(&format!("FG1 SIG {D1} ")).unwrap().trim_end();
-        let sig = Signature::from_slice(&parse_hex::<64>(sig_hex).unwrap()).unwrap();
-        let mut msg = CONTEXT.to_vec();
-        msg.extend_from_slice(&parse_hex::<32>(D1).unwrap());
-        PublicKey::new(d.public_key()).verify(&msg, &sig).unwrap();
+        assert!(verify(&d, 0, D1, &reply, CONTEXT));
         // the bare digest, without the context, must not verify
-        assert!(PublicKey::new(d.public_key()).verify(&msg[CONTEXT.len()..], &sig).is_err());
+        assert!(!verify(&d, 0, D1, &reply, b""));
+    }
+
+    #[test]
+    fn each_profile_signs_with_its_own_key() {
+        let mut p = armed("personal", D1);
+        let reply = press(&mut p, 10);
+        assert!(verify(&p, 0, D1, &reply, CONTEXT));
+        assert!(!verify(&p, 1, D1, &reply, CONTEXT));
+
+        let mut w = armed("work", D1);
+        let reply = press(&mut w, 10);
+        assert!(verify(&w, 1, D1, &reply, CONTEXT));
+        assert!(!verify(&w, 0, D1, &reply, CONTEXT));
     }
 
     /// The same vector is checked by the daemon's tests (src/dongle.zig), so
     /// both sides agree on the key, the context and the encoding.
     #[test]
     fn known_answer() {
-        let mut d = armed(D1);
-        assert_eq!(d.receive(b"FG1 PUBKEY\n", 0), format!("FG1 PUBKEY {KAT_PUBKEY}\n"));
-        assert_eq!(press(&mut d, 10), format!("FG1 SIG {D1} {KAT_SIG}\n"));
+        let mut d = armed("personal", D1);
+        assert_eq!(d.receive(b"FG2 PUBKEY personal\n", 0), format!("FG2 PUBKEY personal {KAT_PUBKEY}\n"));
+        assert_eq!(press(&mut d, 10), format!("FG2 SIG {D1} {KAT_SIG}\n"));
     }
     const KAT_PUBKEY: &str = "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c";
     const KAT_SIG: &str = "843b3715f13635e98a63d138ea64968dd356481b341503fb8dea12fff57cace8\
@@ -254,8 +287,8 @@ mod tests {
 
     #[test]
     fn one_press_signs_one_request() {
-        let mut d = armed(D1);
-        assert!(press(&mut d, 10).starts_with("FG1 SIG "));
+        let mut d = armed("personal", D1);
+        assert!(press(&mut d, 10).starts_with("FG2 SIG "));
         assert!(!d.is_armed());
         // still held, and pressed again: nothing is armed, nothing is signed
         assert_eq!(d.tick(true, 100), "");
@@ -264,16 +297,16 @@ mod tests {
 
     #[test]
     fn button_held_before_the_request_does_not_count() {
-        let mut d = armed(D1);
+        let mut d = armed("personal", D1);
         for t in 0..10 {
             assert_eq!(d.tick(true, t * 100), "");
         }
-        assert!(press(&mut d, 2000).starts_with("FG1 SIG "));
+        assert!(press(&mut d, 2000).starts_with("FG2 SIG "));
     }
 
     #[test]
     fn bounce_shorter_than_debounce_does_not_count() {
-        let mut d = armed(D1);
+        let mut d = armed("personal", D1);
         assert_eq!(d.tick(false, 0), "");
         assert_eq!(d.tick(true, 1), "");
         assert_eq!(d.tick(false, DEBOUNCE_MS - 1), "");
@@ -284,47 +317,69 @@ mod tests {
 
     #[test]
     fn cancel_timeout_and_replace_deny() {
-        let mut d = armed(D1);
-        assert_eq!(d.receive(b"FG1 CANCEL\n", 5), format!("FG1 DENY {D1} cancelled\n"));
+        let mut d = armed("personal", D1);
+        assert_eq!(d.receive(b"FG2 CANCEL\n", 5), format!("FG2 DENY {D1} cancelled\n"));
         assert_eq!(press(&mut d, 10), "");
 
-        let mut d = armed(D1);
-        assert_eq!(d.tick(false, ARM_TIMEOUT_MS), format!("FG1 DENY {D1} timeout\n"));
+        let mut d = armed("personal", D1);
+        assert_eq!(d.tick(false, ARM_TIMEOUT_MS), format!("FG2 DENY {D1} timeout\n"));
         assert_eq!(press(&mut d, ARM_TIMEOUT_MS + 10), "");
 
-        let mut d = armed(D1);
-        let reply = d.receive(format!("FG1 SIGN {D2}\n").as_bytes(), 5);
-        assert_eq!(reply, format!("FG1 DENY {D1} replaced\nFG1 ARMED {D2}\n"));
-        assert!(press(&mut d, 10).starts_with(&format!("FG1 SIG {D2} ")));
+        let mut d = armed("personal", D1);
+        let reply = d.receive(format!("FG2 SIGN personal {D2}\n").as_bytes(), 5);
+        assert_eq!(reply, format!("FG2 DENY {D1} replaced\nFG2 ARMED {D2}\n"));
+        assert!(press(&mut d, 10).starts_with(&format!("FG2 SIG {D2} ")));
+
+        // the same request for another profile: that profile's key signs
+        let mut d = armed("personal", D1);
+        let reply = d.receive(format!("FG2 SIGN work {D1}\n").as_bytes(), 5);
+        assert_eq!(reply, format!("FG2 DENY {D1} replaced\nFG2 ARMED {D1}\n"));
+        let reply = press(&mut d, 10);
+        assert!(verify(&d, 1, D1, &reply, CONTEXT));
     }
 
     #[test]
     fn repeated_sign_keeps_the_press_in_progress() {
-        let mut d = armed(D1);
+        let mut d = armed("personal", D1);
         assert_eq!(d.tick(false, 10), "");
         assert_eq!(d.tick(true, 11), "");
-        assert_eq!(d.receive(format!("FG1 SIGN {D1}\n").as_bytes(), 20), format!("FG1 ARMED {D1}\n"));
-        assert!(d.tick(true, 11 + DEBOUNCE_MS).starts_with("FG1 SIG "));
+        let again = d.receive(format!("FG2 SIGN personal {D1}\n").as_bytes(), 20);
+        assert_eq!(again, format!("FG2 ARMED {D1}\n"));
+        assert!(d.tick(true, 11 + DEBOUNCE_MS).starts_with("FG2 SIG "));
     }
 
     #[test]
     fn input_arrives_in_pieces_with_cr_and_blank_lines() {
-        let mut d = Dongle::new(SEED);
-        assert_eq!(d.receive(b"\r\n\nFG1 PUB", 0), "");
-        assert_eq!(d.receive(b"KEY\r\nFG1 CANCEL\n", 0), format!("FG1 PUBKEY {KAT_PUBKEY}\nFG1 ERR nothing to cancel\n"));
+        let mut d = Dongle::new(SEEDS);
+        assert_eq!(d.receive(b"\r\n\nFG2 PUB", 0), "");
+        assert_eq!(
+            d.receive(b"KEY personal\r\nFG2 CANCEL\n", 0),
+            format!("FG2 PUBKEY personal {KAT_PUBKEY}\nFG2 ERR nothing to cancel\n")
+        );
     }
 
     #[test]
     fn bad_input_is_refused() {
-        let mut d = Dongle::new(SEED);
-        assert_eq!(d.receive(b"AT+GCAP\n", 0), "FG1 ERR unknown protocol\n");
-        assert_eq!(d.receive(b"FG1 SIGN abc\n", 0), "FG1 ERR bad digest\n");
-        assert_eq!(d.receive(format!("FG1 SIGN {D1} x\n").as_bytes(), 0), "FG1 ERR unknown command\n");
-        assert_eq!(d.receive(format!("FG1 SIGN {}zz\n", &D1[..62]).as_bytes(), 0), "FG1 ERR bad digest\n");
-        assert_eq!(d.receive(&[b'F', 0xff, b'\n'], 0), "FG1 ERR not ascii\n");
+        let mut d = Dongle::new(SEEDS);
+        assert_eq!(d.receive(b"AT+GCAP\n", 0), "FG2 ERR unknown protocol\n");
+        assert_eq!(d.receive(b"FG1 PUBKEY\n", 0), "FG2 ERR unknown protocol\n");
+        assert_eq!(d.receive(b"FG2 PUBKEY\n", 0), "FG2 ERR unknown command\n");
+        assert_eq!(d.receive(b"FG2 PUBKEY boss\n", 0), "FG2 ERR unknown profile\n");
+        assert_eq!(d.receive(b"FG2 SIGN personal abc\n", 0), "FG2 ERR bad profile or digest\n");
+        assert_eq!(d.receive(format!("FG2 SIGN boss {D1}\n").as_bytes(), 0), "FG2 ERR bad profile or digest\n");
+        assert_eq!(d.receive(format!("FG2 SIGN {D1}\n").as_bytes(), 0), "FG2 ERR unknown command\n");
+        assert_eq!(d.receive(format!("FG2 SIGN personal {D1} x\n").as_bytes(), 0), "FG2 ERR unknown command\n");
+        assert_eq!(
+            d.receive(format!("FG2 SIGN personal {}zz\n", &D1[..62]).as_bytes(), 0),
+            "FG2 ERR bad profile or digest\n"
+        );
+        assert_eq!(d.receive(&[b'F', 0xff, b'\n'], 0), "FG2 ERR not ascii\n");
         let long = vec![b'a'; 3 * MAX_LINE];
         assert_eq!(d.receive(&long, 0), "");
-        assert_eq!(d.receive(b"\nFG1 PUBKEY\n", 0), format!("FG1 ERR line too long\nFG1 PUBKEY {KAT_PUBKEY}\n"));
+        assert_eq!(
+            d.receive(b"\nFG2 PUBKEY personal\n", 0),
+            format!("FG2 ERR line too long\nFG2 PUBKEY personal {KAT_PUBKEY}\n")
+        );
         assert!(!d.is_armed());
     }
 }

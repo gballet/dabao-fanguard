@@ -5,32 +5,42 @@
 //!
 //! The protocol runs on stdin/stdout; put it behind a terminal with, e.g.,
 //!   socat PTY,link=/run/fanguard-sim,raw,echo=0 EXEC:"fanguard-dongle-sim seed button"
-//! SEED_FILE holds the 32-byte key seed as 64 hex digits; it is created from
-//! /dev/urandom if missing. BUTTON_FILE stands in for the button pin: the
-//! button is down while the file starts with '1' (`echo 1 > button`).
+//! SEED_FILE holds the 32-byte key seed of each profile, one per line, as 64
+//! hex digits; it is created from /dev/urandom if missing. BUTTON_FILE stands
+//! in for the button pin: the button is down while the file starts with '1'
+//! (`echo 1 > button`).
 
 use std::io::{Read, Write};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use fanguard_dongle_core::{parse_hex, push_hex, Dongle};
+use fanguard_dongle_core::{parse_hex, push_hex, Dongle, PROFILES};
 
 const SAMPLE: Duration = Duration::from_millis(10);
 
-fn load_seed(path: &str) -> std::io::Result<[u8; 32]> {
+fn load_seeds(path: &str) -> std::io::Result<[[u8; 32]; PROFILES.len()]> {
+    let mut seeds = [[0u8; 32]; PROFILES.len()];
     match std::fs::read_to_string(path) {
-        Ok(text) => parse_hex(text.trim())
-            .ok_or_else(|| std::io::Error::other(format!("{path}: expected 64 hex digits"))),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let mut seed = [0u8; 32];
-            std::fs::File::open("/dev/urandom")?.read_exact(&mut seed)?;
-            let mut hex = String::new();
-            push_hex(&mut hex, &seed);
-            std::fs::write(path, hex + "\n")?;
-            Ok(seed)
+        Ok(text) => {
+            let mut lines = text.lines();
+            for seed in &mut seeds {
+                *seed = lines.next().and_then(|line| parse_hex(line.trim())).ok_or_else(|| {
+                    std::io::Error::other(format!("{path}: expected {} lines of 64 hex digits", PROFILES.len()))
+                })?;
+            }
         }
-        Err(e) => Err(e),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let mut hex = String::new();
+            for seed in &mut seeds {
+                std::fs::File::open("/dev/urandom")?.read_exact(seed)?;
+                push_hex(&mut hex, seed);
+                hex.push('\n');
+            }
+            std::fs::write(path, hex)?;
+        }
+        Err(e) => return Err(e),
     }
+    Ok(seeds)
 }
 
 fn button_down(path: &str) -> bool {
@@ -44,7 +54,7 @@ fn main() -> std::io::Result<()> {
         eprintln!("usage: fanguard-dongle-sim SEED_FILE BUTTON_FILE");
         std::process::exit(2);
     };
-    let mut dongle = Dongle::new(load_seed(seed_file)?);
+    let mut dongle = Dongle::new(load_seeds(seed_file)?);
 
     // stdin is read on its own thread, so the button can be sampled meanwhile.
     let (tx, rx) = mpsc::channel::<Vec<u8>>();

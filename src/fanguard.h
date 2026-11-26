@@ -1,12 +1,13 @@
 /*
- * Interface between the Zig side of fanguard (src/main.zig, src/args.zig,
- * src/text.zig) and the C daemon core (src/daemon.c). build.zig translates
- * this header for Zig, so both sides share one definition of every type.
+ * Interface between the Zig side of fanguard (src/main.zig and the modules it
+ * names) and the C daemon core (src/daemon.c). build.zig translates this
+ * header for Zig, so both sides share one definition of every type.
  *
- * Strings that come from outside (the command line, /proc, readlink(), the
- * kernel) cross this interface as pointer+length pairs, and are parsed and
- * formatted in Zig on bounds-checked slices. Output buffers are passed with
- * their capacity; the Zig side never writes past it.
+ * Strings that come from outside (the command line, the configuration file,
+ * /proc, readlink(), the kernel, the dongle) cross this interface as
+ * pointer+length pairs, and are parsed and formatted in Zig on bounds-checked
+ * slices. Output buffers are passed with their capacity; the Zig side never
+ * writes past it.
  */
 #ifndef FANGUARD_H
 #define FANGUARD_H
@@ -17,6 +18,14 @@
 
 #define DEFAULT_APPROVER "/usr/local/lib/fanguard/approve-dialog.sh"
 #define DEFAULT_CONFIG "/etc/fanguard/protected.json"
+#define DEFAULT_KEY_DIR "/etc/fanguard"
+
+/* Protected files are grouped into profiles, named in the configuration.
+ * Every request names the profile of its file, and with a dongle each
+ * profile has a key of its own that signs for it. */
+#define FG_MAX_PROFILES 4
+#define FG_PROFILE_MAX 16            /* longest profile name */
+#define FG_DEFAULT_PROFILE "personal" /* for paths given on the command line */
 
 /* A read-only byte string; not necessarily NUL-terminated. */
 struct fg_str {
@@ -26,26 +35,32 @@ struct fg_str {
 
 /* ------------------------------------------------ implemented in daemon.c */
 
-struct fg_config {
-	const char *approver;     /* absolute path, NUL-terminated */
-	const char *run_as;       /* NULL: run the approver as root */
-	int32_t timeout_s;        /* > 0 */
-	int32_t cache_s;          /* >= 0 */
-	bool recursive;
-	const char *dongle;       /* serial device of the dongle; NULL: no dongle */
-	const char *dongle_key;   /* file with the dongle's public key */
-	bool enroll;              /* write dongle_key from the dongle, then exit */
+struct fg_profile_config {
+	const char *name;         /* 1 to FG_PROFILE_MAX of a-z, 0-9, '-' and '_' */
 	const char *const *paths; /* n_paths NUL-terminated paths to watch */
 	size_t n_paths;
+};
+
+struct fg_config {
+	const char *approver; /* absolute path, NUL-terminated */
+	const char *run_as;   /* NULL: run the approver as root */
+	int32_t timeout_s;    /* > 0 */
+	int32_t cache_s;      /* >= 0 */
+	bool recursive;
+	const char *dongle;   /* serial device of the dongle; NULL: no dongle */
+	const char *key_dir;  /* holds PROFILE.pub, each dongle key's public half */
+	const char *enroll;   /* profile whose key to write there, then exit; or NULL */
+	const struct fg_profile_config *profiles; /* at most FG_MAX_PROFILES */
+	size_t n_profiles;
 };
 
 /* Runs the daemon until SIGINT/SIGTERM; returns the process exit status. */
 int fg_run(const struct fg_config *cfg);
 
 /* Reads a file that fanguard takes its orders from (the list of protected
- * paths, the dongle's public key) into buf. Whoever can write such a file
- * can switch the protection off, so it must be a regular file owned by root
- * that only root can write. `what` names the file in messages. Returns the
+ * paths, a dongle public key) into buf. Whoever can write such a file can
+ * switch the protection off, so it must be a regular file owned by root that
+ * only root can write. `what` names the file in messages. Returns the
  * length, less than cap, or -1 after saying on stderr what is wrong. */
 int64_t fg_read_trusted_file(const char *what, const char *path, char *buf, size_t cap);
 
@@ -80,6 +95,7 @@ struct fg_request {
 	struct fg_str nonce; /* random bytes, written in hex */
 	int64_t time;
 	struct fg_str host;  /* /etc/machine-id */
+	struct fg_str profile;
 	struct fg_str op;
 	struct fg_str path;
 	struct fg_str comm; /* contents of /proc/PID/comm; first line used */
@@ -101,9 +117,12 @@ size_t fg_build_request(const struct fg_request *req, char *out, size_t cap);
 
 /* ----------------------------------------------- implemented in dongle.zig */
 
-#define DEFAULT_DONGLE_KEY "/etc/fanguard/dongle.pub"
 #define FG_DIGEST_LEN 32 /* SHA-256 */
 #define FG_PUBKEY_LEN 32 /* Ed25519 */
+
+/* The command without arguments; see dongle/fanguard-dongle-core. */
+#define FG_DONGLE_CANCEL "FG2 CANCEL\n"
+#define FG_DONGLE_CMD_MAX 128 /* room for any command */
 
 /* SHA-256 of data into out[FG_DIGEST_LEN]. */
 void fg_sha256(struct fg_str data, uint8_t *out);
@@ -112,30 +131,41 @@ void fg_sha256(struct fg_str data, uint8_t *out);
  * (without the NUL), or 0 if it does not fit. */
 size_t fg_hex(struct fg_str bytes, char *out, size_t cap);
 
-/* Writes the command that asks the dongle to sign digest[FG_DIGEST_LEN].
- * Returns its length, or 0 if it does not fit. */
-size_t fg_dongle_sign_cmd(const uint8_t *digest, char *out, size_t cap);
+/* Writes "DIR/PROFILE.pub" and a NUL: where the public key of a profile is
+ * kept. Returns the length (without the NUL), or 0 if it does not fit. */
+size_t fg_key_path(struct fg_str dir, struct fg_str profile, char *out, size_t cap);
+
+/* Each writes a command for the dongle into out and returns its length, or 0
+ * if it does not fit: sign digest[FG_DIGEST_LEN] with the profile's key;
+ * report the profile's public key. */
+size_t fg_dongle_sign_cmd(struct fg_str profile, const uint8_t *digest, char *out, size_t cap);
+size_t fg_dongle_pubkey_cmd(struct fg_str profile, char *out, size_t cap);
 
 enum fg_dongle_event {
 	FG_DONGLE_NONE,          /* nothing (more) of interest in the bytes */
-	FG_DONGLE_ARMED,         /* the dongle is waiting for the button */
+	FG_DONGLE_ARMED,         /* waiting for a press to sign the request */
 	FG_DONGLE_APPROVED,      /* button pressed, signature verified */
 	FG_DONGLE_DENIED,        /* the dongle gave up on the request */
 	FG_DONGLE_BAD_SIGNATURE, /* signed, but not by the enrolled key */
-	FG_DONGLE_PUBKEY,        /* the dongle reported its public key */
+	FG_DONGLE_PUBKEY,        /* the profile's public key was reported */
+};
+
+/* What the daemon is waiting to hear; lines about anything else are ignored. */
+struct fg_dongle_expect {
+	const uint8_t *digest;  /* the request to sign, [FG_DIGEST_LEN]; or NULL */
+	const uint8_t *pubkey;  /* its signature must verify under this key */
+	struct fg_str profile;  /* for PUBKEY: the profile asked about */
 };
 
 /* Forgets a partly received line; call when (re)opening the dongle. */
 void fg_dongle_reset(void);
 
 /* Reads what the dongle sent. Consumes *bytes up to the first line that means
- * something for the request with digest[FG_DIGEST_LEN] and returns what it
- * means; call again until it returns FG_DONGLE_NONE. A signature counts only
- * if it is for that digest and verifies under pubkey[FG_PUBKEY_LEN]. digest
- * and pubkey may be NULL. A reported public key is stored in
- * pubkey_out[FG_PUBKEY_LEN] if that is not NULL. */
-enum fg_dongle_event fg_dongle_feed(struct fg_str *bytes, const uint8_t *digest,
-				    const uint8_t *pubkey, uint8_t *pubkey_out);
+ * something given *expect, and returns what it means; call again until it
+ * returns FG_DONGLE_NONE. A reported public key is stored in
+ * pubkey_out[FG_PUBKEY_LEN]; without one (NULL), such a line means nothing. */
+enum fg_dongle_event fg_dongle_feed(struct fg_str *bytes, const struct fg_dongle_expect *expect,
+				    uint8_t *pubkey_out);
 
 /* Reads a public key file (the key in hex) into out[FG_PUBKEY_LEN]. */
 bool fg_parse_pubkey(struct fg_str text, uint8_t *out);

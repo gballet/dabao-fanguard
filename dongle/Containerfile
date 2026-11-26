@@ -49,8 +49,12 @@ COPY --chown=builder fanguard-dongle apps-dabao/fanguard-dongle
 # Adds the two crates to the workspace and to Cargo.lock; nothing else.
 COPY xous-core.patch /tmp/xous-core.patch
 RUN git apply /tmp/xous-core.patch
+# target/ is kept between builds to save time. LAST_LANG in it would tell the
+# Xous build that its generated locale sources exist, but those are outside
+# target/ and gone with the previous build.
 RUN --network=none --mount=type=cache,target=/home/builder/xous-core/target,uid=1000,gid=1000 \
-    cargo test --locked --release -p fanguard-dongle-core \
+    rm -f target/LAST_LANG \
+    && cargo test --locked --release -p fanguard-dongle-core \
     && cargo build --locked --release -p fanguard-dongle-core --bin fanguard-dongle-sim \
     && cargo --locked xtask dabao fanguard-dongle --no-verify \
     && mkdir /home/builder/out \

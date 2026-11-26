@@ -5,18 +5,24 @@
  * file is opened (or exec'd), the kernel holds the opening process until this
  * daemon answers.
  *
- * Every decision starts from a canonical request: "key=value" lines naming
- * the machine, the file and the process, with a fresh random nonce. Who
- * decides depends on --dongle:
+ * Watched files are grouped into profiles. Every decision starts from a
+ * canonical request: "key=value" lines naming the machine, the profile, the
+ * file and the process, with a fresh random nonce. Who decides depends on
+ * --dongle:
  *   - without it, an external "approver" program: it gets the request on
  *     stdin, and exit status 0 allows, anything else denies;
  *   - with it, the fanguard dongle: it gets the SHA-256 of the request and
  *     signs it when its button is pressed. Only a signature that verifies
- *     under the enrolled public key allows. The approver still runs, to show
- *     the request, but can only deny (exit status other than 0). So an
- *     approver that has been tampered with cannot approve anything, and an
- *     old signature cannot be used again (the nonce is new every time).
+ *     under the public key enrolled for the file's profile allows. The
+ *     approver still runs, to show the request, but can only deny (exit
+ *     status other than 0). So an approver that has been tampered with cannot
+ *     approve anything, and an old signature cannot be used again (the nonce
+ *     is new every time).
  * Either way the access is denied after --timeout seconds.
+ *
+ * The dongle has a key for each profile. A request names the profile of its
+ * file, the approver shows that name to the user, and the dongle is asked to
+ * sign with that profile's key.
  *
  * Needs root: CAP_SYS_ADMIN for fanotify, plus CAP_DAC_READ_SEARCH
  * (open_by_handle_at) to follow files linked or moved in after startup.
@@ -25,10 +31,10 @@
  * (5.9+). The kernel must be built with CONFIG_FANOTIFY_ACCESS_PERMISSIONS
  * (Debian, Ubuntu and Fedora kernels are; Docker Desktop's is not).
  *
- * This file holds the event loop and the system calls. The command line is
- * parsed in src/args.zig, and every string that comes from outside (/proc,
- * readlink(), kernel event records) is parsed and formatted by the Zig
- * helpers in src/text.zig, on bounds-checked slices; see fanguard.h.
+ * This file holds the event loop and the system calls. Everything that comes
+ * from outside as text (the command line, the configuration file, /proc,
+ * readlink(), kernel event records, the dongle) is parsed and formatted by
+ * the Zig modules behind fanguard.h, on bounds-checked slices.
  */
 #define _GNU_SOURCE
 #include <dirent.h>
@@ -78,12 +84,26 @@ static struct {
 	int timeout_s;
 	int cache_s;
 	bool recursive;
-	const char *dongle;     /* serial device of the dongle; NULL: no dongle */
-	const char *dongle_key; /* file with the dongle's public key */
+	const char *dongle;  /* serial device of the dongle; NULL: no dongle */
+	const char *key_dir; /* holds PROFILE.pub for each profile */
 } cfg;
 
-static int fan_fd = -1;
-static int notif_fd = -1;  /* reports new files and folders; -1 if unsupported */
+/*
+ * A group of watched files. Each profile has fanotify groups of its own, so
+ * the descriptor an event arrives on says which profile the file belongs to.
+ * That holds wherever the file goes: a mark follows its file through links
+ * and renames, and disappears with it. A file that ends up marked by two
+ * profiles needs the approval of both.
+ */
+struct profile {
+	const char *name;
+	int fan_fd;   /* permission events */
+	int notif_fd; /* reports new files and folders; -1 if unsupported */
+	uint8_t pubkey[FG_PUBKEY_LEN]; /* with a dongle: its key for this profile */
+};
+
+static struct profile profiles[FG_MAX_PROFILES];
+static size_t n_profiles;
 static uint64_t perm_mask;  /* permission events we subscribe to */
 static int n_marks;
 static pid_t self_pid;
@@ -186,34 +206,36 @@ static const char *esc(const char *s)
 	return esc_str(cstr(s));
 }
 
-static void drain_notifications(void);
+static void drain_notifications(struct profile *p);
 static bool scan_pending(void);
 static void scan_step(int budget);
 
 /* ------------------------------------------------------- kernel response */
 
-static void respond(int fd, bool allow)
+static void respond(const struct profile *p, int fd, bool allow)
 {
 	struct fanotify_response r = {
 		.fd = fd,
 		.response = allow ? FAN_ALLOW : FAN_DENY,
 	};
-	if (write(fan_fd, &r, sizeof r) != (ssize_t)sizeof r)
+	if (write(p->fan_fd, &r, sizeof r) != (ssize_t)sizeof r)
 		logmsg("warning: failed to send response: %s", strerror(errno));
 	close(fd);
 }
 
 /* --------------------------------------------------------------- marks */
 
-/* Adds a permission mark on dirfd/name, or on dirfd itself if name is NULL.
- * On a directory, FAN_EVENT_ON_CHILD covers the files directly inside it.
- * Opening the directory itself (ls) is not reported (no FAN_ONDIR). */
-static int mark(int dirfd, const char *name, bool is_dir, const char *label)
+/* Adds a permission mark for profile p on dirfd/name, or on dirfd itself if
+ * name is NULL. On a directory, FAN_EVENT_ON_CHILD covers the files directly
+ * inside it. Opening the directory itself (ls) is not reported (no
+ * FAN_ONDIR). */
+static int mark(const struct profile *p, int dirfd, const char *name, bool is_dir,
+		const char *label)
 {
 	uint64_t mask = perm_mask | (is_dir ? FAN_EVENT_ON_CHILD : 0);
 	unsigned flags = FAN_MARK_ADD | (name ? FAN_MARK_DONT_FOLLOW : 0) |
 			 (is_dir ? FAN_MARK_ONLYDIR : 0);
-	if (fanotify_mark(fan_fd, flags, mask, dirfd, name) == 0) {
+	if (fanotify_mark(p->fan_fd, flags, mask, dirfd, name) == 0) {
 		n_marks++;
 		return 0;
 	}
@@ -221,7 +243,7 @@ static int mark(int dirfd, const char *name, bool is_dir, const char *label)
 	if (errno == EINVAL && (perm_mask & FAN_OPEN_EXEC_PERM)) {
 		logmsg("note: kernel lacks FAN_OPEN_EXEC_PERM, watching opens only");
 		perm_mask &= ~(uint64_t)FAN_OPEN_EXEC_PERM;
-		return mark(dirfd, name, is_dir, label);
+		return mark(p, dirfd, name, is_dir, label);
 	}
 #endif
 	int err = errno;
@@ -232,17 +254,18 @@ static int mark(int dirfd, const char *name, bool is_dir, const char *label)
 }
 
 /* Every open of a watched file passes here, the approver's included, before
- * the open returns. A regular file gets a mark of its own, so it stays
- * protected if it is later linked or moved elsewhere; this covers files
- * created with open() right away. Returns false if fd cannot be examined. */
-static bool stat_and_mark(int fd, struct stat *st)
+ * the open returns. A regular file gets a mark of its own, in the profile it
+ * was reached through, so it stays protected, and in that profile, if it is
+ * later linked or moved elsewhere; this covers files created with open()
+ * right away. Returns false if fd cannot be examined. */
+static bool stat_and_mark(const struct profile *p, int fd, struct stat *st)
 {
 	if (fstat(fd, st) < 0)
 		return false;
 	if (S_ISREG(st->st_mode)) {
 		char label[48];
 		snprintf(label, sizeof label, "inode %llu", (unsigned long long)st->st_ino);
-		mark(fd, NULL, false, label);
+		mark(p, fd, NULL, false, label);
 	}
 	return true;
 }
@@ -250,6 +273,7 @@ static bool stat_and_mark(int fd, struct stat *st)
 /* ----------------------------------------------------------- event queue */
 
 struct pending {
+	const struct profile *profile;
 	int fd;
 	pid_t pid;
 	uint64_t mask;
@@ -269,7 +293,7 @@ static void pq_push(struct pending p)
 		size_t ncap = pq_cap ? pq_cap * 2 : 64;
 		struct pending *n = realloc(pq, ncap * sizeof *pq);
 		if (!n) {
-			respond(p.fd, false); /* fail closed */
+			respond(p.profile, p.fd, false); /* fail closed */
 			return;
 		}
 		pq = n;
@@ -289,11 +313,14 @@ static bool pq_pop(struct pending *out)
 }
 
 /* ------------------------------------------------------- decision cache */
-/* Short-lived per-(pid, inode) memory so a program that opens the same file
- * several times in a row does not produce a burst of prompts. With a dongle
- * only denials are remembered: every access needs a press of its own. */
+/* Short-lived per-(profile, pid, inode) memory so a program that opens the
+ * same file several times in a row does not produce a burst of prompts. With
+ * a dongle only denials are remembered: every access needs a press of its
+ * own. A file marked by two profiles is asked about for each of them, and
+ * the answer for one is not the answer for the other. */
 
 struct cache_ent {
+	const struct profile *profile;
 	pid_t pid;
 	dev_t dev;
 	ino_t ino;
@@ -303,18 +330,21 @@ struct cache_ent {
 
 static struct cache_ent cache[CACHE_SLOTS];
 
-static int cache_get(pid_t pid, dev_t dev, ino_t ino) /* -1 miss, 0 deny, 1 allow */
+/* -1 miss, 0 deny, 1 allow */
+static int cache_get(const struct profile *p, pid_t pid, dev_t dev, ino_t ino)
 {
 	int64_t t = now_ms();
 	for (size_t i = 0; i < CACHE_SLOTS; i++) {
 		struct cache_ent *e = &cache[i];
-		if (e->expires > t && e->pid == pid && e->dev == dev && e->ino == ino)
+		if (e->expires > t && e->profile == p && e->pid == pid && e->dev == dev &&
+		    e->ino == ino)
 			return e->allow;
 	}
 	return -1;
 }
 
-static void cache_put(pid_t pid, dev_t dev, ino_t ino, bool allow, int ttl_s)
+static void cache_put(const struct profile *p, pid_t pid, dev_t dev, ino_t ino, bool allow,
+		      int ttl_s)
 {
 	if (ttl_s <= 0)
 		return;
@@ -328,7 +358,7 @@ static void cache_put(pid_t pid, dev_t dev, ino_t ino, bool allow, int ttl_s)
 		if (cache[i].expires < slot->expires)
 			slot = &cache[i];
 	}
-	*slot = (struct cache_ent){ pid, dev, ino, allow, t + (int64_t)ttl_s * 1000 };
+	*slot = (struct cache_ent){ p, pid, dev, ino, allow, t + (int64_t)ttl_s * 1000 };
 }
 
 /* ------------------------------------------------------ exec follow-ups */
@@ -337,14 +367,15 @@ static void cache_put(pid_t pid, dev_t dev, ino_t ino, bool allow, int ttl_s)
  * raises FAN_OPEN_EXEC_PERM and then, from that same open, a plain
  * FAN_OPEN_PERM; a script is then opened once more, by its interpreter. So
  * an allowed exec covers the next EXEC_FOLLOW_UPS opens of that file by that
- * process, each once and only for a moment. Anything else asks again:
- * another process, another file, another exec.
+ * process in the same profile, each once and only for a moment. Anything else
+ * asks again: another process, another file, another exec, another profile.
  */
 #define EXEC_FOLLOW_UPS 2
 #define EXEC_FOLLOW_MS 2000
 #define EXEC_GRANTS 8
 
 struct exec_grant {
+	const struct profile *profile;
 	pid_t pid;
 	dev_t dev;
 	ino_t ino;
@@ -354,7 +385,7 @@ struct exec_grant {
 
 static struct exec_grant exec_grants[EXEC_GRANTS];
 
-static void exec_grant_put(pid_t pid, dev_t dev, ino_t ino)
+static void exec_grant_put(const struct profile *p, pid_t pid, dev_t dev, ino_t ino)
 {
 	int64_t t = now_ms();
 	struct exec_grant *slot = &exec_grants[0];
@@ -367,18 +398,19 @@ static void exec_grant_put(pid_t pid, dev_t dev, ino_t ino)
 		if (g->expires < slot->expires)
 			slot = g;
 	}
-	*slot = (struct exec_grant){ pid, dev, ino, EXEC_FOLLOW_UPS, t + EXEC_FOLLOW_MS };
+	*slot = (struct exec_grant){ p, pid, dev, ino, EXEC_FOLLOW_UPS, t + EXEC_FOLLOW_MS };
 }
 
-/* Uses up one follow-up open, if the process has one left for the file fd. */
-static bool exec_grant_take(pid_t pid, int fd)
+/* Uses up one follow-up open, if the process has one left in profile p for
+ * the file fd. */
+static bool exec_grant_take(const struct profile *p, pid_t pid, int fd)
 {
 	int64_t t = now_ms();
 	struct stat st;
 	bool have_st = false;
 	for (size_t i = 0; i < EXEC_GRANTS; i++) {
 		struct exec_grant *g = &exec_grants[i];
-		if (g->left == 0 || g->expires <= t || g->pid != pid)
+		if (g->left == 0 || g->expires <= t || g->profile != p || g->pid != pid)
 			continue;
 		if (!have_st && fstat(fd, &st) < 0)
 			return false;
@@ -393,12 +425,12 @@ static bool exec_grant_take(pid_t pid, int fd)
 
 /* -------------------------------------------------------- reading events */
 
-static void drain_events(void)
+static void drain_events(const struct profile *p)
 {
 	char buf[8192] __attribute__((aligned(__alignof__(struct fanotify_event_metadata))));
 
 	for (;;) {
-		ssize_t len = read(fan_fd, buf, sizeof buf);
+		ssize_t len = read(p->fan_fd, buf, sizeof buf);
 		if (len < 0) {
 			if (errno == EINTR)
 				continue;
@@ -425,8 +457,8 @@ static void drain_events(void)
 			}
 			if (m->pid == self_pid) {
 				struct stat st;
-				stat_and_mark(m->fd, &st);
-				respond(m->fd, true);
+				stat_and_mark(p, m->fd, &st);
+				respond(p, m->fd, true);
 				continue;
 			}
 			/* The running approver and everything it spawns are
@@ -437,24 +469,48 @@ static void drain_events(void)
 			 * a press, like anyone else, so it is denied. */
 			if (approver_pid > 0 && is_descendant_of(m->pid, approver_pid)) {
 				struct stat st;
-				stat_and_mark(m->fd, &st);
+				stat_and_mark(p, m->fd, &st);
 				if (cfg.dongle)
 					logmsg("denied: the approver (pid %d) tried to open "
 					       "a watched file", m->pid);
-				respond(m->fd, !cfg.dongle);
+				respond(p, m->fd, !cfg.dongle);
 				continue;
 			}
 			bool is_exec = false;
 #ifdef FAN_OPEN_EXEC_PERM
 			is_exec = m->mask & FAN_OPEN_EXEC_PERM;
 #endif
-			if (!is_exec && exec_grant_take(m->pid, m->fd)) {
-				respond(m->fd, true);
+			if (!is_exec && exec_grant_take(p, m->pid, m->fd)) {
+				respond(p, m->fd, true);
 				continue;
 			}
-			pq_push((struct pending){ m->fd, m->pid, m->mask });
+			pq_push((struct pending){ p, m->fd, m->pid, m->mask });
 		}
 	}
+}
+
+/* Fills fds[0 .. 2 * n_profiles) with every profile's fanotify descriptors
+ * and returns how many that is. */
+static size_t poll_profiles(struct pollfd *fds)
+{
+	for (size_t i = 0; i < n_profiles; i++) {
+		fds[2 * i] = (struct pollfd){ .fd = profiles[i].fan_fd, .events = POLLIN };
+		fds[2 * i + 1] = (struct pollfd){ .fd = profiles[i].notif_fd, .events = POLLIN };
+	}
+	return 2 * n_profiles;
+}
+
+/* Serves what poll() reported on those descriptors: marks new files, answers
+ * or queues permission events, and scans a slice of the folders still to do. */
+static void serve_profiles(const struct pollfd *fds)
+{
+	for (size_t i = 0; i < n_profiles; i++)
+		if (fds[2 * i + 1].revents & POLLIN)
+			drain_notifications(&profiles[i]);
+	for (size_t i = 0; i < n_profiles; i++)
+		if (fds[2 * i].revents & POLLIN)
+			drain_events(&profiles[i]);
+	scan_step(SCAN_BUDGET);
 }
 
 /* --------------------------------------------------------------- dongle */
@@ -469,14 +525,13 @@ static void drain_events(void)
  */
 
 static int dongle_fd = -1;
-static uint8_t dongle_pubkey[FG_PUBKEY_LEN];
 
 struct dongle_reply {
 	bool armed;         /* the dongle has the request, waiting for the button */
 	bool approved;      /* button pressed, signature verified */
 	bool denied;        /* the dongle gave up on the request */
 	bool bad_signature; /* signed by a key other than the expected one */
-	bool pubkey;        /* the dongle reported its public key */
+	bool pubkey;        /* the dongle reported the key of the profile asked about */
 };
 
 static void dongle_close(void)
@@ -530,9 +585,9 @@ static void dongle_send(const char *cmd, size_t len)
 	}
 }
 
-/* Reads what the dongle sent, once, and records in *r what it says about the
- * request with `digest`. Signatures are checked against `pubkey`. */
-static void dongle_read(const uint8_t *digest, const uint8_t *pubkey, uint8_t *pubkey_out,
+/* Reads what the dongle sent, once, and records in *r what it says about
+ * what is expected. A public key it reports is stored in pubkey_out. */
+static void dongle_read(const struct fg_dongle_expect *expect, uint8_t *pubkey_out,
 			struct dongle_reply *r)
 {
 	char buf[512];
@@ -546,7 +601,7 @@ static void dongle_read(const uint8_t *digest, const uint8_t *pubkey, uint8_t *p
 	}
 	struct fg_str bytes = { buf, (size_t)n };
 	for (;;) {
-		switch (fg_dongle_feed(&bytes, digest, pubkey, pubkey_out)) {
+		switch (fg_dongle_feed(&bytes, expect, pubkey_out)) {
 		case FG_DONGLE_NONE: return;
 		case FG_DONGLE_ARMED: r->armed = true; break;
 		case FG_DONGLE_APPROVED: r->approved = true; break;
@@ -565,9 +620,8 @@ static bool dongle_answered(const struct dongle_reply *r)
 /* Sends cmd, again every DONGLE_RESEND_MS until the dongle confirms it, and
  * waits for an answer. Used before the marks exist, so nothing else needs
  * serving meanwhile. False if no answer came in time. */
-static bool dongle_ask(const char *cmd, size_t len, const uint8_t *digest,
-		       const uint8_t *pubkey, uint8_t *pubkey_out, int64_t timeout_ms,
-		       struct dongle_reply *r)
+static bool dongle_ask(const char *cmd, size_t len, const struct fg_dongle_expect *expect,
+		       uint8_t *pubkey_out, int64_t timeout_ms, struct dongle_reply *r)
 {
 	int64_t deadline = now_ms() + timeout_ms, resend_at = 0;
 	*r = (struct dongle_reply){ 0 };
@@ -582,47 +636,52 @@ static bool dongle_ask(const char *cmd, size_t len, const uint8_t *digest,
 		struct pollfd p = { .fd = dongle_fd, .events = POLLIN };
 		int64_t wait = deadline - now < DONGLE_RESEND_MS ? deadline - now : DONGLE_RESEND_MS;
 		if (poll(&p, 1, (int)wait) > 0)
-			dongle_read(digest, pubkey, pubkey_out, r);
+			dongle_read(expect, pubkey_out, r);
 		if (dongle_answered(r))
 			return true;
 	}
 	return false;
 }
 
-static const char CANCEL_CMD[] = "FG1 CANCEL\n";
-
-/* --enroll: stores the public key of the dongle on cfg.dongle in
- * cfg.dongle_key. A signature over a random challenge, which needs a button
- * press, shows that the dongle holds the matching private key and that the
- * button works. */
-static int enroll(void)
+/* --enroll: stores the public key that the dongle on cfg.dongle has for a
+ * profile in the key directory. A signature over a random challenge, which
+ * needs a button press, shows that the dongle holds the matching private key
+ * and that the button works. */
+static int enroll(const char *name)
 {
-	static const char PUBKEY_CMD[] = "FG1 PUBKEY\n";
+	const struct fg_str profile = cstr(name);
 	uint8_t pubkey[FG_PUBKEY_LEN], challenge[FG_DIGEST_LEN];
-	char cmd[16 + 2 * FG_DIGEST_LEN], hex[2 * FG_PUBKEY_LEN + 2];
+	char path[PATH_MAX], cmd[FG_DONGLE_CMD_MAX], hex[2 * FG_PUBKEY_LEN + 2];
+	struct fg_dongle_expect expect = { .profile = profile };
 	struct dongle_reply r;
 
-	if (access(cfg.dongle_key, F_OK) == 0) {
+	if (fg_key_path(cstr(cfg.key_dir), profile, path, sizeof path) == 0) {
+		fprintf(stderr, "fanguard: the key directory path is too long\n");
+		return 1;
+	}
+	if (access(path, F_OK) == 0) {
 		fprintf(stderr, "fanguard: %s already exists; remove it to enroll another dongle\n",
-			cfg.dongle_key);
+			path);
 		return 1;
 	}
 	if (!dongle_ready())
 		return 1;
-	if (!dongle_ask(PUBKEY_CMD, sizeof PUBKEY_CMD - 1, NULL, NULL, pubkey, 5000, &r)) {
-		fprintf(stderr, "fanguard: no answer from the dongle on %s\n", cfg.dongle);
+	size_t len = fg_dongle_pubkey_cmd(profile, cmd, sizeof cmd);
+	if (!dongle_ask(cmd, len, &expect, pubkey, 5000, &r)) {
+		fprintf(stderr, "fanguard: the dongle on %s has no key for a profile \"%s\", "
+				"or does not answer\n", cfg.dongle, name);
 		return 1;
 	}
 	if (getrandom(challenge, sizeof challenge, 0) != (ssize_t)sizeof challenge)
 		return 1;
-	size_t len = fg_dongle_sign_cmd(challenge, cmd, sizeof cmd);
+	len = fg_dongle_sign_cmd(profile, challenge, cmd, sizeof cmd);
+	expect = (struct fg_dongle_expect){ .digest = challenge, .pubkey = pubkey };
 	fprintf(stderr, "Press the button on the dongle to confirm (within %d seconds)...\n",
 		cfg.timeout_s);
-	bool answered = dongle_ask(cmd, len, challenge, pubkey, NULL,
-				   (int64_t)cfg.timeout_s * 1000, &r);
+	bool answered = dongle_ask(cmd, len, &expect, NULL, (int64_t)cfg.timeout_s * 1000, &r);
 	if (!r.approved) {
 		if (!answered)
-			dongle_send(CANCEL_CMD, sizeof CANCEL_CMD - 1);
+			dongle_send(FG_DONGLE_CANCEL, sizeof FG_DONGLE_CANCEL - 1);
 		fprintf(stderr, "fanguard: %s, nothing enrolled\n",
 			r.bad_signature ? "the dongle's signature does not match its key" :
 					  "the button was not pressed");
@@ -631,12 +690,13 @@ static int enroll(void)
 
 	size_t n = fg_hex((struct fg_str){ (const char *)pubkey, sizeof pubkey }, hex, sizeof hex - 1);
 	hex[n++] = '\n';
-	int fd = open(cfg.dongle_key, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+	int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
 	if (fd < 0 || write(fd, hex, n) != (ssize_t)n || close(fd) < 0) {
-		fprintf(stderr, "fanguard: cannot write %s: %s\n", cfg.dongle_key, strerror(errno));
+		fprintf(stderr, "fanguard: cannot write %s: %s\n", path, strerror(errno));
 		return 1;
 	}
-	fprintf(stderr, "Enrolled dongle key %.*s in %s\n", (int)n - 1, hex, cfg.dongle_key);
+	fprintf(stderr, "Enrolled the dongle's key for profile \"%s\", %.*s, in %s\n", name,
+		(int)n - 1, hex, path);
 	return 0;
 }
 
@@ -676,19 +736,21 @@ unreadable:
 	return -1;
 }
 
-/* Reads the enrolled public key. Whoever can replace this file can approve
- * every request with a dongle of their own. */
-static void load_dongle_key(void)
+/* Reads the public key enrolled for a profile. Whoever can replace that file
+ * can approve every request with a dongle of their own. */
+static void load_dongle_key(struct profile *p)
 {
-	char buf[256];
-	int64_t n = fg_read_trusted_file("dongle key", cfg.dongle_key, buf, sizeof buf);
+	char path[PATH_MAX], buf[256];
+	int64_t n = -1;
+	if (fg_key_path(cstr(cfg.key_dir), cstr(p->name), path, sizeof path) > 0)
+		n = fg_read_trusted_file("dongle key", path, buf, sizeof buf);
 	if (n < 0) {
-		if (access(cfg.dongle_key, F_OK) != 0)
-			fprintf(stderr, "fanguard: run with --enroll first\n");
+		fprintf(stderr, "fanguard: profile \"%s\" has no usable dongle key; "
+				"see --enroll\n", p->name);
 		exit(1);
 	}
-	if (!fg_parse_pubkey((struct fg_str){ buf, (size_t)n }, dongle_pubkey)) {
-		fprintf(stderr, "fanguard: %s does not hold a dongle public key\n", cfg.dongle_key);
+	if (!fg_parse_pubkey((struct fg_str){ buf, (size_t)n }, p->pubkey)) {
+		fprintf(stderr, "fanguard: %s does not hold a dongle public key\n", path);
 		exit(1);
 	}
 }
@@ -709,8 +771,9 @@ static void write_all(int fd, const char *p, size_t n)
 	}
 }
 
-/* mode tells the approver what it is run for; see approver.sh. */
-static void exec_approver(int in_fd, const char *mode)
+/* In the child: becomes the approver. `mode` tells it what it is showing
+ * and what its exit status means; see approver.sh. */
+static void exec_approver(int in_fd, const char *mode, const char *profile)
 {
 	setpgid(0, 0); /* own process group, so that all of it can be killed */
 	signal(SIGPIPE, SIG_DFL);
@@ -725,24 +788,27 @@ static void exec_approver(int in_fd, const char *mode)
 		setenv("LOGNAME", cfg.run_as, 1);
 	}
 	setenv("FANGUARD_APPROVAL", mode, 1);
+	setenv("FANGUARD_PROFILE", profile, 1);
 	execl(cfg.approver, cfg.approver, (char *)NULL);
 	_exit(127);
 }
 
-/* Gets the decision on a request: from the approver's exit status, or with
- * --dongle from the dongle, while the approver shows the request. */
-static bool decide(const char *req, size_t reqlen)
+/* May the file of profile p that req describes be accessed? The approver
+ * says, or with a dongle the button: the dongle signs with p's key. */
+static bool decide(const struct profile *p, const char *req, size_t reqlen)
 {
 	uint8_t digest[FG_DIGEST_LEN];
-	char sign_cmd[16 + 2 * FG_DIGEST_LEN];
+	char sign_cmd[FG_DONGLE_CMD_MAX];
 	size_t sign_len = 0;
+	struct fg_dongle_expect expect = { 0 };
 	if (cfg.dongle) {
 		if (!dongle_ready()) {
 			logmsg("  -> DENIED (dongle not connected)");
 			return false;
 		}
 		fg_sha256((struct fg_str){ req, reqlen }, digest);
-		sign_len = fg_dongle_sign_cmd(digest, sign_cmd, sizeof sign_cmd);
+		sign_len = fg_dongle_sign_cmd(cstr(p->name), digest, sign_cmd, sizeof sign_cmd);
+		expect = (struct fg_dongle_expect){ .digest = digest, .pubkey = p->pubkey };
 	}
 
 	int in[2];
@@ -756,7 +822,7 @@ static bool decide(const char *req, size_t reqlen)
 		return false;
 	}
 	if (pid == 0)
-		exec_approver(in[0], cfg.dongle ? "dongle" : "dialog");
+		exec_approver(in[0], cfg.dongle ? "dongle" : "dialog", p->name);
 
 	approver_pid = pid;
 	close(in[0]);
@@ -788,12 +854,10 @@ static bool decide(const char *req, size_t reqlen)
 			resend_at = now + DONGLE_RESEND_MS;
 		}
 
-		struct pollfd fds[4] = {
-			{ .fd = fan_fd, .events = POLLIN },
-			{ .fd = exited ? -1 : pidfd, .events = POLLIN },
-			{ .fd = notif_fd, .events = POLLIN },
-			{ .fd = dongle_fd, .events = POLLIN },
-		};
+		struct pollfd fds[2 * FG_MAX_PROFILES + 2];
+		size_t n = poll_profiles(fds);
+		fds[n] = (struct pollfd){ .fd = exited ? -1 : pidfd, .events = POLLIN };
+		fds[n + 1] = (struct pollfd){ .fd = dongle_fd, .events = POLLIN };
 		int64_t wait = left;
 		if (!exited && pidfd < 0 && wait > 100)
 			wait = 100;
@@ -801,16 +865,14 @@ static bool decide(const char *req, size_t reqlen)
 			wait = DONGLE_RESEND_MS;
 		if (scan_pending())
 			wait = 0;
-		if (poll(fds, 4, (int)wait) < 0 && errno != EINTR) {
+		if (poll(fds, n + 2, (int)wait) < 0) {
+			if (errno == EINTR)
+				continue;
 			logmsg("poll: %s", strerror(errno));
 			why = "internal error";
 			break;
 		}
-		if (fds[2].revents & POLLIN)
-			drain_notifications();
-		if (fds[0].revents & POLLIN)
-			drain_events();
-		scan_step(SCAN_BUDGET);
+		serve_profiles(fds);
 
 		if (!exited && waitpid(pid, &status, WNOHANG) == pid) {
 			exited = true;
@@ -825,13 +887,13 @@ static bool decide(const char *req, size_t reqlen)
 		}
 		/* After the approver, so that its denial stands even if a
 		 * signature arrived at the same moment. */
-		if (!why && fds[3].revents) {
-			dongle_read(digest, dongle_pubkey, NULL, &dongle);
+		if (!why && fds[n + 1].revents) {
+			dongle_read(&expect, NULL, &dongle);
 			if (dongle.approved) {
 				allow = true;
 				why = "button pressed";
 			} else if (dongle.bad_signature) {
-				why = "signed by a dongle that is not the enrolled one";
+				why = "signed by a key that is not the enrolled one";
 			} else if (dongle.denied) {
 				why = "the dongle gave up";
 			}
@@ -839,7 +901,7 @@ static bool decide(const char *req, size_t reqlen)
 	}
 
 	if (cfg.dongle && !allow)
-		dongle_send(CANCEL_CMD, sizeof CANCEL_CMD - 1);
+		dongle_send(FG_DONGLE_CANCEL, sizeof FG_DONGLE_CANCEL - 1);
 	if (!exited) {
 		kill(-pid, SIGKILL);
 		waitpid(pid, &status, 0);
@@ -894,7 +956,7 @@ static void warn_user(void)
 		return;
 	}
 	if (pid == 0)
-		exec_approver(in[0], "warning");
+		exec_approver(in[0], "warning", ""); /* about paths of any profile */
 	/* Also here, so that stop_warner() finds the group however soon. */
 	setpgid(pid, pid);
 	close(in[0]);
@@ -929,15 +991,16 @@ static void stop_warner(bool now)
 
 static void handle_event(const struct pending *ev)
 {
+	const struct profile *p = ev->profile;
 	struct stat st;
-	if (!stat_and_mark(ev->fd, &st)) {
-		respond(ev->fd, false);
+	if (!stat_and_mark(p, ev->fd, &st)) {
+		respond(p, ev->fd, false);
 		return;
 	}
 
-	int cached = cache_get(ev->pid, st.st_dev, st.st_ino);
+	int cached = cache_get(p, ev->pid, st.st_dev, st.st_ino);
 	if (cached >= 0) {
-		respond(ev->fd, cached);
+		respond(p, ev->fd, cached);
 		return;
 	}
 
@@ -963,7 +1026,7 @@ static void handle_event(const struct pending *ev)
 	uint64_t fsid = 0;
 	_Static_assert(sizeof sfs.f_fsid == sizeof fsid, "fsid_t is 64 bits");
 	if (getrandom(rnd, sizeof rnd, 0) != (ssize_t)sizeof rnd || fstatfs(ev->fd, &sfs) < 0) {
-		respond(ev->fd, false);
+		respond(p, ev->fd, false);
 		return;
 	}
 	memcpy(&fsid, &sfs.f_fsid, sizeof fsid);
@@ -972,6 +1035,7 @@ static void handle_event(const struct pending *ev)
 		.nonce = { (const char *)rnd, sizeof rnd },
 		.time = time(NULL),
 		.host = host,
+		.profile = cstr(p->name),
 		.op = cstr(op),
 		.path = path_s,
 		.comm = comm_s,
@@ -990,21 +1054,21 @@ static void handle_event(const struct pending *ev)
 	static char req[REQ_MAX];
 	size_t n = fg_build_request(&r, req, sizeof req);
 	if (n == 0) {
-		respond(ev->fd, false);
+		respond(p, ev->fd, false);
 		return;
 	}
 
 	static char e_path[PATH_MAX * 3], e_exe[PATH_MAX * 3];
 	fg_escape(path_s, e_path, sizeof e_path);
 	fg_escape(exe_s, e_exe, sizeof e_exe);
-	logmsg("request: %s %s by pid %d (%s)", op, e_path, ev->pid, e_exe);
-	bool allow = decide(req, n);
-	respond(ev->fd, allow);
+	logmsg("request: %s %s (profile %s) by pid %d (%s)", op, e_path, p->name, ev->pid, e_exe);
+	bool allow = decide(p, req, n);
+	respond(p, ev->fd, allow);
 
 	if (!allow || !cfg.dongle)
-		cache_put(ev->pid, st.st_dev, st.st_ino, allow, cfg.cache_s);
+		cache_put(p, ev->pid, st.st_dev, st.st_ino, allow, cfg.cache_s);
 	if (allow && is_exec)
-		exec_grant_put(ev->pid, st.st_dev, st.st_ino);
+		exec_grant_put(p, ev->pid, st.st_dev, st.st_ino);
 }
 
 /* ----------------------------------------------------------- marking */
@@ -1057,11 +1121,11 @@ out:
 		close(fd);
 }
 
-static void follow_folder(const char *dir)
+static void follow_folder(const struct profile *p, const char *dir)
 {
-	if (notif_fd < 0)
+	if (p->notif_fd < 0)
 		return;
-	if (fanotify_mark(notif_fd, FAN_MARK_ADD | FAN_MARK_ONLYDIR | FAN_MARK_DONT_FOLLOW,
+	if (fanotify_mark(p->notif_fd, FAN_MARK_ADD | FAN_MARK_ONLYDIR | FAN_MARK_DONT_FOLLOW,
 			  FAN_CREATE | FAN_MOVED_TO | FAN_ONDIR, AT_FDCWD, dir) < 0) {
 		logmsg("warning: cannot follow new files in %s: %s", esc(dir), strerror(errno));
 		return;
@@ -1078,6 +1142,7 @@ static void follow_folder(const char *dir)
  * it cannot block on its own marks.
  */
 struct scan_job {
+	const struct profile *profile;
 	char *path;
 	dev_t dev; /* stay on this filesystem */
 };
@@ -1092,7 +1157,7 @@ static bool scan_pending(void)
 
 /* Marks and follows a folder and queues it to be listed. Returns false,
  * after logging why, if the folder is not watched. */
-static bool scan_push(const char *path, dev_t dev)
+static bool scan_push(const struct profile *p, const char *path, dev_t dev)
 {
 	if (scan_len == scan_cap) {
 		size_t ncap = scan_cap ? scan_cap * 2 : 16;
@@ -1102,15 +1167,15 @@ static bool scan_push(const char *path, dev_t dev)
 		scan_q = n;
 		scan_cap = ncap;
 	}
-	char *p = strdup(path);
-	if (!p)
+	char *copy = strdup(path);
+	if (!copy)
 		goto oom;
-	if (mark(AT_FDCWD, p, true, p) < 0) {
-		free(p);
+	if (mark(p, AT_FDCWD, copy, true, copy) < 0) {
+		free(copy);
 		return false;
 	}
-	follow_folder(p);
-	scan_q[scan_len++] = (struct scan_job){ p, dev };
+	follow_folder(p, copy);
+	scan_q[scan_len++] = (struct scan_job){ p, copy, dev };
 	return true;
 oom:
 	logmsg("warning: out of memory, not watching %s", esc(path));
@@ -1123,12 +1188,12 @@ static void scan_next_dir(void)
 {
 	while (!scan_dir && scan_len) {
 		scan_cur = scan_q[--scan_len];
-		const char *p = scan_cur.path;
-		int fd = open(p, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+		const char *path = scan_cur.path;
+		int fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
 		if (fd >= 0 && (scan_dir = fdopendir(fd)))
 			return;
 		logmsg("warning: cannot list %s: %s; its files are covered "
-		       "only through it", esc(p), strerror(errno));
+		       "only through it", esc(path), strerror(errno));
 		if (fd >= 0)
 			close(fd);
 		free(scan_cur.path);
@@ -1171,15 +1236,16 @@ static void scan_step(int budget)
 			continue;
 		}
 		if (is_dir)
-			scan_push(path, st.st_dev);
+			scan_push(scan_cur.profile, path, st.st_dev);
 		else
-			mark(dirfd(scan_dir), de->d_name, false, path);
+			mark(scan_cur.profile, dirfd(scan_dir), de->d_name, false, path);
 	}
 }
 
-/* Watches a path named on the command line or in the configuration file.
- * Returns false, after logging why, if it cannot be watched. */
-static bool watch_path(const char *path)
+/* Watches, in profile p, a path named on the command line or in the
+ * configuration file. Returns false, after logging why, if it cannot be
+ * watched. */
+static bool watch_path(const struct profile *p, const char *path)
 {
 	/* Resolve symlinks in a path that was named; inside a folder, the
 	 * scan does not follow them. */
@@ -1190,14 +1256,15 @@ static bool watch_path(const char *path)
 		return false;
 	}
 	if (S_ISDIR(st.st_mode))
-		return scan_push(real, st.st_dev);
-	return mark(AT_FDCWD, real, false, real) == 0;
+		return scan_push(p, real, st.st_dev);
+	return mark(p, AT_FDCWD, real, false, real) == 0;
 }
 
 #ifdef FAN_REPORT_DFID_NAME
 /* name: the entry name from the event record, checked by fg_dfid_name() and
  * followed by a NUL. */
-static void follow_new(const struct fanotify_event_info_fid *fid, struct fg_str name)
+static void follow_new(const struct profile *p, const struct fanotify_event_info_fid *fid,
+		       struct fg_str name)
 {
 	struct file_handle *fh = (struct file_handle *)fid->handle;
 	int mnt = -1;
@@ -1226,9 +1293,9 @@ static void follow_new(const struct fanotify_event_info_fid *fid, struct fg_str 
 		bool fits = read_link(lnk, dir, sizeof dir, &dir_s) &&
 			    fg_join_path(dir_s, name, path, sizeof path) > 0;
 		if (S_ISREG(st.st_mode))
-			mark(dfd, name.ptr, false, fits ? path : name.ptr);
+			mark(p, dfd, name.ptr, false, fits ? path : name.ptr);
 		else if (fits)
-			scan_push(path, st.st_dev);
+			scan_push(p, path, st.st_dev);
 		else
 			logmsg("warning: path too long, not watching %s", esc_str(name));
 	}
@@ -1236,25 +1303,25 @@ static void follow_new(const struct fanotify_event_info_fid *fid, struct fg_str 
 }
 #endif
 
-/* Handles one buffer of reports per call. Whatever is left keeps notif_fd
- * readable, so the event loop comes back to it after serving permission
- * events and deadlines. */
-static void drain_notifications(void)
+/* Handles one buffer of reports per call. Whatever is left keeps the
+ * descriptor readable, so the event loop comes back to it after serving
+ * permission events and deadlines. */
+static void drain_notifications(struct profile *p)
 {
 #ifdef FAN_REPORT_DFID_NAME
 	char buf[8192] __attribute__((aligned(__alignof__(struct fanotify_event_metadata))));
 	ssize_t len;
 	do
-		len = read(notif_fd, buf, sizeof buf);
+		len = read(p->notif_fd, buf, sizeof buf);
 	while (len < 0 && errno == EINTR);
 	if (len < 0) {
 		if (errno != EAGAIN) {
 			/* Not expected for a group that reports no fds; stop
 			 * rather than spin on a descriptor that stays readable. */
 			logmsg("warning: read(fanotify notifications): %s; no longer "
-			       "following new files", strerror(errno));
-			close(notif_fd);
-			notif_fd = -1;
+			       "following new files of profile %s", strerror(errno), p->name);
+			close(p->notif_fd);
+			p->notif_fd = -1;
 		}
 		return;
 	}
@@ -1270,8 +1337,10 @@ static void drain_notifications(void)
 					 m->event_len - m->metadata_len };
 		struct fg_str name;
 		if (fg_dfid_name(record, FAN_EVENT_INFO_TYPE_DFID_NAME, &name))
-			follow_new((const void *)record.ptr, name);
+			follow_new(p, (const void *)record.ptr, name);
 	}
+#else
+	(void)p;
 #endif
 }
 
@@ -1315,6 +1384,7 @@ static void resolve_user(void)
 	cfg.ngroups = ng;
 }
 
+#ifdef FAN_REPORT_DFID_NAME
 /* open_by_handle_at(), which follow_new() relies on, needs
  * CAP_DAC_READ_SEARCH. Root has it unless a service manager dropped it. */
 static bool has_cap(int cap)
@@ -1325,6 +1395,7 @@ static bool has_cap(int cap)
 	return n >= 0 && fg_parse_cap_eff((struct fg_str){ buf, (size_t)n }, &eff) &&
 	       (eff >> cap & 1);
 }
+#endif
 
 static void on_signal(int sig)
 {
@@ -1340,7 +1411,7 @@ int fg_run(const struct fg_config *conf)
 	cfg.cache_s = conf->cache_s;
 	cfg.recursive = conf->recursive;
 	cfg.dongle = conf->dongle;
-	cfg.dongle_key = conf->dongle_key;
+	cfg.key_dir = conf->key_dir;
 	if (geteuid() != 0) {
 		fprintf(stderr, "fanguard: must run as root "
 				"(fanotify permission events need CAP_SYS_ADMIN)\n");
@@ -1369,39 +1440,51 @@ int fg_run(const struct fg_config *conf)
 	signal(SIGPIPE, SIG_IGN);
 
 	if (conf->enroll)
-		return enroll();
-	if (cfg.dongle) {
-		load_dongle_key();
-		if (!dongle_ready())
-			logmsg("warning: every request is denied until the dongle is connected");
-	}
+		return enroll(conf->enroll);
 
-	/* FAN_UNLIMITED_QUEUE matters: when the queue overflows, the kernel
-	 * drops permission events, and a dropped event means the access is
-	 * allowed. */
-	fan_fd = fanotify_init(FAN_CLASS_CONTENT | FAN_CLOEXEC | FAN_NONBLOCK |
-				       FAN_UNLIMITED_QUEUE | FAN_UNLIMITED_MARKS,
-			       O_RDONLY | O_LARGEFILE | O_CLOEXEC);
-	if (fan_fd < 0) {
-		perror("fanotify_init");
-		return 1;
+	n_profiles = conf->n_profiles < FG_MAX_PROFILES ? conf->n_profiles : FG_MAX_PROFILES;
+	for (size_t i = 0; i < n_profiles; i++) {
+		profiles[i] = (struct profile){ .name = conf->profiles[i].name, .fan_fd = -1,
+						.notif_fd = -1 };
+		if (cfg.dongle)
+			load_dongle_key(&profiles[i]);
 	}
+	if (cfg.dongle && !dongle_ready())
+		logmsg("warning: every request is denied until the dongle is connected");
+
+	bool follow = false;
 #ifdef FAN_REPORT_DFID_NAME
-	notif_fd = fanotify_init(FAN_CLASS_NOTIF | FAN_CLOEXEC | FAN_NONBLOCK |
-					 FAN_UNLIMITED_QUEUE | FAN_UNLIMITED_MARKS |
-					 FAN_REPORT_DFID_NAME,
-				 O_RDONLY | O_CLOEXEC);
-	if (notif_fd < 0) {
-		logmsg("note: kernel cannot report new files (needs Linux 5.9)");
-	} else if (!has_cap(CAP_DAC_READ_SEARCH)) {
+	follow = has_cap(CAP_DAC_READ_SEARCH);
+	if (!follow)
 		logmsg("note: no CAP_DAC_READ_SEARCH, cannot follow new files");
-		close(notif_fd);
-		notif_fd = -1;
-	}
 #else
 	logmsg("note: built without FAN_REPORT_DFID_NAME, cannot follow new files");
 #endif
-	if (notif_fd < 0)
+	for (size_t i = 0; i < n_profiles; i++) {
+		/* FAN_UNLIMITED_QUEUE matters: when the queue overflows, the
+		 * kernel drops permission events, and a dropped event means the
+		 * access is allowed. */
+		profiles[i].fan_fd = fanotify_init(FAN_CLASS_CONTENT | FAN_CLOEXEC | FAN_NONBLOCK |
+							   FAN_UNLIMITED_QUEUE | FAN_UNLIMITED_MARKS,
+						   O_RDONLY | O_LARGEFILE | O_CLOEXEC);
+		if (profiles[i].fan_fd < 0) {
+			perror("fanotify_init");
+			return 1;
+		}
+#ifdef FAN_REPORT_DFID_NAME
+		if (!follow)
+			continue;
+		profiles[i].notif_fd = fanotify_init(FAN_CLASS_NOTIF | FAN_CLOEXEC | FAN_NONBLOCK |
+							     FAN_UNLIMITED_QUEUE | FAN_UNLIMITED_MARKS |
+							     FAN_REPORT_DFID_NAME,
+						     O_RDONLY | O_CLOEXEC);
+		if (profiles[i].notif_fd < 0) {
+			logmsg("note: kernel cannot report new files (needs Linux 5.9)");
+			follow = false;
+		}
+#endif
+	}
+	if (!follow)
 		logmsg("note: files linked or moved into a watched folder later "
 		       "are covered only through that folder");
 
@@ -1409,22 +1492,26 @@ int fg_run(const struct fg_config *conf)
 #ifdef FAN_OPEN_EXEC_PERM
 	perm_mask |= FAN_OPEN_EXEC_PERM;
 #endif
-	for (size_t i = 0; i < conf->n_paths; i++)
-		if (!watch_path(conf->paths[i]))
-			note_unwatched(conf->paths[i]);
+	size_t n_paths = 0;
+	for (size_t i = 0; i < n_profiles; i++) {
+		n_paths += conf->profiles[i].n_paths;
+		for (size_t j = 0; j < conf->profiles[i].n_paths; j++)
+			if (!watch_path(&profiles[i], conf->profiles[i].paths[j]))
+				note_unwatched(conf->profiles[i].paths[j]);
+	}
 	/* Stopping here would leave the other paths without protection too, so
 	 * carry on with those, and make sure the user hears about the rest:
 	 * even with nothing left to watch, stay up for that. */
 	if (n_unwatched) {
 		logmsg("warning: %zu of the %zu path(s) to watch cannot be watched and "
-		       "are NOT protected", n_unwatched, conf->n_paths);
+		       "are NOT protected", n_unwatched, n_paths);
 		warn_user();
 	}
 	while (scan_pending() && !stop)
 		scan_step(SCAN_BUDGET);
-	logmsg("fanguard: %d mark(s) active, approver %s%s%s%s", n_marks, cfg.approver,
-	       cfg.run_as ? " running as " : "", cfg.run_as ? cfg.run_as : "",
-	       cfg.dongle ? ", approval by dongle" : "");
+	logmsg("fanguard: %d mark(s) active in %zu profile(s), approver %s%s%s%s", n_marks,
+	       n_profiles, cfg.approver, cfg.run_as ? " running as " : "",
+	       cfg.run_as ? cfg.run_as : "", cfg.dongle ? ", approval by dongle" : "");
 
 	while (!stop) {
 		struct pending ev;
@@ -1433,31 +1520,28 @@ int fg_run(const struct fg_config *conf)
 		if (stop)
 			break;
 		stop_warner(false);
-		struct pollfd pfd[3] = {
-			{ .fd = fan_fd, .events = POLLIN },
-			{ .fd = notif_fd, .events = POLLIN },
-			{ .fd = warner_fd, .events = POLLIN },
-		};
-		if (poll(pfd, 3, scan_pending() ? 0 : -1) < 0) {
+		struct pollfd fds[2 * FG_MAX_PROFILES + 1];
+		size_t n = poll_profiles(fds);
+		fds[n] = (struct pollfd){ .fd = warner_fd, .events = POLLIN };
+		if (poll(fds, n + 1, scan_pending() ? 0 : -1) < 0) {
 			if (errno == EINTR)
 				continue;
 			perror("poll");
 			break;
 		}
-		if (pfd[1].revents & POLLIN)
-			drain_notifications();
-		drain_events();
-		scan_step(SCAN_BUDGET);
+		serve_profiles(fds);
 	}
 
-	/* Deny whatever is still queued. Closing the group removes the marks,
+	/* Deny whatever is still queued. Closing the groups removes the marks,
 	 * so from here on everything is allowed again. */
 	struct pending ev;
-	drain_events();
+	for (size_t i = 0; i < n_profiles; i++)
+		drain_events(&profiles[i]);
 	while (pq_pop(&ev))
-		respond(ev.fd, false);
+		respond(ev.profile, ev.fd, false);
 	stop_warner(true);
-	close(fan_fd);
+	for (size_t i = 0; i < n_profiles; i++)
+		close(profiles[i].fan_fd);
 	dongle_close();
 	logmsg("fanguard: stopped");
 	return 0;

@@ -4,15 +4,18 @@
 #
 # stdin : fanguard request (key=value lines, see writeRequest in src/text.zig)
 #
-# What the exit status means depends on $FANGUARD_APPROVAL, set by fanguard:
+# $FANGUARD_PROFILE names the profile that the file belongs to. What the exit
+# status means depends on $FANGUARD_APPROVAL, both set by fanguard:
 #   dialog  Continue/Deny dialog. exit 0: allow, anything else: deny.
-#   dongle  The dongle's button allows; this dialog only tells the user what
-#           is being asked, and offers "Deny". exit 0: keep waiting for the
-#           button, anything else: deny now. fanguard closes the dialog once
-#           the button is pressed or the request times out.
+#   dongle  The dongle's button allows, by signing with its key for that
+#           profile; this dialog only tells the user what is being asked,
+#           and offers "Deny". exit 0: keep waiting for the button, anything
+#           else: deny now. fanguard closes the dialog once the button is
+#           pressed or the request times out.
 #   warning Not a request: fanguard has started, but some of the paths it
 #           was given cannot be watched. stdin has "count=N" and one
-#           "unwatched=PATH" line for each. The exit status means nothing.
+#           "unwatched=PATH" line for each, whatever their profile:
+#           $FANGUARD_PROFILE is empty. The exit status means nothing.
 #           fanguard does not wait: this may run until there is a user to
 #           tell, and fanguard ends it when fanguard itself stops.
 
@@ -73,17 +76,19 @@ Correct them in fanguard's configuration file or on its command line, then resta
 	exit 0
 fi
 
+profile=${FANGUARD_PROFILE:-}
 msg="\"$comm\" (pid $pid, uid $uid) wants to $op:
 
     $path
 
-Program: $exe"
+Program: $exe
+Profile: $profile"
 title="fanguard: access request"
 
 if [ "${FANGUARD_APPROVAL:-dialog}" = dongle ]; then
 	msg="$msg
 
-Press the button on your fanguard dongle to allow."
+Press the button on your fanguard dongle to allow, with its \"$profile\" key."
 	if [ -z "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
 		# No screen to show a dialog on: the button still works.
 		echo "fanguard: $msg" >&2

@@ -108,6 +108,7 @@ pub const Request = struct {
     nonce: []const u8, // random bytes, written in hex
     time: i64,
     host: []const u8, // /etc/machine-id
+    profile: []const u8, // a name checked by config.validProfile()
     op: []const u8,
     path: []const u8,
     comm: []const u8, // contents of /proc/PID/comm; only the first line is used
@@ -126,9 +127,10 @@ pub const Request = struct {
 
 /// The canonical request: "key=value" lines; host, path, comm and exe are
 /// escaped. The approver reads it on stdin, and the dongle signs its
-/// SHA-256. It names the machine (host), the file (dev, fsid, ino) and the
-/// version of the file (size, ctime) the approval is for; the nonce makes
-/// every request different, so a signature cannot be used twice.
+/// SHA-256. It names the machine (host), the profile the file belongs to,
+/// the file (dev, fsid, ino) and the version of the file (size, ctime) the
+/// approval is for; the nonce makes every request different, so a signature
+/// cannot be used twice.
 pub fn buildRequest(r: Request, out: []u8) ?[]u8 {
     var w: std.Io.Writer = .fixed(out);
     writeRequest(&w, r) catch return null;
@@ -136,12 +138,12 @@ pub fn buildRequest(r: Request, out: []u8) ?[]u8 {
 }
 
 fn writeRequest(w: *std.Io.Writer, r: Request) std.Io.Writer.Error!void {
-    try w.writeAll("fanguard-request-v2\nnonce=");
+    try w.writeAll("fanguard-request-v3\nnonce=");
     for (r.nonce) |b|
         try w.writeAll(&.{ hex_lower[b >> 4], hex_lower[b & 0xf] });
     try w.print("\ntime={d}\nhost=", .{r.time});
     try writeEscaped(w, r.host);
-    try w.print("\nop={s}\npath=", .{r.op});
+    try w.print("\nprofile={s}\nop={s}\npath=", .{ r.profile, r.op });
     try writeEscaped(w, r.path);
     try w.print("\ndev={d}:{d}\nfsid={x:0>16}\nino={d}\nsize={d}\nctime={d}.{d:0>9}\n", .{
         r.dev_major, r.dev_minor, r.fsid, r.ino, r.size, r.ctime_s, r.ctime_ns,
@@ -203,6 +205,7 @@ export fn fg_build_request(req: [*c]const c.struct_fg_request, out: [*c]u8, cap:
         .nonce = slice(r.nonce),
         .time = r.time,
         .host = slice(r.host),
+        .profile = slice(r.profile),
         .op = slice(r.op),
         .path = slice(r.path),
         .comm = slice(r.comm),
@@ -313,6 +316,7 @@ const sample: Request = .{
     .nonce = &.{ 0x00, 0xab, 0xff },
     .time = 1700000000,
     .host = "0123abcd",
+    .profile = "work",
     .op = "open",
     .path = "/home/u/.ssh/id\nrsa",
     .comm = "cat\n",
@@ -332,10 +336,11 @@ const sample: Request = .{
 test "buildRequest writes the canonical request" {
     var buf: [512]u8 = undefined;
     try testing.expectEqualStrings(
-        "fanguard-request-v2\n" ++
+        "fanguard-request-v3\n" ++
             "nonce=00abff\n" ++
             "time=1700000000\n" ++
             "host=0123abcd\n" ++
+            "profile=work\n" ++
             "op=open\n" ++
             "path=/home/u/.ssh/id%0Arsa\n" ++
             "dev=8:1\n" ++

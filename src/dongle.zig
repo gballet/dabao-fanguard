@@ -1,11 +1,13 @@
 //! The daemon's side of the dongle protocol (see dongle/fanguard-dongle-core):
-//! hashing a request, formatting the SIGN command, and reading the dongle's
-//! answers, including the signature check. daemon.c owns the serial device and
-//! calls the `fg_*` exports declared in fanguard.h.
+//! hashing a request, formatting commands, and reading the dongle's answers,
+//! including the signature check. daemon.c owns the serial device and calls
+//! the `fg_*` exports declared in fanguard.h.
 //!
-//! The dongle signs `context ++ SHA-256(request)` with Ed25519. An answer only
-//! counts if it names the digest of the request being decided and its
-//! signature verifies under the enrolled public key.
+//! The dongle has a key for each profile and signs `context ++
+//! SHA-256(request)` with the Ed25519 key of the profile that the command
+//! names. An answer only counts if it names the digest of the request being
+//! decided and its signature verifies under the public key enrolled for the
+//! request's profile.
 
 const std = @import("std");
 const c = @import("fanguard_h");
@@ -19,10 +21,13 @@ const sig_len = Ed25519.Signature.encoded_length;
 
 /// Prefix of every message the dongle signs; must match the firmware.
 pub const context = "fanguard-approval-v1\x00";
+/// First word of every line, in both directions; must match the firmware.
+const magic = "FG2";
 const max_line = 256;
 
 comptime {
     std.debug.assert(digest_len == c.FG_DIGEST_LEN and pubkey_len == c.FG_PUBKEY_LEN);
+    std.debug.assert(std.mem.startsWith(u8, c.FG_DONGLE_CANCEL, magic ++ " "));
 }
 
 pub const Event = enum(c_uint) {
@@ -35,8 +40,17 @@ pub const Event = enum(c_uint) {
     denied = c.FG_DONGLE_DENIED,
     /// A signature for the request that does not verify under the enrolled key.
     bad_signature = c.FG_DONGLE_BAD_SIGNATURE,
-    /// The dongle reported its public key.
+    /// The dongle reported the public key of the expected profile.
     pubkey = c.FG_DONGLE_PUBKEY,
+};
+
+/// What the daemon is waiting to hear about.
+pub const Expect = struct {
+    /// The request to sign, and the key its signature must verify under.
+    digest: ?*const [digest_len]u8 = null,
+    pubkey: ?*const [pubkey_len]u8 = null,
+    /// The profile a PUBKEY line must name.
+    profile: []const u8 = "",
 };
 
 fn parseHex(comptime n: usize, hex: []const u8) ?[n]u8 {
@@ -46,28 +60,24 @@ fn parseHex(comptime n: usize, hex: []const u8) ?[n]u8 {
     return out;
 }
 
-/// What one line from the dongle means for the request with `digest`
-/// (null: no request is pending). Lines that are not well-formed, or that are
-/// about another request, mean nothing.
-pub fn classify(
-    line: []const u8,
-    digest: ?*const [digest_len]u8,
-    pubkey: ?*const [pubkey_len]u8,
-    pubkey_out: ?*[pubkey_len]u8,
-) Event {
+/// What one line from the dongle means, given what is expected. Lines that
+/// are not well-formed, or that are about something else, mean nothing. A
+/// reported public key is stored in `pubkey_out`.
+pub fn classify(line: []const u8, expect: Expect, pubkey_out: ?*[pubkey_len]u8) Event {
     var words = std.mem.tokenizeAny(u8, line, " \r");
-    if (!std.mem.eql(u8, words.next() orelse return .none, "FG1")) return .none;
+    if (!std.mem.eql(u8, words.next() orelse return .none, magic)) return .none;
     const verb = words.next() orelse return .none;
     const arg = words.next() orelse return .none;
 
     if (std.mem.eql(u8, verb, "PUBKEY")) {
-        const key = parseHex(pubkey_len, arg) orelse return .none;
+        if (expect.profile.len == 0 or !std.mem.eql(u8, arg, expect.profile)) return .none;
+        const key = parseHex(pubkey_len, words.next() orelse return .none) orelse return .none;
         if (words.next() != null) return .none;
         (pubkey_out orelse return .none).* = key;
         return .pubkey;
     }
 
-    const want = digest orelse return .none;
+    const want = expect.digest orelse return .none;
     const got = parseHex(digest_len, arg) orelse return .none;
     if (!std.mem.eql(u8, &got, want)) return .none;
 
@@ -76,7 +86,7 @@ pub fn classify(
     if (std.mem.eql(u8, verb, "SIG")) {
         const sig = parseHex(sig_len, words.next() orelse return .none) orelse return .none;
         if (words.next() != null) return .none;
-        return if (verify(want, &sig, pubkey orelse return .bad_signature)) .approved else .bad_signature;
+        return if (verify(want, &sig, expect.pubkey orelse return .bad_signature)) .approved else .bad_signature;
     }
     return .none;
 }
@@ -142,8 +152,20 @@ export fn fg_hex(bytes: c.struct_fg_str, out: [*c]u8, cap: usize) usize {
     return text.len;
 }
 
-export fn fg_dongle_sign_cmd(digest: [*c]const u8, out: [*c]u8, cap: usize) usize {
-    const cmd = std.fmt.bufPrint(out[0..cap], "FG1 SIGN {x}\n", .{digest[0..digest_len]}) catch return 0;
+export fn fg_key_path(dir: c.struct_fg_str, profile: c.struct_fg_str, out: [*c]u8, cap: usize) usize {
+    const path = std.fmt.bufPrintZ(out[0..cap], "{s}/{s}.pub", .{ slice(dir), slice(profile) }) catch return 0;
+    return path.len;
+}
+
+export fn fg_dongle_sign_cmd(profile: c.struct_fg_str, digest: [*c]const u8, out: [*c]u8, cap: usize) usize {
+    const cmd = std.fmt.bufPrint(out[0..cap], magic ++ " SIGN {s} {x}\n", .{
+        slice(profile), digest[0..digest_len],
+    }) catch return 0;
+    return cmd.len;
+}
+
+export fn fg_dongle_pubkey_cmd(profile: c.struct_fg_str, out: [*c]u8, cap: usize) usize {
+    const cmd = std.fmt.bufPrint(out[0..cap], magic ++ " PUBKEY {s}\n", .{slice(profile)}) catch return 0;
     return cmd.len;
 }
 
@@ -153,20 +175,19 @@ export fn fg_dongle_reset() void {
 
 export fn fg_dongle_feed(
     bytes: [*c]c.struct_fg_str,
-    digest: [*c]const u8,
-    pubkey: [*c]const u8,
+    expect: [*c]const c.struct_fg_dongle_expect,
     pubkey_out: [*c]u8,
 ) c.enum_fg_dongle_event {
     var in = slice(bytes.*);
     defer bytes.* = .{ .ptr = in.ptr, .len = in.len };
+    const e: Expect = .{
+        .digest = if (expect.*.digest != null) expect.*.digest[0..digest_len] else null,
+        .pubkey = if (expect.*.pubkey != null) expect.*.pubkey[0..pubkey_len] else null,
+        .profile = slice(expect.*.profile),
+    };
     while (lines.next(&in)) |line| {
-        const event = classify(
-            line,
-            if (digest != null) digest[0..digest_len] else null,
-            if (pubkey != null) pubkey[0..pubkey_len] else null,
-            if (pubkey_out != null) pubkey_out[0..pubkey_len] else null,
-        );
-        if (event != .none) return @intFromEnum(event);
+        const what = classify(line, e, if (pubkey_out != null) pubkey_out[0..pubkey_len] else null);
+        if (what != .none) return @intFromEnum(what);
     }
     return c.FG_DONGLE_NONE;
 }
@@ -181,7 +202,9 @@ comptime {
     for (.{
         .{ fg_sha256, c.fg_sha256 },
         .{ fg_hex, c.fg_hex },
+        .{ fg_key_path, c.fg_key_path },
         .{ fg_dongle_sign_cmd, c.fg_dongle_sign_cmd },
+        .{ fg_dongle_pubkey_cmd, c.fg_dongle_pubkey_cmd },
         .{ fg_dongle_reset, c.fg_dongle_reset },
         .{ fg_dongle_feed, c.fg_dongle_feed },
         .{ fg_parse_pubkey, c.fg_parse_pubkey },
@@ -196,70 +219,87 @@ comptime {
 const testing = std.testing;
 
 // The same vector is checked by the firmware's tests (known_answer in
-// dongle/fanguard-dongle-core): key seed 32 x 0x07, digest 00 01 .. 1f.
-const kat_pubkey = parseHex(32, "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c").?;
+// dongle/fanguard-dongle-core): personal key seed 32 x 0x07, digest 00 01 .. 1f.
+const kat_pubkey_hex = "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c";
+const kat_pubkey = parseHex(32, kat_pubkey_hex).?;
 const kat_digest_hex = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
 const kat_digest = parseHex(32, kat_digest_hex).?;
 const kat_sig_hex = "843b3715f13635e98a63d138ea64968dd356481b341503fb8dea12fff57cace8" ++
     "0f95021d84650e6df386d760e1fe885ee99134d705a15e4716bd740df9ea230f";
-const kat_line = "FG1 SIG " ++ kat_digest_hex ++ " " ++ kat_sig_hex;
+const kat_line = "FG2 SIG " ++ kat_digest_hex ++ " " ++ kat_sig_hex;
+const signing: Expect = .{ .digest = &kat_digest, .pubkey = &kat_pubkey };
+
+fn event(line: []const u8, expect: Expect) Event {
+    return classify(line, expect, null);
+}
 
 test "a signature from the firmware verifies" {
-    try testing.expectEqual(Event.approved, classify(kat_line, &kat_digest, &kat_pubkey, null));
-    try testing.expectEqual(Event.approved, classify(kat_line ++ "\r", &kat_digest, &kat_pubkey, null));
+    try testing.expectEqual(Event.approved, event(kat_line, signing));
+    try testing.expectEqual(Event.approved, event(kat_line ++ "\r", signing));
 }
 
 test "a signature is refused under another key, or when altered" {
     var other_key = kat_pubkey;
     other_key[0] ^= 1;
-    try testing.expectEqual(Event.bad_signature, classify(kat_line, &kat_digest, &other_key, null));
+    try testing.expectEqual(Event.bad_signature, event(kat_line, .{ .digest = &kat_digest, .pubkey = &other_key }));
+    try testing.expectEqual(Event.bad_signature, event(kat_line, .{ .digest = &kat_digest }));
 
     var altered = kat_line.*;
     altered[altered.len - 1] = 'e';
-    try testing.expectEqual(Event.bad_signature, classify(&altered, &kat_digest, &kat_pubkey, null));
+    try testing.expectEqual(Event.bad_signature, event(&altered, signing));
 }
 
 test "a signature for another request means nothing" {
     var other_digest = kat_digest;
     other_digest[31] ^= 1;
-    try testing.expectEqual(Event.none, classify(kat_line, &other_digest, &kat_pubkey, null));
-    try testing.expectEqual(Event.none, classify(kat_line, null, &kat_pubkey, null));
+    try testing.expectEqual(Event.none, event(kat_line, .{ .digest = &other_digest, .pubkey = &kat_pubkey }));
+    try testing.expectEqual(Event.none, event(kat_line, .{ .pubkey = &kat_pubkey }));
 }
 
-test "armed, deny and pubkey lines" {
-    try testing.expectEqual(Event.armed, classify("FG1 ARMED " ++ kat_digest_hex, &kat_digest, &kat_pubkey, null));
-    try testing.expectEqual(Event.denied, classify("FG1 DENY " ++ kat_digest_hex ++ " timeout", &kat_digest, &kat_pubkey, null));
-    var key: [32]u8 = undefined;
-    try testing.expectEqual(Event.pubkey, classify("FG1 PUBKEY " ++ kat_digest_hex, null, null, &key));
-    try testing.expectEqualSlices(u8, &kat_digest, &key);
+test "armed and deny lines" {
+    try testing.expectEqual(Event.armed, event("FG2 ARMED " ++ kat_digest_hex, signing));
+    try testing.expectEqual(Event.denied, event("FG2 DENY " ++ kat_digest_hex ++ " timeout", signing));
+    try testing.expectEqual(Event.denied, event("FG2 DENY " ++ kat_digest_hex, signing));
+}
+
+test "a public key counts only for the profile asked about" {
+    var key: [pubkey_len]u8 = undefined;
+    const line = "FG2 PUBKEY work " ++ kat_pubkey_hex;
+    try testing.expectEqual(Event.pubkey, classify(line, .{ .profile = "work" }, &key));
+    try testing.expectEqualSlices(u8, &kat_pubkey, &key);
+    try testing.expectEqual(Event.none, classify(line, .{ .profile = "personal" }, &key));
+    try testing.expectEqual(Event.none, classify(line, .{}, &key));
+    try testing.expectEqual(Event.none, classify(line, .{ .profile = "work" }, null));
 }
 
 test "malformed lines mean nothing" {
     for ([_][]const u8{
         "",
-        "FG1",
-        "FG1 SIG",
-        "FG2 ARMED " ++ kat_digest_hex,
-        "FG1 ARMED " ++ kat_digest_hex[0..62],
-        "FG1 ARMED " ++ kat_digest_hex ++ " extra",
-        "FG1 SIG " ++ kat_digest_hex,
-        "FG1 SIG " ++ kat_digest_hex ++ " abcd",
+        "FG2",
+        "FG2 SIG",
+        "FG1 ARMED " ++ kat_digest_hex,
+        "FG2 ARMED " ++ kat_digest_hex[0..62],
+        "FG2 ARMED " ++ kat_digest_hex ++ " extra",
+        "FG2 SIG " ++ kat_digest_hex,
+        "FG2 SIG " ++ kat_digest_hex ++ " abcd",
         kat_line ++ " extra",
-        "FG1 PUBKEY zz" ++ kat_digest_hex[2..],
-        "FG1 ERR unknown command",
+        "FG2 PUBKEY work zz" ++ kat_pubkey_hex[2..],
+        "FG2 PUBKEY work " ++ kat_pubkey_hex ++ " extra",
+        "FG2 PUBKEY " ++ kat_pubkey_hex,
+        "FG2 PROFILE work",
+        "FG2 ERR unknown command",
         "[INFO] some log line",
     }) |line| {
-        var key: [32]u8 = undefined;
-        try testing.expectEqual(Event.none, classify(line, &kat_digest, &kat_pubkey, &key));
+        try testing.expectEqual(Event.none, event(line, .{ .digest = &kat_digest, .pubkey = &kat_pubkey, .profile = "work" }));
     }
 }
 
 test "lines are reassembled from pieces and overlong ones dropped" {
     var l: Lines = .{};
-    var in: []const u8 = "FG1 AR";
+    var in: []const u8 = "FG2 AR";
     try testing.expectEqual(@as(?[]const u8, null), l.next(&in));
     in = "MED x\nnext\npart";
-    try testing.expectEqualStrings("FG1 ARMED x", l.next(&in).?);
+    try testing.expectEqualStrings("FG2 ARMED x", l.next(&in).?);
     try testing.expectEqualStrings("next", l.next(&in).?);
     try testing.expectEqual(@as(?[]const u8, null), l.next(&in));
 
@@ -272,19 +312,33 @@ test "lines are reassembled from pieces and overlong ones dropped" {
 
 test "fg_dongle_feed stops at the first event and keeps the rest" {
     fg_dongle_reset();
-    const stream = "noise\nFG1 ARMED " ++ kat_digest_hex ++ "\n" ++ kat_line ++ "\n";
+    const stream = "noise\nFG2 ARMED " ++ kat_digest_hex ++ "\n" ++ kat_line ++ "\nFG2 PUBKEY work " ++
+        kat_pubkey_hex ++ "\n";
     var bytes: c.struct_fg_str = .{ .ptr = stream.ptr, .len = stream.len };
-    try testing.expectEqual(@as(c_uint, c.FG_DONGLE_ARMED), fg_dongle_feed(&bytes, &kat_digest, &kat_pubkey, null));
-    try testing.expectEqual(kat_line.len + 1, bytes.len);
-    try testing.expectEqual(@as(c_uint, c.FG_DONGLE_APPROVED), fg_dongle_feed(&bytes, &kat_digest, &kat_pubkey, null));
-    try testing.expectEqual(@as(c_uint, c.FG_DONGLE_NONE), fg_dongle_feed(&bytes, &kat_digest, &kat_pubkey, null));
+    const expect: c.struct_fg_dongle_expect = .{
+        .digest = &kat_digest,
+        .pubkey = &kat_pubkey,
+        .profile = .{ .ptr = "work", .len = 4 },
+    };
+    var key: [pubkey_len]u8 = undefined;
+    try testing.expectEqual(@as(c_uint, c.FG_DONGLE_ARMED), fg_dongle_feed(&bytes, &expect, &key));
+    try testing.expectEqual(@as(c_uint, c.FG_DONGLE_APPROVED), fg_dongle_feed(&bytes, &expect, &key));
+    try testing.expectEqual(@as(c_uint, c.FG_DONGLE_PUBKEY), fg_dongle_feed(&bytes, &expect, &key));
+    try testing.expectEqualSlices(u8, &kat_pubkey, &key);
+    try testing.expectEqual(@as(c_uint, c.FG_DONGLE_NONE), fg_dongle_feed(&bytes, &expect, &key));
+    try testing.expectEqual(@as(usize, 0), bytes.len);
 }
 
-test "the sign command and the key file" {
-    var buf: [128]u8 = undefined;
-    const n = fg_dongle_sign_cmd(&kat_digest, &buf, buf.len);
-    try testing.expectEqualStrings("FG1 SIGN " ++ kat_digest_hex ++ "\n", buf[0..n]);
-    try testing.expectEqual(@as(usize, 0), fg_dongle_sign_cmd(&kat_digest, &buf, 20));
+test "commands and the key file" {
+    var buf: [c.FG_DONGLE_CMD_MAX]u8 = undefined;
+    const work: c.struct_fg_str = .{ .ptr = "work", .len = 4 };
+    var n = fg_dongle_sign_cmd(work, &kat_digest, &buf, buf.len);
+    try testing.expectEqualStrings("FG2 SIGN work " ++ kat_digest_hex ++ "\n", buf[0..n]);
+    try testing.expectEqual(@as(usize, 0), fg_dongle_sign_cmd(work, &kat_digest, &buf, 20));
+    n = fg_dongle_pubkey_cmd(work, &buf, buf.len);
+    try testing.expectEqualStrings("FG2 PUBKEY work\n", buf[0..n]);
+    n = fg_key_path(.{ .ptr = "/etc/fanguard", .len = 13 }, work, &buf, buf.len);
+    try testing.expectEqualStrings("/etc/fanguard/work.pub", buf[0..n]);
 
     try testing.expectEqualSlices(u8, &kat_digest, &parsePubkey(kat_digest_hex ++ "\n").?);
     try testing.expectEqual(@as(?[32]u8, null), parsePubkey(kat_digest_hex ++ "00\n"));
