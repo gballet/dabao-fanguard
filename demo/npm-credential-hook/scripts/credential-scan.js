@@ -350,13 +350,8 @@ async function mapLimit(items, limit, fn) {
 }
 
 function summarise(results) {
-  const summary = {
-    candidates: results.length,
-    hashed: 0,
-    blocked: 0,
-    tooLarge: 0,
-    other: 0,
-  };
+  const summary = emptySummary();
+  summary.candidates = results.length;
 
   for (const result of results) {
     if (result.status === 'hashed') summary.hashed += 1;
