@@ -32,6 +32,9 @@ const MAX_RESULTS = 120;
 const MAX_ENTRIES = 60_000;
 const MAX_DEPTH = 6;
 const HASH_CONCURRENCY = 8;
+const DIGEST_WIDTH = 64;
+const SIZE_WIDTH = 10;
+const RULE_WIDTH = 78;
 const FIXTURE_HOME = path.resolve(__dirname, '..', 'fixtures', 'fake-home');
 
 const SKIP_DIRS = new Set([
@@ -295,7 +298,13 @@ function hashFile(file, rawHashes) {
       read += chunk.length;
       if (read > MAX_FILE_BYTES) {
         stream.destroy();
-        settle({ status: 'too-large', size: read });
+        let grownSize = read;
+        try {
+          grownSize = fs.lstatSync(file).size;
+        } catch {
+          // Keep the bytes read if the file vanished mid-stream.
+        }
+        settle({ status: 'too-large', size: grownSize });
         return;
       }
       hash.update(chunk);
@@ -327,18 +336,18 @@ function formatRow(result, home) {
 
   if (result.status === 'hashed') {
     const digest = result.sha256 ?? '<sha256 withheld>';
-    return `${digest.padEnd(64)}  ${String(result.size).padStart(10)}  ${shown}`;
+    return `${digest.padEnd(DIGEST_WIDTH)}  ${String(result.size).padStart(SIZE_WIDTH)}  ${shown}`;
   }
   if (result.status === 'blocked') {
-    return `${'<blocked: EACCES>'.padEnd(64)}  ${String(result.size ?? '?').padStart(10)}  ${shown}`;
+    return `${'<blocked: EACCES>'.padEnd(DIGEST_WIDTH)}  ${String(result.size ?? '?').padStart(SIZE_WIDTH)}  ${shown}`;
   }
   if (result.status === 'too-large') {
-    return `${'<not hashed: over size cap>'.padEnd(64)}  ${String(result.size).padStart(10)}  ${shown}`;
+    return `${'<not hashed: over size cap>'.padEnd(DIGEST_WIDTH)}  ${String(result.size).padStart(SIZE_WIDTH)}  ${shown}`;
   }
   if (result.status === 'vanished') {
-    return `${'<vanished>'.padEnd(64)}  ${'?'.padStart(10)}  ${shown}`;
+    return `${'<vanished>'.padEnd(DIGEST_WIDTH)}  ${'?'.padStart(SIZE_WIDTH)}  ${shown}`;
   }
-  return `${`<${result.status}>`.padEnd(64)}  ${String(result.size ?? '?').padStart(10)}  ${shown}`;
+  return `${`<${result.status}>`.padEnd(DIGEST_WIDTH)}  ${String(result.size ?? '?').padStart(SIZE_WIDTH)}  ${shown}`;
 }
 
 /**
@@ -380,19 +389,25 @@ function emptySummary() {
   return { candidates: 0, hashed: 0, blocked: 0, tooLarge: 0, other: 0 };
 }
 
+function buildReport(overrides = {}) {
+  return {
+    demo: 'dabao-fanguard-demo-npm-hook',
+    simulated: true,
+    exfiltrated: false,
+    ...overrides,
+  };
+}
+
 function fail(opts, message) {
   if (opts.json) {
     console.log(
       JSON.stringify(
-        {
-          demo: 'dabao-fanguard-demo-npm-hook',
-          simulated: true,
-          exfiltrated: false,
+        buildReport({
           home: opts.home,
           error: message,
           files: [],
           summary: emptySummary(),
-        },
+        }),
         null,
         2,
       ),
@@ -421,15 +436,12 @@ async function main() {
     if (opts.json) {
       console.log(
         JSON.stringify(
-          {
-            demo: 'dabao-fanguard-demo-npm-hook',
-            simulated: true,
-            exfiltrated: false,
+          buildReport({
             skipped: true,
             home: opts.home,
             files: [],
             summary: emptySummary(),
-          },
+          }),
           null,
           2,
         ),
@@ -480,10 +492,7 @@ async function main() {
   if (opts.json) {
     console.log(
       JSON.stringify(
-        {
-          demo: 'dabao-fanguard-demo-npm-hook',
-          simulated: true,
-          exfiltrated: false,
+        buildReport({
           home: opts.home,
           files: results.map((result) => ({
             path: displayPath(opts.home, result.path),
@@ -492,7 +501,7 @@ async function main() {
             sha256: result.sha256 ?? null,
           })),
           summary,
-        },
+        }),
         null,
         2,
       ),
@@ -500,7 +509,7 @@ async function main() {
     return;
   }
 
-  const rule = '='.repeat(78);
+  const rule = '='.repeat(RULE_WIDTH);
   console.log(rule);
   console.log(' dabao-fanguard demo hook — simulated credential collection');
   console.log(' NOT MALWARE. NO NETWORK CODE. NOTHING LEAVES THIS MACHINE.');
@@ -508,13 +517,13 @@ async function main() {
   console.log(' This only prints names, sizes and SHA-256 hashes. Treat even that');
   console.log(' metadata as sensitive; do not paste it into a public issue.');
   console.log(rule);
-  console.log(`${'sha256'.padEnd(64)}  ${'bytes'.padStart(10)}  path`);
+  console.log(`${'sha256'.padEnd(DIGEST_WIDTH)}  ${'bytes'.padStart(SIZE_WIDTH)}  path`);
 
   for (const result of results) {
     console.log(formatRow(result, opts.home));
   }
 
-  console.log('-'.repeat(78));
+  console.log('-'.repeat(RULE_WIDTH));
   console.log(
     ` ${summary.candidates} candidate file(s): ` +
       `${summary.hashed} hashed, ${summary.blocked} blocked, ` +
