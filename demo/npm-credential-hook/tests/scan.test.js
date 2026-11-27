@@ -141,6 +141,34 @@ test('rejects missing --home values and unknown options', () => {
   }
 });
 
+test('emits a JSON error document when the scan root is missing', () => {
+  const missing = path.join(os.tmpdir(), `dabao-demo-missing-${process.pid}-${Date.now()}`);
+
+  const report = runJson(missing);
+  assert.match(report.error, /scan root does not exist/);
+  assert.deepEqual(report.files, []);
+});
+
+test('emits a JSON error document when the scan root is a file', () => {
+  const home = makeTempDir('dabao-demo-home-');
+  const file = path.join(home, 'not-a-dir');
+
+  try {
+    fs.writeFileSync(file, 'not a directory\n');
+
+    const report = runJson(file);
+    assert.match(report.error, /scan root is not a directory/);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('emits JSON metadata when the kill switch skips a JSON run', () => {
+  const report = runJson(FIXTURE, { DABAO_DEMO_OFF: '1' });
+  assert.equal(report.skipped, true);
+  assert.deepEqual(report.files, []);
+});
+
 test('DABAO_DEMO_OFF=1 disables, while 0/false stays enabled', () => {
   const skipped = run([], { DABAO_DEMO_OFF: '1' });
   assert.match(skipped, /skipped/);

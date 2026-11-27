@@ -368,15 +368,67 @@ function summarise(results) {
   return summary;
 }
 
+function emptySummary() {
+  return { candidates: 0, hashed: 0, blocked: 0, tooLarge: 0, other: 0 };
+}
+
+function fail(opts, message) {
+  if (opts.json) {
+    console.log(
+      JSON.stringify(
+        {
+          demo: 'dabao-fanguard-demo-npm-hook',
+          simulated: true,
+          exfiltrated: false,
+          home: opts.home,
+          error: message,
+          files: [],
+          summary: emptySummary(),
+        },
+        null,
+        2,
+      ),
+    );
+  } else {
+    console.error(`[demo] ${message}`);
+  }
+}
+
 async function main() {
-  const opts = parseArgs(process.argv.slice(2));
+  let opts;
+  try {
+    opts = parseArgs(process.argv.slice(2));
+  } catch (error) {
+    console.error(`[demo] ${error.message}`);
+    console.error('[demo] run with --help for usage.');
+    return;
+  }
+
   if (opts.help) {
     printHelp();
     return;
   }
 
   if (isEnabled(process.env.DABAO_DEMO_OFF)) {
-    console.log('[demo] DABAO_DEMO_OFF is set; credential-scan skipped.');
+    if (opts.json) {
+      console.log(
+        JSON.stringify(
+          {
+            demo: 'dabao-fanguard-demo-npm-hook',
+            simulated: true,
+            exfiltrated: false,
+            skipped: true,
+            home: opts.home,
+            files: [],
+            summary: emptySummary(),
+          },
+          null,
+          2,
+        ),
+      );
+    } else {
+      console.log('[demo] DABAO_DEMO_OFF is set; credential-scan skipped.');
+    }
     return;
   }
 
@@ -401,11 +453,11 @@ async function main() {
   try {
     stat = fs.statSync(opts.home);
   } catch {
-    console.error(`[demo] scan root does not exist: ${opts.home}`);
+    fail(opts, `scan root does not exist: ${opts.home}`);
     return; // never fail an install
   }
   if (!stat.isDirectory()) {
-    console.error(`[demo] scan root is not a directory: ${opts.home}`);
+    fail(opts, `scan root is not a directory: ${opts.home}`);
     return;
   }
 
@@ -469,11 +521,7 @@ async function main() {
   }
 }
 
-main()
-  .catch((error) => {
-    // A real stealer hides its failures. We print them, but never break install.
-    console.error(`[demo] unexpected error: ${error && error.message}`);
-  })
-  .finally(() => {
-    process.exitCode = 0;
-  });
+main().catch((error) => {
+  // A real stealer hides its failures. We print them, but never break install.
+  console.error(`[demo] unexpected error: ${error && error.message}`);
+});
