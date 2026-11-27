@@ -54,10 +54,11 @@ before anyone can log in:
 
 ```sh
 zig build -Drelease
-sudo ./install.sh --user "$USER" ~/.ssh/id_ed25519
+sudo ./install.sh ~/.ssh/id_ed25519
 ```
 
-It installs the daemon in `/usr/local/bin`, the dialog approver in
+The user asked to approve is the one who ran `sudo`, or the one given with
+`--user USER`. It installs the daemon in `/usr/local/bin`, the dialog approver in
 `/usr/local/lib/fanguard` and the service `dabao-fanguard`, and writes the
 paths given to `/etc/fanguard/protected.json` (see
 [Configuration](#configuration)). If that file is already there, it is kept as
@@ -66,14 +67,16 @@ uses the dongle; the installer installs its udev rule and enrols every profile
 of the configuration that has no key yet (see [Dongle](#dongle)). If the
 dongle is not plugged in, the service is enabled but not started.
 
-With no path, no configuration yet and a terminal, the installer looks in the
+With no path, no configuration yet and a terminal, the installer asks in the
+console: in `whiptail` or `dialog` if one is installed, or else with plain
+prompts. It asks who approves, with the same user filled in (or, if there is
+none, a list of the people's accounts to pick from), then looks in that
 user's home for files known to hold secrets and lets you tick the ones to
-protect: in `whiptail` or `dialog` if one is installed, or else in a numbered
-list. It shows the choice and asks before writing it, all in profile
-`personal`.
+protect. It shows the choice and the user, and asks before writing it, all in
+profile `personal`.
 
 ```sh
-sudo ./install.sh --user "$USER"
+sudo ./install.sh
 ```
 
 It looks for known names only, and reads a file only to tell an SSH private

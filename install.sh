@@ -3,16 +3,17 @@
 # anyone can log in. Build it first, as yourself:
 #
 #   zig build -Drelease
-#   sudo ./install.sh --user "$USER" ~/.ssh/id_ed25519
+#   sudo ./install.sh ~/.ssh/id_ed25519
 #
 # It installs the daemon in /usr/local/bin, the dialog approver in
 # /usr/local/lib/fanguard and the service in /etc/systemd/system. The paths
 # given are written to /etc/fanguard/protected.json, unless that file is
 # already there: then it is kept as it is, and no path may be given.
 #
-# With no path, no configuration yet and a terminal, it looks in the user's
-# home for files known to hold secrets (SSH and GnuPG private keys, tokens,
-# wallets) and lets you tick the ones to protect.
+# --user defaults to the user who ran sudo. With no path, no configuration
+# yet and a terminal, it asks who approves (that same default filled in),
+# looks in their home for files known to hold secrets (SSH and GnuPG private
+# keys, tokens, wallets) and lets you tick the ones to protect.
 #
 # With --dongle it also installs the dongle's udev rule, has the service use
 # /dev/fanguard-dongle, and enrols every profile of the configuration that
@@ -40,10 +41,11 @@ BUILT=${FANGUARD_BIN:-$SRC/zig-out/bin/$NAME}
 
 usage() {
 	cat <<EOF
-usage: sudo $0 --user USER [--dongle] [PATH...]
+usage: sudo $0 [--user USER] [--dongle] [PATH...]
        sudo $0 --uninstall
 
   --user USER   the user who is asked to approve, on their desktop
+                (default: the user who ran sudo)
   --dongle      approve with the fanguard dongle's button
   PATH          a file or folder to protect, written to $CONFIG
                 (only when that file does not exist yet); with none, the
@@ -213,8 +215,8 @@ pick_plain() { # LIST HOME OUT
 		want[NR]' "$list" | cut -f 2 >"$out"
 }
 
-# Asks whether to protect the files in CHOSEN.
-confirm() { # TOOL CHOSEN HOME
+# Asks whether to protect the files in CHOSEN, with approvals going to USER.
+confirm() { # TOOL CHOSEN HOME USER
 	tool=$1 chosen=$2 home=$3
 	n=$(wc -l <"$chosen" | tr -d ' ')
 	files=$(while IFS= read -r p; do printf '  %s\n' "$(short "$home" "$p")"; done <"$chosen")
@@ -223,7 +225,8 @@ confirm() { # TOOL CHOSEN HOME
 	else
 		head="Protect these $n files:" q="Write them"
 	fi
-	q="$q to $CONFIG and install fanguard?"
+	q="Approvals go to $4.
+$q to $CONFIG and install fanguard?"
 	if [ "$tool" = plain ]; then
 		printf '\n%s\n%s\n%s [Y/n] ' "$head" "$files" "$q"
 		read -r ans || die "no answer: nothing installed"
@@ -232,7 +235,7 @@ confirm() { # TOOL CHOSEN HOME
 		*) die "nothing installed" ;;
 		esac
 	else
-		h=$((n + 10))
+		h=$((n + 11))
 		[ "$h" -le 22 ] || h=22
 		"$tool" --title "fanguard: files to protect" --yesno "$head
 $files
@@ -241,19 +244,107 @@ $q" "$h" 76 || die "nothing installed"
 	fi
 }
 
-# Finds secrets in USER's home and lets the user choose; leaves the chosen
-# files in $work/chosen, one a line.
-choose() { # USER
-	home=$(getent passwd "$1" 2>/dev/null | cut -d: -f6) || home=
-	[ -n "$home" ] || home=$(awk -F: -v u="$1" '$1 == u { print $6 }' /etc/passwd)
-	if [ -z "$home" ] || [ ! -d "$home" ]; then
-		die "$1 has no home folder to look in; give the files or folders to protect"
+# ------------------------------------------------------ who approves
+
+# Prints why NAME cannot be the approving user, or nothing if it can. The
+# name ends up on the service's command line: keep it to what useradd itself
+# allows by default, so it cannot carry anything else.
+user_problem() { # NAME
+	case "$1" in
+	'') echo "give a user name" ;;
+	-* | *[!a-z0-9_.-]*) echo "not a user name fanguard can use: $1" ;;
+	*[!0-9]*) id "$1" >/dev/null 2>&1 || echo "no such user: $1" ;;
+	*) echo "a user name, not a number: $1" ;;
+	esac
+}
+
+# The user who ran sudo, if fanguard can use that name and it is not root.
+sudo_user() {
+	u=${SUDO_USER:-}
+	if [ -n "$u" ] && [ "$u" != root ] && [ -z "$(user_problem "$u")" ]; then
+		printf '%s' "$u"
 	fi
+}
+
+# Prints "NAME<TAB>HOME" for each account that looks like a person's: uid
+# 1000 or more, a login shell and a home folder.
+accounts() {
+	{ getent passwd 2>/dev/null || cat /etc/passwd; } |
+		awk -F: '$3 >= 1000 && $3 < 65534 && $7 !~ /(nologin|false)$/ { print $1 "\t" $6 }' |
+		while IFS="$TAB" read -r name dir; do
+			if [ -d "$dir" ] && [ -z "$(user_problem "$name")" ]; then
+				printf '%s\t%s\n' "$name" "$dir"
+			fi
+		done
+}
+
+# Asks which user approves, offering DEFAULT; sets user.
+ask_user() { # TOOL DEFAULT
+	tool=$1 default=$2
+	q="Who approves? fanguard asks this user before a protected file is opened, and looks for secrets in their home."
+	accounts >"$work/accounts"
+	while :; do
+		if [ "$tool" = plain ]; then
+			echo "$q"
+			if [ -n "$default" ]; then
+				printf 'User [%s]: ' "$default"
+			else
+				n=0
+				while IFS="$TAB" read -r name dir; do
+					n=$((n + 1))
+					printf '  %2d %-16s %s\n' "$n" "$name" "$dir"
+				done <"$work/accounts"
+				printf 'Number or user name: '
+			fi
+			read -r ans || die "no answer: nothing installed"
+			if [ -z "$ans" ]; then
+				ans=$default
+			elif [ -z "$default" ]; then
+				case "$ans" in
+				*[!0-9]*) ;;
+				*)
+					name=$(sed -n "${ans}p" "$work/accounts" | cut -f 1)
+					[ -z "$name" ] || ans=$name
+					;;
+				esac
+			fi
+		else
+			if [ -z "$default" ] && [ -s "$work/accounts" ]; then
+				set --
+				while IFS="$TAB" read -r name dir; do
+					set -- "$@" "$name" "$dir"
+				done <"$work/accounts"
+				n=$(($# / 2))
+				[ "$n" -le 10 ] || n=10
+				"$tool" --title "fanguard: who approves" --menu "$q" $((n + 10)) 70 $((n + 1)) \
+					"$@" "(other)" "type a user name" 2>"$work/ans" || die "cancelled: nothing installed"
+				ans=$(cat "$work/ans")
+			else
+				ans='(other)'
+			fi
+			if [ "$ans" = "(other)" ]; then
+				"$tool" --title "fanguard: who approves" --inputbox "$q" 10 70 "$default" \
+					2>"$work/ans" || die "cancelled: nothing installed"
+				ans=$(cat "$work/ans")
+			fi
+		fi
+		problem=$(user_problem "$ans")
+		[ -n "$problem" ] || break
+		if [ "$tool" = plain ]; then
+			echo "$problem"
+		else
+			"$tool" --title "fanguard: who approves" --msgbox "$problem" 8 70 || true
+		fi
+	done
+	user=$ans
+}
+
+# Asks who approves, finds secrets in their home and lets the user choose;
+# sets user, and leaves the chosen files in $work/chosen, one a line.
+interact() { # DEFAULT-USER
 	work=$(mktemp -d)
 	trap 'rm -rf "$work"' EXIT
 	trap 'exit 1' HUP INT TERM
-	scan "$home" >"$work/list"
-	[ -s "$work/list" ] || die "found no known secret files in $home; give the files or folders to protect, e.g. sudo $0 --user $1 $home/.ssh/id_ed25519"
 	tool=plain
 	if [ -t 1 ] && [ "${TERM:-dumb}" != dumb ]; then
 		if command -v whiptail >/dev/null 2>&1; then
@@ -262,13 +353,21 @@ choose() { # USER
 			tool=dialog
 		fi
 	fi
+	ask_user "$tool" "$1"
+	home=$(getent passwd "$user" 2>/dev/null | cut -d: -f6) || home=
+	[ -n "$home" ] || home=$(awk -F: -v u="$user" '$1 == u { print $6 }' /etc/passwd)
+	if [ -z "$home" ] || [ ! -d "$home" ]; then
+		die "$user has no home folder to look in; give the files or folders to protect"
+	fi
+	scan "$home" >"$work/list"
+	[ -s "$work/list" ] || die "found no known secret files in $home; give the files or folders to protect, e.g. sudo $0 --user $user $home/.ssh/id_ed25519"
 	if [ "$tool" = plain ]; then
 		pick_plain "$work/list" "$home" "$work/chosen"
 	else
 		pick_dialog "$tool" "$work/list" "$home" "$work/chosen"
 	fi
 	[ -s "$work/chosen" ] || die "nothing chosen: nothing installed"
-	confirm "$tool" "$work/chosen" "$home"
+	confirm "$tool" "$work/chosen" "$home" "$user"
 }
 
 user='' dongle=false uninstall=false
@@ -307,13 +406,18 @@ fi
 
 # ----------------------------------------------------- check, then install
 
-[ -n "$user" ] || { usage >&2; exit 2; }
-# The name ends up on the service's command line: keep it to what useradd
-# itself allows by default, so it cannot carry anything else.
-case "$user" in
-'' | -* | *[!a-z0-9_.-]*) die "not a user name fanguard can use: $user" ;;
-esac
-id "$user" >/dev/null 2>&1 || die "no such user: $user"
+# With no path, no configuration yet and a terminal, the console UI asks for
+# the user and the files. Otherwise the user is --user, or whoever ran sudo.
+ui=false
+if [ ! -e "$CONFIG" ] && [ $# -eq 0 ] && [ -t 0 ]; then
+	ui=true
+fi
+if ! $ui; then
+	[ -n "$user" ] || user=$(sudo_user)
+	[ -n "$user" ] || { usage >&2; exit 2; }
+	problem=$(user_problem "$user")
+	[ -z "$problem" ] || die "$problem"
+fi
 
 [ -x "$BUILT" ] || die "$BUILT not found: build it first, as yourself (not root): zig build -Drelease"
 
@@ -321,8 +425,8 @@ if [ -e "$CONFIG" ]; then
 	[ $# -eq 0 ] || die "$CONFIG already exists: add the paths to it by hand, then run this again without PATH"
 else
 	if [ $# -eq 0 ]; then
-		[ -t 0 ] || die "give the files or folders to protect, e.g. sudo $0 --user $user /home/$user/.ssh/id_ed25519"
-		choose "$user"
+		$ui || die "give the files or folders to protect, e.g. sudo $0 --user $user /home/$user/.ssh/id_ed25519"
+		interact "${user:-$(sudo_user)}"
 		while IFS= read -r p; do
 			set -- "$@" "$p"
 		done <"$work/chosen"
