@@ -4,6 +4,8 @@ This directory is a **defensive demonstration**, not a package or a product.
 It is intentionally not publishable (`"private": true`) and contains no
 network code. The bundled fake home is the default; scanning the real `$HOME`
 requires explicit opt-in (`--home "$HOME"` or `DABAO_DEMO_ALLOW_REAL_HOME=1`).
+For a non-fixture root, SHA-256 output is withheld unless
+`DABAO_DEMO_RAW_HASH=1`.
 
 ## Reporting
 

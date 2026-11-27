@@ -23,6 +23,7 @@ const cleanEnv = { ...process.env };
 delete cleanEnv.DABAO_DEMO_OFF;
 delete cleanEnv.DABAO_DEMO_HOME;
 delete cleanEnv.DABAO_DEMO_ALLOW_REAL_HOME;
+delete cleanEnv.DABAO_DEMO_RAW_HASH;
 
 function run(args, env = {}) {
   return execFileSync(process.execPath, [SCRIPT, ...args], {
@@ -191,6 +192,25 @@ test('reports EACCES as blocked instead of failing the install', () => {
     assert.equal(report.summary.blocked, 1);
   } finally {
     fs.chmodSync(file, 0o600);
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('withholds SHA-256 outside the fixture unless explicitly requested', () => {
+  const home = makeTempDir('dabao-demo-home-');
+  const file = path.join(home, '.npmrc');
+
+  try {
+    fs.writeFileSync(file, 'token=demo_placeholder_not_a_real_token\n');
+
+    const withheld = runJson(home);
+    assert.equal(withheld.files.length, 1);
+    assert.equal(withheld.files[0].status, 'hashed');
+    assert.equal(withheld.files[0].sha256, null);
+
+    const raw = runJson(home, { DABAO_DEMO_RAW_HASH: '1' });
+    assert.equal(raw.files[0].sha256, sha256(file));
+  } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }
 });

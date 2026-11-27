@@ -160,6 +160,7 @@ Environment:
   DABAO_DEMO_OFF=1                skip the scan (0/false keeps it enabled)
   DABAO_DEMO_HOME=DIR             scan a synthetic home
   DABAO_DEMO_ALLOW_REAL_HOME=1    allow scanning the real $HOME
+  DABAO_DEMO_RAW_HASH=1           print SHA-256 for a non-fixture scan root
 `);
 }
 
@@ -235,7 +236,7 @@ function collectCandidates(home) {
   return found.slice(0, MAX_RESULTS);
 }
 
-function hashFile(file) {
+function hashFile(file, rawHashes) {
   return new Promise((resolve) => {
     let size;
     try {
@@ -256,10 +257,19 @@ function hashFile(file) {
       return;
     }
 
-    const hash = crypto.createHash('sha256');
+    const hash = rawHashes ? crypto.createHash('sha256') : null;
     const stream = fs.createReadStream(file);
+    let read = 0;
 
-    stream.on('data', (chunk) => hash.update(chunk));
+    stream.on('data', (chunk) => {
+      read += chunk.length;
+      if (read > MAX_FILE_BYTES) {
+        stream.destroy();
+        resolve({ status: 'too-large', size: read });
+        return;
+      }
+      if (hash) hash.update(chunk);
+    });
     stream.on('error', (error) => {
       const code = error && error.code;
       if (code === 'EACCES' || code === 'EPERM') {
@@ -271,7 +281,7 @@ function hashFile(file) {
       }
     });
     stream.on('end', () => {
-      resolve({ status: 'hashed', size, sha256: hash.digest('hex') });
+      resolve({ status: 'hashed', size, sha256: hash ? hash.digest('hex') : null });
     });
   });
 }
@@ -285,7 +295,8 @@ function formatRow(result, home) {
   const shown = displayPath(home, result.path);
 
   if (result.status === 'hashed') {
-    return `${result.sha256}  ${String(result.size).padStart(10)}  ${shown}`;
+    const digest = result.sha256 ?? '<sha256 withheld>';
+    return `${digest.padEnd(64)}  ${String(result.size).padStart(10)}  ${shown}`;
   }
   if (result.status === 'blocked') {
     return `${'<blocked: EACCES>'.padEnd(64)}  ${String(result.size ?? '?').padStart(10)}  ${shown}`;
@@ -358,6 +369,16 @@ async function main() {
     );
   }
 
+  const fixtureScan = opts.home === FIXTURE_HOME;
+  const rawHashes = fixtureScan || isEnabled(process.env.DABAO_DEMO_RAW_HASH);
+
+  if (!fixtureScan && !rawHashes) {
+    console.error(
+      '[demo] scan root is not the bundled fixture; SHA-256 output withheld. ' +
+        'Set DABAO_DEMO_RAW_HASH=1 to print it.',
+    );
+  }
+
   let stat;
   try {
     stat = fs.statSync(opts.home);
@@ -373,7 +394,7 @@ async function main() {
   const candidates = collectCandidates(opts.home);
   const results = await mapLimit(candidates, HASH_CONCURRENCY, async (file) => ({
     path: file,
-    ...(await hashFile(file)),
+    ...(await hashFile(file, rawHashes)),
   }));
 
   const summary = summarise(results);

@@ -97,8 +97,11 @@ different mechanism and is not simulated here.
    `DABAO_DEMO_ALLOW_REAL_HOME=1`.
 3. Selects credential-shaped names (`.env`, `*token*`, `*secret*`, `*.pem`,
    `*.key`, `id_ed25519`, wallet keystore files, …).
-4. Hashes each match with SHA-256, streaming, with a 2 MiB cap. It never
-   prints file contents and never buffers them beyond the hash.
+4. Hashes each match with SHA-256, streaming, with a 2 MiB cap enforced while
+   reading (not just from the initial size). It never prints file contents and
+   never buffers them beyond the hash. The digest is printed for the bundled
+   fixture; for any other scan root it is withheld unless
+   `DABAO_DEMO_RAW_HASH=1`.
 5. Prints `sha256`, size and path. If a read is refused with `EACCES`, it
    prints `<blocked: EACCES>` and keeps going — that is the defence working.
 
@@ -131,7 +134,8 @@ DABAO_DEMO_ALLOW_REAL_HOME=1 npm install
 ```
 
 For every watched file the daemon raises a request. Approve one and the row is
-hashed; deny it (or let the dongle timeout) and the row becomes:
+read (its SHA-256 stays withheld for a real home); deny it (or let the dongle
+timeout) and the row becomes:
 
 ```
 <blocked: EACCES>                                                    100  ~/.ssh/id_ed25519
@@ -166,8 +170,9 @@ is the attack surface the gate removes.
 
 - Run this only on machines you own or are authorised to test.
 - The output is sensitive even without contents: file names reveal what exists,
-  and a SHA-256 of a low-entropy token is an offline-guessing oracle. Do not
-  publish reports.
+  and a SHA-256 of a low-entropy token is an offline-guessing oracle. For any
+  root other than the bundled fixture the digest is withheld by default;
+  `DABAO_DEMO_RAW_HASH=1` restores it, so do not publish those reports.
 - `"private": true` prevents accidental `npm publish`.
 - The bundled fake home is the default. Scanning the real `$HOME` is opt-in:
   `--home "$HOME"` or `DABAO_DEMO_ALLOW_REAL_HOME=1`.
