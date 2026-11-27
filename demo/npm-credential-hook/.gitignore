@@ -1,0 +1,10 @@
+node_modules/
+/.npmrc
+/.env
+/.env.*
+npm-debug.log*
+*.log
+*.tgz
+/report*.txt
+/report*.json
+.DS_Store

@@ -1,0 +1,23 @@
+{
+  "name": "dabao-fanguard-demo-npm-hook",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Defensive demo: a DPRK-style npm install hook that fingerprints credential files. Prints names and SHA-256 only; never exfiltrates.",
+  "license": "MIT",
+  "type": "commonjs",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "prepare": "node scripts/credential-scan.js --home fixtures/fake-home",
+    "demo": "node scripts/credential-scan.js --home fixtures/fake-home",
+    "test": "node --test"
+  },
+  "keywords": [
+    "security-demo",
+    "supply-chain",
+    "npm",
+    "credential-theft",
+    "dabao-fanguard"
+  ]
+}
