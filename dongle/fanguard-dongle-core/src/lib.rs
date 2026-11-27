@@ -241,6 +241,11 @@ pub fn parse_hex<const N: usize>(hex: &str) -> Option<[u8; N]> {
     Some(out)
 }
 
+/// The screen: the I2C interface screen code writes to, and a model of the
+/// display controller for the simulator and tests.
+pub mod display;
+pub mod ssd1306_model;
+
 #[cfg(test)]
 mod tests {
     use ed25519_compact::{PublicKey, Signature};

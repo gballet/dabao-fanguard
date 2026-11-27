@@ -1,7 +1,7 @@
 //! The dongle without the board: runs the same protocol, button and signing
 //! code as the firmware, for testing the daemon.
 //!
-//!   fanguard-dongle-sim SEED_FILE BUTTON_FILE
+//!   fanguard-dongle-sim SEED_FILE BUTTON_FILE [SCREEN_FILE]
 //!
 //! The protocol runs on stdin/stdout; put it behind a terminal with, e.g.,
 //!   socat PTY,link=/run/fanguard-sim,raw,echo=0 EXEC:"fanguard-dongle-sim seed button"
@@ -9,11 +9,21 @@
 //! hex digits; it is created from /dev/urandom if missing. BUTTON_FILE stands
 //! in for the button pin: the button is down while the file starts with '1'
 //! (`echo 1 > button`).
+//!
+//! SCREEN_FILE (or, without it, $FANGUARD_DONGLE_SCREEN) receives what the
+//! display shows, after every I2C write that changes it: as text, or as a PBM
+//! image if the name ends in .pbm. Watch it with `watch -n 0.2 cat screen`.
+//! The display is a model of its SSD1306 controller (see
+//! fanguard_dongle_core::ssd1306_model); messages about the commands it gets
+//! go to stderr.
 
 use std::io::{Read, Write};
+use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use fanguard_dongle_core::display::{I2cWrite, SCREEN_HEIGHT};
+use fanguard_dongle_core::ssd1306_model::{Nack, Ssd1306};
 use fanguard_dongle_core::{parse_hex, push_hex, Dongle, PROFILES};
 
 const SAMPLE: Duration = Duration::from_millis(10);
@@ -48,13 +58,67 @@ fn button_down(path: &str) -> bool {
     matches!(std::fs::File::open(path).and_then(|mut f| f.read(&mut first)), Ok(1) if first[0] == b'1')
 }
 
+/// The display, as screen code sees I2C bus 0 on the board: a model of its
+/// controller, drawn to a file after every write that changes the picture.
+struct SimScreen {
+    panel: Ssd1306,
+    path: Option<PathBuf>,
+    shown: String,
+}
+
+impl SimScreen {
+    fn new(path: Option<PathBuf>) -> std::io::Result<Self> {
+        let mut screen = SimScreen { panel: Ssd1306::new(SCREEN_HEIGHT), path, shown: String::new() };
+        screen.draw()?;
+        Ok(screen)
+    }
+
+    fn draw(&mut self) -> std::io::Result<()> {
+        for msg in self.panel.take_log() {
+            eprintln!("fanguard-dongle-sim: screen: {msg}");
+        }
+        let Some(path) = &self.path else { return Ok(()) };
+        let picture = match path.extension() {
+            Some(ext) if ext == "pbm" => self.panel.render_pbm(),
+            _ => self.panel.render_text(),
+        };
+        if picture != self.shown {
+            // written aside and renamed, so a reader never sees half a picture
+            let mut tmp = path.clone().into_os_string();
+            tmp.push(".new");
+            std::fs::write(&tmp, &picture)?;
+            std::fs::rename(&tmp, path)?;
+            self.shown = picture;
+        }
+        Ok(())
+    }
+}
+
+impl I2cWrite for SimScreen {
+    type Error = Nack;
+
+    fn write(&mut self, addr: u8, bytes: &[u8]) -> Result<(), Nack> {
+        let result = self.panel.write(addr, bytes);
+        if let Err(e) = self.draw() {
+            eprintln!("fanguard-dongle-sim: screen: {e}");
+        }
+        result
+    }
+}
+
 fn main() -> std::io::Result<()> {
     let args: Vec<String> = std::env::args().collect();
-    let [_, seed_file, button_file] = args.as_slice() else {
-        eprintln!("usage: fanguard-dongle-sim SEED_FILE BUTTON_FILE");
-        std::process::exit(2);
+    let (seed_file, button_file, screen_file) = match args.as_slice() {
+        [_, seed, button] => (seed, button, std::env::var_os("FANGUARD_DONGLE_SCREEN").filter(|f| !f.is_empty())),
+        [_, seed, button, screen] => (seed, button, Some(screen.into())),
+        _ => {
+            eprintln!("usage: fanguard-dongle-sim SEED_FILE BUTTON_FILE [SCREEN_FILE]");
+            std::process::exit(2);
+        }
     };
     let mut dongle = Dongle::new(load_seeds(seed_file)?);
+    // The screen code (#22) draws on this through I2cWrite.
+    let _screen = SimScreen::new(screen_file.map(PathBuf::from))?;
 
     // stdin is read on its own thread, so the button can be sampled meanwhile.
     let (tx, rx) = mpsc::channel::<Vec<u8>>();
