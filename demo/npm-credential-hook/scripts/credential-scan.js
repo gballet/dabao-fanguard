@@ -111,7 +111,7 @@ function isEnabled(value) {
 }
 
 function parseArgs(argv) {
-  const opts = { home: null, homeSource: null, json: false, help: false };
+  const opts = { home: null, json: false, help: false };
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -123,14 +123,12 @@ function parseArgs(argv) {
         throw new Error('--home requires a directory path');
       }
       opts.home = value;
-      opts.homeSource = '--home';
     } else if (arg.startsWith('--home=')) {
       const value = arg.slice('--home='.length);
       if (!value || value.startsWith('--')) {
         throw new Error('--home requires a directory path');
       }
       opts.home = value;
-      opts.homeSource = '--home';
     } else {
       throw new Error(`unknown argument: ${arg}`);
     }
@@ -139,13 +137,10 @@ function parseArgs(argv) {
   if (opts.home === null) {
     if (process.env.DABAO_DEMO_HOME) {
       opts.home = process.env.DABAO_DEMO_HOME;
-      opts.homeSource = 'DABAO_DEMO_HOME';
     } else if (isEnabled(process.env.DABAO_DEMO_ALLOW_REAL_HOME)) {
       opts.home = os.homedir();
-      opts.homeSource = 'real-home opt-in';
     } else {
       opts.home = FIXTURE_HOME;
-      opts.homeSource = 'bundled fixture';
     }
   }
 
@@ -187,10 +182,24 @@ function collectCandidates(home) {
   const found = [];
   const queued = new Set();
 
+  let realHome;
+  try {
+    realHome = fs.realpathSync(home);
+  } catch {
+    realHome = null;
+  }
+
   for (const relative of [...KNOWN_RELATIVE].sort()) {
     if (found.length >= MAX_RESULTS) break;
     const fullPath = path.join(home, ...relative.split('/'));
+
     try {
+      if (realHome) {
+        const realParent = fs.realpathSync(path.dirname(fullPath));
+        const inside = realParent === realHome || realParent.startsWith(`${realHome}${path.sep}`);
+        if (!inside) continue;
+      }
+
       if (fs.lstatSync(fullPath).isFile()) {
         found.push(fullPath);
         queued.add(fullPath);
@@ -452,15 +461,15 @@ async function main() {
     return;
   }
 
-  if (opts.homeSource === 'bundled fixture') {
+  const fixtureScan = opts.home === FIXTURE_HOME;
+  const rawHashes = fixtureScan || isEnabled(process.env.DABAO_DEMO_RAW_HASH);
+
+  if (fixtureScan) {
     console.error(
       '[demo] scanning the bundled fake home; ' +
         'set DABAO_DEMO_ALLOW_REAL_HOME=1 or --home DIR to scan a real home.',
     );
   }
-
-  const fixtureScan = opts.home === FIXTURE_HOME;
-  const rawHashes = fixtureScan || isEnabled(process.env.DABAO_DEMO_RAW_HASH);
 
   if (!fixtureScan && !rawHashes) {
     console.error(

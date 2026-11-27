@@ -205,6 +205,27 @@ test('does not follow symlinks out of the scan root', () => {
   }
 });
 
+test('does not follow a symlinked credential directory outside the root', () => {
+  const home = makeTempDir('dabao-demo-home-');
+  const outside = makeTempDir('dabao-demo-outside-');
+
+  try {
+    const outsideAws = path.join(outside, '.aws');
+    fs.mkdirSync(outsideAws);
+    fs.writeFileSync(
+      path.join(outsideAws, 'credentials'),
+      'DEMO_ONLY_NOT_A_REAL_KEY\n',
+    );
+    fs.symlinkSync(outsideAws, path.join(home, '.aws'), 'dir');
+
+    const report = runJson(home);
+    assert.equal(report.files.length, 0);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(outside, { recursive: true, force: true });
+  }
+});
+
 test('reports EACCES as blocked instead of failing the install', () => {
   if (typeof process.getuid === 'function' && process.getuid() === 0) {
     return; // root ignores file modes
