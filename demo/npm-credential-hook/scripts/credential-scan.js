@@ -43,18 +43,23 @@ const SKIP_DIRS = new Set([
   '.npm',
   '.nvm',
   '.rustup',
-  'library', // macOS: huge, and not where repo-local credentials live
-  'applications',
-  'movies',
-  'music',
-  'pictures',
-  'photos library.photoslibrary',
-  'trash',
   '.trash',
-  'virtual machines.localized',
   '.zig-cache',
   'zig-cache',
   'zig-out',
+  // These are huge on macOS but can be legitimate project names on Linux.
+  ...(process.platform === 'darwin'
+    ? [
+        'library',
+        'applications',
+        'movies',
+        'music',
+        'pictures',
+        'photos library.photoslibrary',
+        'trash',
+        'virtual machines.localized',
+      ]
+    : []),
 ]);
 
 // Relative to $HOME. These are the locations real npm/CI stealers check first.
@@ -180,6 +185,7 @@ function collectCandidates(home) {
   const queued = new Set();
 
   for (const relative of [...KNOWN_RELATIVE].sort()) {
+    if (found.length >= MAX_RESULTS) break;
     const fullPath = path.join(home, ...relative.split('/'));
     try {
       if (fs.lstatSync(fullPath).isFile()) {
@@ -247,22 +253,29 @@ function collectCandidates(home) {
 
 function hashFile(file, rawHashes) {
   return new Promise((resolve) => {
+    let settled = false;
+    const settle = (value) => {
+      if (settled) return;
+      settled = true;
+      resolve(value);
+    };
+
     let size;
     try {
       const stat = fs.lstatSync(file);
       if (!stat.isFile()) {
-        resolve({ status: 'skipped' });
+        settle({ status: 'skipped' });
         return;
       }
       size = stat.size;
     } catch (error) {
       const code = error && error.code;
-      resolve({ status: code === 'ENOENT' ? 'vanished' : 'unreadable', size: null });
+      settle({ status: code === 'ENOENT' ? 'vanished' : 'unreadable', size: null });
       return;
     }
 
     if (size > MAX_FILE_BYTES) {
-      resolve({ status: 'too-large', size });
+      settle({ status: 'too-large', size });
       return;
     }
 
@@ -275,14 +288,14 @@ function hashFile(file, rawHashes) {
         // Withholding the digest: one chunk is enough to prove the read
         // succeeded (or to surface EACCES), so do not drain the whole file.
         stream.destroy();
-        resolve({ status: 'hashed', size, sha256: null });
+        settle({ status: 'hashed', size, sha256: null });
         return;
       }
 
       read += chunk.length;
       if (read > MAX_FILE_BYTES) {
         stream.destroy();
-        resolve({ status: 'too-large', size });
+        settle({ status: 'too-large', size: read });
         return;
       }
       hash.update(chunk);
@@ -290,15 +303,15 @@ function hashFile(file, rawHashes) {
     stream.on('error', (error) => {
       const code = error && error.code;
       if (code === 'EACCES' || code === 'EPERM') {
-        resolve({ status: 'blocked', size });
+        settle({ status: 'blocked', size });
       } else if (code === 'ENOENT') {
-        resolve({ status: 'vanished', size: null });
+        settle({ status: 'vanished', size: null });
       } else {
-        resolve({ status: 'unreadable', size });
+        settle({ status: 'unreadable', size });
       }
     });
     stream.on('end', () => {
-      resolve({ status: 'hashed', size, sha256: hash ? hash.digest('hex') : null });
+      settle({ status: 'hashed', size, sha256: hash ? hash.digest('hex') : null });
     });
   });
 }
