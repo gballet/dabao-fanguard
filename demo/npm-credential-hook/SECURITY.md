@@ -2,7 +2,8 @@
 
 This directory is a **defensive demonstration**, not a package or a product.
 It is intentionally not publishable (`"private": true`) and contains no
-network code.
+network code. The bundled fake home is the default; scanning the real `$HOME`
+requires explicit opt-in (`--home "$HOME"` or `DABAO_DEMO_ALLOW_REAL_HOME=1`).
 
 ## Reporting
 

@@ -2,10 +2,11 @@
 
 > [!WARNING]
 > This is a **demonstration of attacker tradecraft**, not a useful package.
-> Running `npm install` in this repository executes the hook against your
-> **real home directory**. For the safe demo, point it at the fake home as
-> shown below. The hook only prints names, sizes and SHA-256 hashes; it has no
-> network code and never exfiltrates anything.
+> Running `npm install` here executes the hook, but it scans the bundled
+> **fake home** by default. The real `$HOME` is only used when you explicitly
+> ask for it with `DABAO_DEMO_ALLOW_REAL_HOME=1` or `--home "$HOME"`. The hook
+> only prints names, sizes and SHA-256 hashes; it has no network code and
+> never exfiltrates anything.
 
 This directory is the attacker-side companion to `dabao-fanguard` (the rest
 of this repository). It reproduces the credential-collection stage of a
@@ -32,11 +33,13 @@ Nothing here is novel; the value is a small, auditable target for testing
 git clone https://github.com/gballet/dabao-fanguard.git
 cd dabao-fanguard/demo/npm-credential-hook
 
-DABAO_DEMO_HOME="$PWD/fixtures/fake-home" npm install
+npm install
 ```
 
-`npm install` runs the `prepare` script. Expected output (paths) and hashes
-differ from run to run only if the fixture changes:
+`npm install` runs the `prepare` script against `fixtures/fake-home` by
+default; setting `DABAO_DEMO_HOME` is optional and only makes that explicit.
+Expected output (paths) and hashes differ from run to run only if the fixture
+changes:
 
 ```
 ==============================================================================
@@ -87,9 +90,11 @@ different mechanism and is not simulated here.
    `~/.npmrc`, `~/.netrc`, `~/.config/gh/hosts.yml`, `~/.kube/config`,
    `~/.docker/config.json`, cloud CLI tokens, wallet keystores), so a large
    unrelated subtree cannot crowd them out of the entry budget.
-2. Then walks the rest of `$HOME` (or `$DABAO_DEMO_HOME`) breadth-first, at
-   most 6 directories deep and 60,000 entries, skipping `node_modules`,
-   `.git`, caches, `Library`, `Applications` and other noise.
+2. Then walks the rest of the scan root breadth-first, at most 6 directories
+   deep and 60,000 entries, skipping `node_modules`, `.git`, caches,
+   `Library`, `Applications` and other noise. The scan root is the bundled
+   fixture by default; the real `$HOME` needs an explicit `--home "$HOME"` or
+   `DABAO_DEMO_ALLOW_REAL_HOME=1`.
 3. Selects credential-shaped names (`.env`, `*token*`, `*secret*`, `*.pem`,
    `*.key`, `id_ed25519`, wallet keystore files, …).
 4. Hashes each match with SHA-256, streaming, with a 2 MiB cap. It never
@@ -103,8 +108,10 @@ It deliberately does **not**:
 - read browser cookie databases, keychains, or anything outside `$HOME`;
 - follow symlinks (so it cannot be tricked onto another volume);
 - write files, modify files, spawn children, persist, or daemonise;
-- fall back to the real `$HOME` when `--home` is missing its value: that is
-  an error, not a silent default;
+- scan the real `$HOME` unless explicitly asked (`--home "$HOME"` or
+  `DABAO_DEMO_ALLOW_REAL_HOME=1`);
+- silently ignore unknown options or fall back to the real `$HOME` on a typo:
+  those are errors;
 - fail the install: the exit code is always `0`.
 
 The test suite asserts the no-network and no-content-leak properties.
@@ -118,9 +125,9 @@ On a Linux host with `dabao-fanguard` built (see the
 # terminal 1 — from the repository root, gate the files a stealer wants
 sudo zig-out/bin/dabao-fanguard --user "$USER" ~/.ssh ~/.aws ~/.npmrc ~/.config/gh
 
-# terminal 2 — run the “attack”
+# terminal 2 — run the “attack” against the real home
 cd demo/npm-credential-hook
-npm install
+DABAO_DEMO_ALLOW_REAL_HOME=1 npm install
 ```
 
 For every watched file the daemon raises a request. Approve one and the row is
@@ -134,9 +141,9 @@ The hook does not retry, so one denial is enough to keep that file out of the
 "stolen" set. With `--dongle`, each allowed file needs a physical press; the
 dialog can only deny.
 
-The demo also makes a good before/after: run `npm install` once without the
-daemon and once with it, and diff the two reports. That difference is the
-attack surface the gate removes.
+The demo also makes a good before/after: run the opt-in `npm install` once
+without the daemon and once with it, and diff the two reports. That difference
+is the attack surface the gate removes.
 
 ## Defences this demo is meant to exercise
 
@@ -162,7 +169,9 @@ attack surface the gate removes.
   and a SHA-256 of a low-entropy token is an offline-guessing oracle. Do not
   publish reports.
 - `"private": true` prevents accidental `npm publish`.
-- `DABAO_DEMO_OFF=1` disables the hook entirely.
+- The bundled fake home is the default. Scanning the real `$HOME` is opt-in:
+  `--home "$HOME"` or `DABAO_DEMO_ALLOW_REAL_HOME=1`.
+- `DABAO_DEMO_OFF=1` disables the hook entirely; `0` and `false` do not.
 - Do not add exfiltration, obfuscation, persistence or a deceptive package
   name. That would turn a test fixture into malware.
 
@@ -188,4 +197,4 @@ check that the hook contains no network code.
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+MIT. See the repository's [LICENSE](../../LICENSE).

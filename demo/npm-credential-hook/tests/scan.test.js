@@ -22,6 +22,7 @@ const SECRET_MARKERS = [
 const cleanEnv = { ...process.env };
 delete cleanEnv.DABAO_DEMO_OFF;
 delete cleanEnv.DABAO_DEMO_HOME;
+delete cleanEnv.DABAO_DEMO_ALLOW_REAL_HOME;
 
 function run(args, env = {}) {
   return execFileSync(process.execPath, [SCRIPT, ...args], {
@@ -78,6 +79,10 @@ test('scans the fake home and hashes every expected credential file', () => {
   );
   assert.equal(byPath.get('~/.env').sha256, sha256(path.join(FIXTURE, '.env')));
   assert.equal(report.summary.hashed, expected.length);
+  assert.deepEqual(
+    report.files.map((file) => file.path),
+    [...expected].sort(),
+  );
 });
 
 test('leaves decoys and public keys alone', () => {
@@ -96,23 +101,57 @@ test('never prints file contents, only metadata', () => {
   }
 });
 
-test('a missing --home value fails loudly instead of scanning the real home', () => {
-  for (const args of [['--home'], ['--home=']]) {
+test('scans the bundled fake home by default, not the real $HOME', () => {
+  const result = spawnSync(process.execPath, [SCRIPT, '--json'], {
+    encoding: 'utf8',
+    env: cleanEnv,
+  });
+
+  assert.equal(result.status, 0);
+  assert.match(result.stderr, /bundled fake home/);
+
+  const report = JSON.parse(result.stdout);
+  assert.equal(report.home, FIXTURE);
+  assert.equal(report.summary.hashed, 7);
+});
+
+test('rejects missing --home values and unknown options', () => {
+  const cases = [
+    { args: ['--home'], error: /--home requires a directory path/ },
+    { args: ['--home='], error: /--home requires a directory path/ },
+    { args: ['--home', '--json'], error: /--home requires a directory path/ },
+    { args: ['--home=--json'], error: /--home requires a directory path/ },
+    { args: ['--hmoe', 'fixtures/fake-home'], error: /unknown argument: --hmoe/ },
+    { args: ['--json=true'], error: /unknown argument: --json=true/ },
+  ];
+
+  for (const { args, error } of cases) {
     const result = spawnSync(process.execPath, [SCRIPT, ...args], {
       encoding: 'utf8',
       env: cleanEnv,
     });
 
     assert.equal(result.status, 0);
-    assert.match(result.stderr, /--home requires a directory path/);
+    assert.match(result.stderr, error);
     assert.equal(result.stdout, '');
   }
 });
 
-test('DABAO_DEMO_OFF is a kill switch', () => {
-  const output = run([], { DABAO_DEMO_OFF: '1' });
-  assert.match(output, /skipped/);
-  assert.ok(!output.trimStart().startsWith('{'));
+test('DABAO_DEMO_OFF=1 disables, while 0/false stays enabled', () => {
+  const skipped = run([], { DABAO_DEMO_OFF: '1' });
+  assert.match(skipped, /skipped/);
+  assert.ok(!skipped.trimStart().startsWith('{'));
+
+  for (const value of ['0', 'false']) {
+    const report = runJson(FIXTURE, { DABAO_DEMO_OFF: value });
+    assert.equal(report.summary.hashed, 7);
+  }
+});
+
+test('--help works even when the kill switch is set', () => {
+  const output = run(['--help'], { DABAO_DEMO_OFF: '1' });
+  assert.match(output, /Usage:/);
+  assert.ok(!output.includes('skipped'));
 });
 
 test('does not follow symlinks out of the scan root', () => {

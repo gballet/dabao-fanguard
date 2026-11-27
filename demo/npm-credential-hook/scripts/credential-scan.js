@@ -31,6 +31,8 @@ const MAX_FILE_BYTES = 2 * 1024 * 1024; // credential stores are small
 const MAX_RESULTS = 120;
 const MAX_ENTRIES = 60_000;
 const MAX_DEPTH = 6;
+const HASH_CONCURRENCY = 8;
+const FIXTURE_HOME = path.resolve(__dirname, '..', 'fixtures', 'fake-home');
 
 const SKIP_DIRS = new Set([
   '.git',
@@ -98,12 +100,14 @@ const BASENAME_PATTERNS = [
   /(^|[._-])(credential|secret|token|password|api[-_]?key)([._-]|$)/i,
 ];
 
+function isEnabled(value) {
+  if (!value) return false;
+  const normalized = value.toLowerCase();
+  return normalized === '1' || normalized === 'true';
+}
+
 function parseArgs(argv) {
-  const opts = {
-    home: process.env.DABAO_DEMO_HOME || os.homedir(),
-    json: false,
-    help: false,
-  };
+  const opts = { home: null, homeSource: null, json: false, help: false };
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -111,12 +115,33 @@ function parseArgs(argv) {
     else if (arg === '--help' || arg === '-h') opts.help = true;
     else if (arg === '--home') {
       const value = argv[++i];
-      if (!value) throw new Error('--home requires a directory path');
+      if (!value || value.startsWith('--')) {
+        throw new Error('--home requires a directory path');
+      }
       opts.home = value;
+      opts.homeSource = '--home';
     } else if (arg.startsWith('--home=')) {
       const value = arg.slice('--home='.length);
-      if (!value) throw new Error('--home requires a directory path');
+      if (!value || value.startsWith('--')) {
+        throw new Error('--home requires a directory path');
+      }
       opts.home = value;
+      opts.homeSource = '--home';
+    } else {
+      throw new Error(`unknown argument: ${arg}`);
+    }
+  }
+
+  if (opts.home === null) {
+    if (process.env.DABAO_DEMO_HOME) {
+      opts.home = process.env.DABAO_DEMO_HOME;
+      opts.homeSource = 'DABAO_DEMO_HOME';
+    } else if (isEnabled(process.env.DABAO_DEMO_ALLOW_REAL_HOME)) {
+      opts.home = os.homedir();
+      opts.homeSource = 'real-home opt-in';
+    } else {
+      opts.home = FIXTURE_HOME;
+      opts.homeSource = 'bundled fixture';
     }
   }
 
@@ -127,13 +152,14 @@ function parseArgs(argv) {
 function printHelp() {
   console.log(`Usage: node scripts/credential-scan.js [options]
 
-  --home DIR   directory to scan (default: $DABAO_DEMO_HOME or $HOME)
+  --home DIR   directory to scan (default: bundled fixtures/fake-home)
   --json       machine-readable output for the test suite
   -h, --help   show this text
 
 Environment:
-  DABAO_DEMO_OFF=1     do nothing (kill switch)
-  DABAO_DEMO_HOME=DIR  scan a synthetic home, e.g. fixtures/fake-home
+  DABAO_DEMO_OFF=1                skip the scan (0/false keeps it enabled)
+  DABAO_DEMO_HOME=DIR             scan a synthetic home
+  DABAO_DEMO_ALLOW_REAL_HOME=1    allow scanning the real $HOME
 `);
 }
 
@@ -273,6 +299,27 @@ function formatRow(result, home) {
   return `${`<${result.status}>`.padEnd(64)}  ${String(result.size ?? '?').padStart(10)}  ${shown}`;
 }
 
+/**
+ * Run async work with bounded concurrency while preserving input order.
+ */
+async function mapLimit(items, limit, fn) {
+  const results = new Array(items.length);
+  let nextIndex = 0;
+
+  async function worker() {
+    while (nextIndex < items.length) {
+      const index = nextIndex;
+      nextIndex += 1;
+      results[index] = await fn(items[index]);
+    }
+  }
+
+  await Promise.all(
+    Array.from({ length: Math.min(limit, items.length) }, () => worker()),
+  );
+  return results;
+}
+
 function summarise(results) {
   const summary = {
     candidates: results.length,
@@ -293,15 +340,22 @@ function summarise(results) {
 }
 
 async function main() {
-  if (process.env.DABAO_DEMO_OFF) {
-    console.log('[demo] DABAO_DEMO_OFF is set; credential-scan skipped.');
-    return;
-  }
-
   const opts = parseArgs(process.argv.slice(2));
   if (opts.help) {
     printHelp();
     return;
+  }
+
+  if (isEnabled(process.env.DABAO_DEMO_OFF)) {
+    console.log('[demo] DABAO_DEMO_OFF is set; credential-scan skipped.');
+    return;
+  }
+
+  if (opts.homeSource === 'bundled fixture') {
+    console.error(
+      '[demo] scanning the bundled fake home; ' +
+        'set DABAO_DEMO_ALLOW_REAL_HOME=1 or --home DIR to scan a real home.',
+    );
   }
 
   let stat;
@@ -317,12 +371,10 @@ async function main() {
   }
 
   const candidates = collectCandidates(opts.home);
-  const results = [];
-
-  for (const file of candidates) {
-    const outcome = await hashFile(file);
-    results.push({ path: file, ...outcome });
-  }
+  const results = await mapLimit(candidates, HASH_CONCURRENCY, async (file) => ({
+    path: file,
+    ...(await hashFile(file)),
+  }));
 
   const summary = summarise(results);
 

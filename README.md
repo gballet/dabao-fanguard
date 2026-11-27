@@ -220,15 +220,17 @@ there is nothing to switch.
 
 `demo/npm-credential-hook/` is a simulated DPRK-style npm credential
 harvester, used to exercise the daemon rather than to ship anything. Its
-`prepare` hook walks `$HOME`, prints the name, size and SHA-256 of
+`prepare` hook walks a home directory, prints the name, size and SHA-256 of
 credential-shaped files, and contains no network code: nothing leaves the
-machine. Run it against the bundled fake home, or watch `~/.ssh` and run
-`npm install` to see the daemon raise requests and the hook report
-`<blocked: EACCES>` for every denial:
+machine. The bundled fake home is the default; the real `$HOME` is opt-in.
+Run the safe demo, or watch `~/.ssh` and opt in to the real home to see the
+daemon raise requests and the hook report `<blocked: EACCES>` for every
+denial:
 
 ```sh
 cd demo/npm-credential-hook
-DABAO_DEMO_HOME="$PWD/fixtures/fake-home" npm install
+npm install                               # bundled fake home
+DABAO_DEMO_ALLOW_REAL_HOME=1 npm install  # real home, for the gate demo
 ```
 
 See [`demo/npm-credential-hook/README.md`](demo/npm-credential-hook/README.md)
