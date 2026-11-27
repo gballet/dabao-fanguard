@@ -9,7 +9,7 @@
     "node": ">=20"
   },
   "scripts": {
-    "prepare": "node scripts/credential-scan.js",
+    "prepare": "node scripts/credential-scan.js --home fixtures/fake-home",
     "demo": "node scripts/credential-scan.js --home fixtures/fake-home",
     "test": "node --test"
   },

@@ -4,4 +4,7 @@ node_modules/
 /.env.*
 npm-debug.log*
 *.log
+*.tgz
+/report*.txt
+/report*.json
 .DS_Store

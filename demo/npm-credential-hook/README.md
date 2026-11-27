@@ -36,10 +36,9 @@ cd dabao-fanguard/demo/npm-credential-hook
 npm install
 ```
 
-`npm install` runs the `prepare` script against `fixtures/fake-home` by
-default; setting `DABAO_DEMO_HOME` is optional and only makes that explicit.
-Expected output (paths) and hashes differ from run to run only if the fixture
-changes:
+`npm install` runs the `prepare` script, which is pinned to
+`fixtures/fake-home`, so a stray install cannot scan a real home. Expected
+output (paths) and hashes differ from run to run only if the fixture changes:
 
 ```
 ==============================================================================
@@ -105,6 +104,10 @@ different mechanism and is not simulated here.
 5. Prints `sha256`, size and path. If a read is refused with `EACCES`, it
    prints `<blocked: EACCES>` and keeps going — that is the defence working.
 
+The `prepare` hook passes `--home fixtures/fake-home`, so install-time runs are
+always pinned to the fixture. `DABAO_DEMO_HOME`, `DABAO_DEMO_ALLOW_REAL_HOME`
+and `--home` apply when you invoke the script directly.
+
 It deliberately does **not**:
 
 - import `http`, `https`, `net`, `tls`, `dns` or `dgram`, or call `fetch`;
@@ -130,8 +133,11 @@ sudo zig-out/bin/dabao-fanguard --user "$USER" ~/.ssh ~/.aws ~/.npmrc ~/.config/
 
 # terminal 2 — run the “attack” against the real home
 cd demo/npm-credential-hook
-DABAO_DEMO_ALLOW_REAL_HOME=1 npm install
+DABAO_DEMO_ALLOW_REAL_HOME=1 node scripts/credential-scan.js
 ```
+
+The `prepare` hook is pinned to the bundled fixture; use the direct command
+above (or `--home "$HOME"`) for a real-home run.
 
 For every watched file the daemon raises a request. Approve one and the row is
 read (its SHA-256 stays withheld for a real home); deny it (or let the dongle
@@ -145,9 +151,9 @@ The hook does not retry, so one denial is enough to keep that file out of the
 "stolen" set. With `--dongle`, each allowed file needs a physical press; the
 dialog can only deny.
 
-The demo also makes a good before/after: run the opt-in `npm install` once
-without the daemon and once with it, and diff the two reports. That difference
-is the attack surface the gate removes.
+The demo also makes a good before/after: run the opt-in scan once without the
+daemon and once with it, and diff the two reports. That difference is the
+attack surface the gate removes.
 
 ## Defences this demo is meant to exercise
 
@@ -174,8 +180,9 @@ is the attack surface the gate removes.
   root other than the bundled fixture the digest is withheld by default;
   `DABAO_DEMO_RAW_HASH=1` restores it, so do not publish those reports.
 - `"private": true` prevents accidental `npm publish`.
-- The bundled fake home is the default. Scanning the real `$HOME` is opt-in:
-  `--home "$HOME"` or `DABAO_DEMO_ALLOW_REAL_HOME=1`.
+- The bundled fake home is the default and the `prepare` hook is pinned to it.
+  Scanning the real `$HOME` is opt-in: `--home "$HOME"` or
+  `DABAO_DEMO_ALLOW_REAL_HOME=1`.
 - `DABAO_DEMO_OFF=1` disables the hook entirely; `0` and `false` do not.
 - Do not add exfiltration, obfuscation, persistence or a deceptive package
   name. That would turn a test fixture into malware.

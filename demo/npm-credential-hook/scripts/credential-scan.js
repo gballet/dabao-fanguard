@@ -55,10 +55,6 @@ const SKIP_DIRS = new Set([
   '.zig-cache',
   'zig-cache',
   'zig-out',
-  'target',
-  'dist',
-  'build',
-  'vendor',
 ]);
 
 // Relative to $HOME. These are the locations real npm/CI stealers check first.
@@ -157,7 +153,7 @@ function printHelp() {
   -h, --help   show this text
 
 Environment:
-  DABAO_DEMO_OFF=1                skip the scan (0/false keeps it enabled)
+  DABAO_DEMO_OFF=1                skip the scan (only 1/true disable it)
   DABAO_DEMO_HOME=DIR             scan a synthetic home
   DABAO_DEMO_ALLOW_REAL_HOME=1    allow scanning the real $HOME
   DABAO_DEMO_RAW_HASH=1           print SHA-256 for a non-fixture scan root
@@ -233,7 +229,7 @@ function collectCandidates(home) {
   }
 
   found.sort();
-  return found.slice(0, MAX_RESULTS);
+  return found;
 }
 
 function hashFile(file, rawHashes) {
@@ -265,7 +261,7 @@ function hashFile(file, rawHashes) {
       read += chunk.length;
       if (read > MAX_FILE_BYTES) {
         stream.destroy();
-        resolve({ status: 'too-large', size: read });
+        resolve({ status: 'too-large', size });
         return;
       }
       if (hash) hash.update(chunk);

@@ -46,7 +46,10 @@ function makeTempDir(prefix) {
 
 test('package wires the requested prepare hook and refuses publishing', () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
-  assert.equal(pkg.scripts.prepare, 'node scripts/credential-scan.js');
+  assert.equal(
+    pkg.scripts.prepare,
+    'node scripts/credential-scan.js --home fixtures/fake-home',
+  );
   assert.equal(pkg.private, true);
 });
 
