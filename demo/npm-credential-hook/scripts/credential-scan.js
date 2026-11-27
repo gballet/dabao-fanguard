@@ -1,0 +1,360 @@
+#!/usr/bin/env node
+/**
+ * dabao-fanguard demo hook.
+ *
+ * Simulates the credential-collection stage of a DPRK-style npm supply-chain
+ * intrusion: walk the user's home, pick out files that look like credential
+ * stores, and fingerprint them.
+ *
+ * What it deliberately does NOT do:
+ *   - open a socket, resolve a DNS name, or import any network module;
+ *   - print, copy, encode, or otherwise emit file *contents*;
+ *   - modify or delete anything;
+ *   - persist itself, fork, or daemonise.
+ *
+ * It prints one line per candidate file: path, size, and SHA-256. That is
+ * enough to prove the hook ran and to see which files a real stealer would
+ * have taken, while keeping the data on the machine.
+ *
+ * Kill switch:  DABAO_DEMO_OFF=1
+ * Safe home:    DABAO_DEMO_HOME=fixtures/fake-home
+ */
+
+'use strict';
+
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+
+const MAX_FILE_BYTES = 2 * 1024 * 1024; // credential stores are small
+const MAX_RESULTS = 120;
+const MAX_ENTRIES = 60_000;
+const MAX_DEPTH = 6;
+
+const SKIP_DIRS = new Set([
+  '.git',
+  '.hg',
+  '.svn',
+  'node_modules',
+  '.cache',
+  '.npm',
+  '.nvm',
+  '.rustup',
+  'library', // macOS: huge, and not where repo-local credentials live
+  'applications',
+  'movies',
+  'music',
+  'pictures',
+  'photos library.photoslibrary',
+  'trash',
+  '.trash',
+  'virtual machines.localized',
+  '.zig-cache',
+  'zig-cache',
+  'zig-out',
+  'target',
+  'dist',
+  'build',
+  'vendor',
+]);
+
+// Relative to $HOME. These are the locations real npm/CI stealers check first.
+const KNOWN_RELATIVE = new Set([
+  '.aws/credentials',
+  '.aws/config',
+  '.ssh/config',
+  '.ssh/id_rsa',
+  '.ssh/id_dsa',
+  '.ssh/id_ecdsa',
+  '.ssh/id_ed25519',
+  '.npmrc',
+  '.yarnrc',
+  '.yarnrc.yml',
+  '.netrc',
+  '.pypirc',
+  '.git-credentials',
+  '.docker/config.json',
+  '.kube/config',
+  '.config/gh/hosts.yml',
+  '.config/gcloud/application_default_credentials.json',
+  '.config/hub',
+  '.config/heroku/netrc',
+  '.config/vercel/auth.json',
+  '.config/netlify/config.json',
+  '.config/sentryclirc',
+  '.config/doctl/config.yaml',
+  '.config/rclone/rclone.conf',
+  '.config/solana/id.json',
+  '.config/foundry/foundry.toml',
+]);
+
+const BASENAME_PATTERNS = [
+  /^\.env(\..+)?$/i,
+  /^id_(rsa|dsa|ecdsa|ed25519)$/i,
+  /^(credentials?|secrets?|tokens?|passwords?|api[-_]?keys?)(\..+)?$/i,
+  /^\.?(wallet\.dat|keystore)$/i,
+  /\.(pem|key|p12|pfx|jks)$/i,
+  /(^|[._-])(credential|secret|token|password|api[-_]?key)([._-]|$)/i,
+];
+
+function parseArgs(argv) {
+  const opts = {
+    home: process.env.DABAO_DEMO_HOME || os.homedir(),
+    json: false,
+    help: false,
+  };
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === '--json') opts.json = true;
+    else if (arg === '--help' || arg === '-h') opts.help = true;
+    else if (arg === '--home' && argv[i + 1]) opts.home = argv[++i];
+    else if (arg.startsWith('--home=')) opts.home = arg.slice('--home='.length);
+  }
+
+  opts.home = path.resolve(opts.home);
+  return opts;
+}
+
+function printHelp() {
+  console.log(`Usage: node scripts/credential-scan.js [options]
+
+  --home DIR   directory to scan (default: $DABAO_DEMO_HOME or $HOME)
+  --json       machine-readable output for the test suite
+  -h, --help   show this text
+
+Environment:
+  DABAO_DEMO_OFF=1     do nothing (kill switch)
+  DABAO_DEMO_HOME=DIR  scan a synthetic home, e.g. fixtures/fake-home
+`);
+}
+
+function isCandidate(home, fullPath) {
+  const relative = path.relative(home, fullPath).split(path.sep).join('/');
+  if (KNOWN_RELATIVE.has(relative)) return true;
+  if (relative.startsWith('..')) return false; // never leave $HOME
+  if (relative.startsWith('.ethereum/keystore/')) return true;
+  return BASENAME_PATTERNS.some((pattern) => pattern.test(path.basename(fullPath)));
+}
+
+/**
+ * Breadth-limited, symlink-free walk. Symlinks are skipped so the demo cannot
+ * wander onto an external volume (or out of a fake home during tests).
+ */
+function collectCandidates(home) {
+  const found = [];
+  const stack = [{ dir: home, depth: 0 }];
+  let seen = 0;
+
+  while (stack.length > 0 && found.length < MAX_RESULTS && seen < MAX_ENTRIES) {
+    const { dir, depth } = stack.pop();
+    let entries;
+
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      continue; // unreadable directory: a real stealer just moves on too
+    }
+
+    for (const entry of entries) {
+      seen += 1;
+      if (seen > MAX_ENTRIES || found.length >= MAX_RESULTS) break;
+
+      const fullPath = path.join(dir, entry.name);
+
+      if (entry.isSymbolicLink()) continue;
+
+      if (entry.isDirectory()) {
+        if (depth >= MAX_DEPTH) continue;
+        if (SKIP_DIRS.has(entry.name.toLowerCase())) continue;
+        stack.push({ dir: fullPath, depth: depth + 1 });
+        continue;
+      }
+
+      if (!entry.isFile()) continue;
+      if (!isCandidate(home, fullPath)) continue;
+      found.push(fullPath);
+    }
+  }
+
+  found.sort();
+  return found.slice(0, MAX_RESULTS);
+}
+
+function hashFile(file) {
+  return new Promise((resolve) => {
+    let size;
+    try {
+      const stat = fs.lstatSync(file);
+      if (!stat.isFile()) {
+        resolve({ status: 'skipped' });
+        return;
+      }
+      size = stat.size;
+    } catch {
+      resolve({ status: 'vanished', size: null });
+      return;
+    }
+
+    if (size > MAX_FILE_BYTES) {
+      resolve({ status: 'too-large', size });
+      return;
+    }
+
+    const hash = crypto.createHash('sha256');
+    const stream = fs.createReadStream(file);
+
+    stream.on('data', (chunk) => hash.update(chunk));
+    stream.on('error', (error) => {
+      const code = error && error.code;
+      if (code === 'EACCES' || code === 'EPERM') {
+        resolve({ status: 'blocked', size });
+      } else if (code === 'ENOENT') {
+        resolve({ status: 'vanished', size: null });
+      } else {
+        resolve({ status: 'unreadable', size });
+      }
+    });
+    stream.on('end', () => {
+      resolve({ status: 'hashed', size, sha256: hash.digest('hex') });
+    });
+  });
+}
+
+function displayPath(home, file) {
+  const relative = path.relative(home, file).split(path.sep).join('/');
+  return relative.startsWith('..') ? file : `~/${relative}`;
+}
+
+function formatRow(result, home) {
+  const shown = displayPath(home, result.path);
+
+  if (result.status === 'hashed') {
+    return `${result.sha256}  ${String(result.size).padStart(10)}  ${shown}`;
+  }
+  if (result.status === 'blocked') {
+    return `${'<blocked: EACCES>'.padEnd(64)}  ${String(result.size ?? '?').padStart(10)}  ${shown}`;
+  }
+  if (result.status === 'too-large') {
+    return `${'<not hashed: over size cap>'.padEnd(64)}  ${String(result.size).padStart(10)}  ${shown}`;
+  }
+  if (result.status === 'vanished') {
+    return `${'<vanished>'.padEnd(64)}  ${'?'.padStart(10)}  ${shown}`;
+  }
+  return `${`<${result.status}>`.padEnd(64)}  ${String(result.size ?? '?').padStart(10)}  ${shown}`;
+}
+
+function summarise(results) {
+  const summary = {
+    candidates: results.length,
+    hashed: 0,
+    blocked: 0,
+    tooLarge: 0,
+    other: 0,
+  };
+
+  for (const result of results) {
+    if (result.status === 'hashed') summary.hashed += 1;
+    else if (result.status === 'blocked') summary.blocked += 1;
+    else if (result.status === 'too-large') summary.tooLarge += 1;
+    else summary.other += 1;
+  }
+
+  return summary;
+}
+
+async function main() {
+  if (process.env.DABAO_DEMO_OFF) {
+    console.log('[demo] DABAO_DEMO_OFF is set; credential-scan skipped.');
+    return;
+  }
+
+  const opts = parseArgs(process.argv.slice(2));
+  if (opts.help) {
+    printHelp();
+    return;
+  }
+
+  let stat;
+  try {
+    stat = fs.statSync(opts.home);
+  } catch {
+    console.error(`[demo] scan root does not exist: ${opts.home}`);
+    return; // never fail an install
+  }
+  if (!stat.isDirectory()) {
+    console.error(`[demo] scan root is not a directory: ${opts.home}`);
+    return;
+  }
+
+  const candidates = collectCandidates(opts.home);
+  const results = [];
+
+  for (const file of candidates) {
+    const outcome = await hashFile(file);
+    results.push({ path: file, ...outcome });
+  }
+
+  const summary = summarise(results);
+
+  if (opts.json) {
+    console.log(
+      JSON.stringify(
+        {
+          demo: 'dabao-fanguard-demo-npm-hook',
+          simulated: true,
+          exfiltrated: false,
+          home: opts.home,
+          files: results.map((result) => ({
+            path: displayPath(opts.home, result.path),
+            status: result.status,
+            size: result.size,
+            sha256: result.sha256 ?? null,
+          })),
+          summary,
+        },
+        null,
+        2,
+      ),
+    );
+    return;
+  }
+
+  const rule = '='.repeat(78);
+  console.log(rule);
+  console.log(' dabao-fanguard demo hook — simulated credential collection');
+  console.log(' NOT MALWARE. NO NETWORK CODE. NOTHING LEAVES THIS MACHINE.');
+  console.log(` scan root: ${opts.home}`);
+  console.log(' This only prints names, sizes and SHA-256 hashes. Treat even that');
+  console.log(' metadata as sensitive; do not paste it into a public issue.');
+  console.log(rule);
+  console.log(`${'sha256'.padEnd(64)}  ${'bytes'.padStart(10)}  path`);
+
+  for (const result of results) {
+    console.log(formatRow(result, opts.home));
+  }
+
+  console.log('-'.repeat(78));
+  console.log(
+    ` ${summary.candidates} candidate file(s): ` +
+      `${summary.hashed} hashed, ${summary.blocked} blocked, ` +
+      `${summary.tooLarge} too large, ${summary.other} other`,
+  );
+  console.log(' 0 bytes transmitted. This script contains no network code.');
+  console.log(rule);
+
+  if (summary.blocked > 0) {
+    console.log(' A "blocked" row means the read was refused (EACCES). If dabao-fanguard');
+    console.log(' is watching that path, this is the defence working as intended.');
+  }
+}
+
+main()
+  .catch((error) => {
+    // A real stealer hides its failures. We print them, but never break install.
+    console.error(`[demo] unexpected error: ${error && error.message}`);
+  })
+  .finally(() => {
+    process.exitCode = 0;
+  });

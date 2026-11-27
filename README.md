@@ -216,6 +216,25 @@ there is nothing to switch.
   has no display to say which. Profiles tell you what is being asked; they do
   not limit what a press can allow.
 
+## Demonstrator
+
+`demo/npm-credential-hook/` is a simulated DPRK-style npm credential
+harvester, used to exercise the daemon rather than to ship anything. Its
+`prepare` hook walks `$HOME`, prints the name, size and SHA-256 of
+credential-shaped files, and contains no network code: nothing leaves the
+machine. Run it against the bundled fake home, or watch `~/.ssh` and run
+`npm install` to see the daemon raise requests and the hook report
+`<blocked: EACCES>` for every denial:
+
+```sh
+cd demo/npm-credential-hook
+DABAO_DEMO_HOME="$PWD/fixtures/fake-home" npm install
+```
+
+See [`demo/npm-credential-hook/README.md`](demo/npm-credential-hook/README.md)
+for the safe demo, the defence walkthrough, and the caveat that `npm init`
+does not run lifecycle scripts; `npm install` does.
+
 ## Test
 
 ```sh
