@@ -66,6 +66,32 @@ uses the dongle; the installer installs its udev rule and enrols every profile
 of the configuration that has no key yet (see [Dongle](#dongle)). If the
 dongle is not plugged in, the service is enabled but not started.
 
+With no path, no configuration yet and a terminal, the installer looks in the
+user's home for files known to hold secrets and lets you tick the ones to
+protect: in `whiptail` or `dialog` if one is installed, or else in a numbered
+list. It shows the choice and asks before writing it, all in profile
+`personal`.
+
+```sh
+sudo ./install.sh --user "$USER"
+```
+
+It looks for known names only, and reads a file only to tell an SSH private
+key from other files in `~/.ssh`, or whether a config file holds a token at
+all. Ticked at first:
+
+- SSH private keys in `~/.ssh`, and GnuPG private keys;
+- `~/.config/gh/hosts.yml` (if it holds a token), `~/.git-credentials`,
+  `~/.netrc`, `~/.pypirc` (if it holds a password);
+- `~/.aws/credentials` and the Google Cloud credentials in `~/.config/gcloud`;
+- Ethereum keystores (geth, Foundry), Bitcoin, Electrum and Solana wallets.
+
+Offered but not ticked, as they are mostly settings read by every run of their
+tool: `~/.kube/config`, and `~/.docker/config.json` and `~/.npmrc` if they
+hold a login or token. Never offered: folders, `authorized_keys` (protecting
+it blocks ssh logins), `known_hosts`, `config`, public keys and symbolic
+links.
+
 After editing the configuration: `sudo systemctl restart dabao-fanguard`. The
 log: `journalctl -u dabao-fanguard`. `sudo ./install.sh --uninstall` removes
 all of it but `/etc/fanguard`.
