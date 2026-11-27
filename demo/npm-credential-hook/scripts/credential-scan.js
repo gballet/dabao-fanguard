@@ -109,8 +109,15 @@ function parseArgs(argv) {
     const arg = argv[i];
     if (arg === '--json') opts.json = true;
     else if (arg === '--help' || arg === '-h') opts.help = true;
-    else if (arg === '--home' && argv[i + 1]) opts.home = argv[++i];
-    else if (arg.startsWith('--home=')) opts.home = arg.slice('--home='.length);
+    else if (arg === '--home') {
+      const value = argv[++i];
+      if (!value) throw new Error('--home requires a directory path');
+      opts.home = value;
+    } else if (arg.startsWith('--home=')) {
+      const value = arg.slice('--home='.length);
+      if (!value) throw new Error('--home requires a directory path');
+      opts.home = value;
+    }
   }
 
   opts.home = path.resolve(opts.home);
@@ -139,16 +146,34 @@ function isCandidate(home, fullPath) {
 }
 
 /**
- * Breadth-limited, symlink-free walk. Symlinks are skipped so the demo cannot
- * wander onto an external volume (or out of a fake home during tests).
+ * Bounded, symlink-free walk. The known credential stores are checked first,
+ * then the rest of the home is walked breadth-first: a large unrelated subtree
+ * must not exhaust the entry budget before the shallow credential directories
+ * are reached. Symlinks are skipped so the demo cannot wander onto an external
+ * volume (or out of a fake home during tests).
  */
 function collectCandidates(home) {
   const found = [];
-  const stack = [{ dir: home, depth: 0 }];
+  const queued = new Set();
+
+  for (const relative of [...KNOWN_RELATIVE].sort()) {
+    const fullPath = path.join(home, ...relative.split('/'));
+    try {
+      if (fs.lstatSync(fullPath).isFile()) {
+        found.push(fullPath);
+        queued.add(fullPath);
+      }
+    } catch {
+      // Absent or unreadable; the generic walk may still reach it.
+    }
+  }
+
+  const queue = [{ dir: home, depth: 0 }];
+  let head = 0;
   let seen = 0;
 
-  while (stack.length > 0 && found.length < MAX_RESULTS && seen < MAX_ENTRIES) {
-    const { dir, depth } = stack.pop();
+  while (head < queue.length && found.length < MAX_RESULTS && seen < MAX_ENTRIES) {
+    const { dir, depth } = queue[head++];
     let entries;
 
     try {
@@ -168,12 +193,14 @@ function collectCandidates(home) {
       if (entry.isDirectory()) {
         if (depth >= MAX_DEPTH) continue;
         if (SKIP_DIRS.has(entry.name.toLowerCase())) continue;
-        stack.push({ dir: fullPath, depth: depth + 1 });
+        queue.push({ dir: fullPath, depth: depth + 1 });
         continue;
       }
 
       if (!entry.isFile()) continue;
       if (!isCandidate(home, fullPath)) continue;
+      if (queued.has(fullPath)) continue;
+      queued.add(fullPath);
       found.push(fullPath);
     }
   }
@@ -192,8 +219,9 @@ function hashFile(file) {
         return;
       }
       size = stat.size;
-    } catch {
-      resolve({ status: 'vanished', size: null });
+    } catch (error) {
+      const code = error && error.code;
+      resolve({ status: code === 'ENOENT' ? 'vanished' : 'unreadable', size: null });
       return;
     }
 

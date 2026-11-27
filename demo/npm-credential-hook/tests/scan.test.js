@@ -5,7 +5,7 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { execFileSync } = require('node:child_process');
+const { execFileSync, spawnSync } = require('node:child_process');
 const test = require('node:test');
 
 const ROOT = path.resolve(__dirname, '..');
@@ -93,6 +93,19 @@ test('never prints file contents, only metadata', () => {
 
   for (const marker of SECRET_MARKERS) {
     assert.ok(!output.includes(marker), `output leaked ${marker}`);
+  }
+});
+
+test('a missing --home value fails loudly instead of scanning the real home', () => {
+  for (const args of [['--home'], ['--home=']]) {
+    const result = spawnSync(process.execPath, [SCRIPT, ...args], {
+      encoding: 'utf8',
+      env: cleanEnv,
+    });
+
+    assert.equal(result.status, 0);
+    assert.match(result.stderr, /--home requires a directory path/);
+    assert.equal(result.stdout, '');
   }
 });
 

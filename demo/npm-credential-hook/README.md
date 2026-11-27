@@ -83,17 +83,18 @@ different mechanism and is not simulated here.
 
 `scripts/credential-scan.js`:
 
-1. Walks `$HOME` (or `$DABAO_DEMO_HOME`), at most 6 directories deep and
-   60,000 entries, skipping `node_modules`, `.git`, caches, `Library`,
-   `Applications` and other noise.
-2. Selects well-known stores (`~/.aws/credentials`, `~/.ssh/id_*`,
+1. Checks the well-known stores first (`~/.aws/credentials`, `~/.ssh/id_*`,
    `~/.npmrc`, `~/.netrc`, `~/.config/gh/hosts.yml`, `~/.kube/config`,
-   `~/.docker/config.json`, cloud CLI tokens, wallet keystores) plus
-   credential-shaped names (`.env`, `*token*`, `*secret*`, `*.pem`, `*.key`,
-   `id_ed25519`, …).
-3. Hashes each match with SHA-256, streaming, with a 2 MiB cap. It never
+   `~/.docker/config.json`, cloud CLI tokens, wallet keystores), so a large
+   unrelated subtree cannot crowd them out of the entry budget.
+2. Then walks the rest of `$HOME` (or `$DABAO_DEMO_HOME`) breadth-first, at
+   most 6 directories deep and 60,000 entries, skipping `node_modules`,
+   `.git`, caches, `Library`, `Applications` and other noise.
+3. Selects credential-shaped names (`.env`, `*token*`, `*secret*`, `*.pem`,
+   `*.key`, `id_ed25519`, wallet keystore files, …).
+4. Hashes each match with SHA-256, streaming, with a 2 MiB cap. It never
    prints file contents and never buffers them beyond the hash.
-4. Prints `sha256`, size and path. If a read is refused with `EACCES`, it
+5. Prints `sha256`, size and path. If a read is refused with `EACCES`, it
    prints `<blocked: EACCES>` and keeps going — that is the defence working.
 
 It deliberately does **not**:
@@ -102,6 +103,8 @@ It deliberately does **not**:
 - read browser cookie databases, keychains, or anything outside `$HOME`;
 - follow symlinks (so it cannot be tricked onto another volume);
 - write files, modify files, spawn children, persist, or daemonise;
+- fall back to the real `$HOME` when `--home` is missing its value: that is
+  an error, not a silent default;
 - fail the install: the exit code is always `0`.
 
 The test suite asserts the no-network and no-content-leak properties.
