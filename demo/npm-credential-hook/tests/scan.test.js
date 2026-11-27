@@ -218,6 +218,20 @@ test('withholds SHA-256 outside the fixture unless explicitly requested', () => 
   }
 });
 
+test('does not mistake an in-home name starting with .. for an escape', () => {
+  const home = makeTempDir('dabao-demo-home-');
+
+  try {
+    fs.writeFileSync(path.join(home, '..token'), 'demo_placeholder_not_a_real_token\n');
+
+    const report = runJson(home);
+    assert.equal(report.files.length, 1);
+    assert.equal(report.files[0].path, '~/..token');
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test('does not read files above the size cap', () => {
   const home = makeTempDir('dabao-demo-home-');
 

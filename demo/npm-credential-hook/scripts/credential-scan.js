@@ -163,7 +163,7 @@ Environment:
 function isCandidate(home, fullPath) {
   const relative = path.relative(home, fullPath).split(path.sep).join('/');
   if (KNOWN_RELATIVE.has(relative)) return true;
-  if (relative.startsWith('..')) return false; // never leave $HOME
+  if (relative === '..' || relative.startsWith('../')) return false; // never leave $HOME
   if (relative.startsWith('.ethereum/keystore/')) return true;
   return BASENAME_PATTERNS.some((pattern) => pattern.test(path.basename(fullPath)));
 }
@@ -197,34 +197,47 @@ function collectCandidates(home) {
 
   while (head < queue.length && found.length < MAX_RESULTS && seen < MAX_ENTRIES) {
     const { dir, depth } = queue[head++];
-    let entries;
+    let dirHandle;
 
     try {
-      entries = fs.readdirSync(dir, { withFileTypes: true });
+      dirHandle = fs.opendirSync(dir);
     } catch {
       continue; // unreadable directory: a real stealer just moves on too
     }
 
-    for (const entry of entries) {
-      seen += 1;
-      if (seen > MAX_ENTRIES || found.length >= MAX_RESULTS) break;
+    try {
+      for (;;) {
+        const entry = dirHandle.readSync();
+        if (!entry) break;
 
-      const fullPath = path.join(dir, entry.name);
+        seen += 1;
+        if (seen > MAX_ENTRIES || found.length >= MAX_RESULTS) break;
 
-      if (entry.isSymbolicLink()) continue;
+        const fullPath = path.join(dir, entry.name);
 
-      if (entry.isDirectory()) {
-        if (depth >= MAX_DEPTH) continue;
-        if (SKIP_DIRS.has(entry.name.toLowerCase())) continue;
-        queue.push({ dir: fullPath, depth: depth + 1 });
-        continue;
+        if (entry.isSymbolicLink()) continue;
+
+        if (entry.isDirectory()) {
+          if (depth >= MAX_DEPTH) continue;
+          if (SKIP_DIRS.has(entry.name.toLowerCase())) continue;
+          queue.push({ dir: fullPath, depth: depth + 1 });
+          continue;
+        }
+
+        if (!entry.isFile()) continue;
+        if (!isCandidate(home, fullPath)) continue;
+        if (queued.has(fullPath)) continue;
+        queued.add(fullPath);
+        found.push(fullPath);
       }
-
-      if (!entry.isFile()) continue;
-      if (!isCandidate(home, fullPath)) continue;
-      if (queued.has(fullPath)) continue;
-      queued.add(fullPath);
-      found.push(fullPath);
+    } catch {
+      // A listing error only skips the rest of this directory.
+    } finally {
+      try {
+        dirHandle.closeSync();
+      } catch {
+        // Already closed.
+      }
     }
   }
 
@@ -258,13 +271,21 @@ function hashFile(file, rawHashes) {
     let read = 0;
 
     stream.on('data', (chunk) => {
+      if (!hash) {
+        // Withholding the digest: one chunk is enough to prove the read
+        // succeeded (or to surface EACCES), so do not drain the whole file.
+        stream.destroy();
+        resolve({ status: 'hashed', size, sha256: null });
+        return;
+      }
+
       read += chunk.length;
       if (read > MAX_FILE_BYTES) {
         stream.destroy();
         resolve({ status: 'too-large', size });
         return;
       }
-      if (hash) hash.update(chunk);
+      hash.update(chunk);
     });
     stream.on('error', (error) => {
       const code = error && error.code;
@@ -283,8 +304,9 @@ function hashFile(file, rawHashes) {
 }
 
 function displayPath(home, file) {
-  const relative = path.relative(home, file).split(path.sep).join('/');
-  return relative.startsWith('..') ? file : `~/${relative}`;
+  const relative = path.relative(home, file);
+  if (relative === '..' || relative.startsWith(`..${path.sep}`)) return file;
+  return `~/${relative.split(path.sep).join('/')}`;
 }
 
 function formatRow(result, home) {
