@@ -55,6 +55,8 @@ pub const usage =
     \\      --enroll PROFILE read that profile's public key from the dongle,
     \\                       confirm it by holding the button down, write it
     \\                       to the key directory and exit
+    \\      --list-profiles  read the configuration as when watching, print
+    \\                       the name of each profile, one per line, and exit
     \\  -h, --help           show this help
     \\
 ;
@@ -70,6 +72,8 @@ pub const Options = struct {
     key_dir: ?[:0]const u8 = null,
     /// The profile to enrol, instead of running the daemon.
     enroll: ?[:0]const u8 = null,
+    /// Print the profiles' names instead of running the daemon.
+    list_profiles: bool = false,
     paths: std.ArrayList([*:0]const u8) = .empty,
 };
 
@@ -90,6 +94,7 @@ const Opt = enum {
     dongle,
     @"key-dir",
     enroll,
+    @"list-profiles",
     help,
 };
 
@@ -110,7 +115,7 @@ fn shortOpt(ch: u8) ?Opt {
 
 fn takesValue(opt: Opt) bool {
     return switch (opt) {
-        .recursive, .help => false,
+        .recursive, .@"list-profiles", .help => false,
         else => true,
     };
 }
@@ -120,6 +125,7 @@ fn flag(o: *Options, opt: Opt) bool {
     switch (opt) {
         .help => return true,
         .recursive => o.recursive = true,
+        .@"list-profiles" => o.list_profiles = true,
         else => unreachable,
     }
     return false;
@@ -202,6 +208,8 @@ pub fn parse(
             return invalid(msg, "--enroll takes no PATH and no --config", .{});
         if (!config.validProfile(name)) return invalid(msg, "not a profile name: {s}", .{name});
     }
+    if (o.list_profiles and o.enroll != null)
+        return invalid(msg, "--list-profiles and --enroll do not go together", .{});
     return .run;
 }
 
@@ -217,7 +225,7 @@ fn apply(o: *Options, opt: Opt, value: [:0]const u8, msg: []u8) std.mem.Allocato
         .dongle => o.dongle = value,
         .@"key-dir" => o.key_dir = value,
         .enroll => o.enroll = value,
-        .recursive, .help => unreachable,
+        .recursive, .@"list-profiles", .help => unreachable,
     }
     return null;
 }
@@ -360,4 +368,18 @@ test "paths may come from a configuration file instead of the command line" {
     try testing.expectEqual(Result.run, try parseTest(&both, &.{ "--config=/etc/p.json", "-d", "/dev/ttyACM0", "/a" }));
     try testing.expectEqualStrings("/etc/p.json", both.config.?);
     try testing.expectEqual(@as(usize, 1), both.paths.items.len);
+}
+
+test "--list-profiles" {
+    var o: Options = .{};
+    defer o.paths.deinit(testing.allocator);
+    try testing.expectEqual(Result.run, try parseTest(&o, &.{ "--list-profiles", "-f", "/etc/p.json" }));
+    try testing.expect(o.list_profiles);
+
+    var bad: Options = .{};
+    defer bad.paths.deinit(testing.allocator);
+    try testing.expect(try parseTest(&bad, &.{ "--list-profiles=yes", "-f", "/etc/p.json" }) == .invalid);
+    var both: Options = .{};
+    defer both.paths.deinit(testing.allocator);
+    try testing.expect(try parseTest(&both, &.{ "--list-profiles", "--enroll", "work", "-d", "/dev/ttyACM0" }) == .invalid);
 }

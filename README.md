@@ -47,6 +47,33 @@ logged in to see it, so the approver keeps trying until that user's desktop
 session takes the notification. A program given with `--approver` is run for
 this with `FANGUARD_APPROVAL=warning`; see `approver.sh`.
 
+### As a service
+
+`install.sh` installs fanguard as a systemd service that starts at boot,
+before anyone can log in:
+
+```sh
+zig build -Drelease
+sudo ./install.sh --user "$USER" ~/.ssh/id_ed25519
+```
+
+It installs the daemon in `/usr/local/bin`, the dialog approver in
+`/usr/local/lib/fanguard` and the service `dabao-fanguard`, and writes the
+paths given to `/etc/fanguard/protected.json` (see
+[Configuration](#configuration)). If that file is already there, it is kept as
+it is: give no path, and edit the file instead. With `--dongle`, the service
+uses the dongle; the installer installs its udev rule and enrols every profile
+of the configuration that has no key yet (see [Dongle](#dongle)). If the
+dongle is not plugged in, the service is enabled but not started.
+
+After editing the configuration: `sudo systemctl restart dabao-fanguard`. The
+log: `journalctl -u dabao-fanguard`. `sudo ./install.sh --uninstall` removes
+all of it but `/etc/fanguard`.
+
+Protect key files rather than whole folders like `~/.ssh`: every file opened
+in a watched folder needs an approval, and one `ssh` or `git push` opens
+several of them.
+
 ## Configuration
 
 Instead of on the command line, the paths to watch can be listed in a file,

@@ -20,6 +20,20 @@
 #           fanguard does not wait: this may run until there is a user to
 #           tell, and fanguard ends it when fanguard itself stops.
 
+# Started at boot, by the service, fanguard has no desktop of its own to
+# pass on. Use the one of the user this runs as, if they are logged in.
+if [ -z "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
+	rt=/run/user/$(id -u)
+	if [ -d "$rt" ]; then
+		export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-$rt}"
+		for s in "$rt"/wayland-[0-9]*; do
+			[ -S "$s" ] && { export WAYLAND_DISPLAY="${s##*/}"; break; }
+		done
+		[ -n "${XAUTHORITY:-}" ] || [ ! -f "$rt/gdm/Xauthority" ] || export XAUTHORITY="$rt/gdm/Xauthority"
+	fi
+	[ ! -S /tmp/.X11-unix/X0 ] || export DISPLAY=:0
+fi
+
 op= path= pid= uid= comm= exe= count= unwatched=
 while IFS='=' read -r k v; do
 	case "$k" in
