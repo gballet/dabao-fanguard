@@ -1,9 +1,8 @@
 # dabao-fanguard
 
 `dabao-fanguard` asks for approval whenever a watched file is opened or
-executed: with a Continue/Deny dialog, or with the press of a button on a
-hardware dongle. It uses fanotify permission events, so it runs on Linux, as
-root.
+executed: with a Continue/Deny dialog, or with the button of a hardware
+dongle. It uses fanotify permission events, so it runs on Linux, as root.
 
 The event loop and system calls are in C (`src/daemon.c`). The command line,
 the configuration file and every string that comes from outside (`/proc`,
@@ -86,11 +85,15 @@ also has a key of its own; see [Profiles](#profiles).
 The dongle is a [Dabao](https://baochip.com/) board running a small
 [Xous](https://github.com/betrusted-io/xous-core/) app (`dongle/`). For every
 request the daemon sends it the SHA-256 of the request and the name of the
-file's profile; when its button is pressed, the dongle signs that hash with
-the Ed25519 key it holds for that profile. It generated its keys itself. The
-daemon allows the access only if the signature verifies under the public key
-enrolled for the file's profile. The dialog still appears, to say what is
-being asked, but it can only deny.
+file's profile. The button answers:
+
+- **held down for 2 seconds, it approves**: the dongle signs that hash with
+  the Ed25519 key it holds for that profile;
+- **pressed briefly, it denies**, at once.
+
+The dongle generated its keys itself. The daemon allows the access only if
+the signature verifies under the public key enrolled for the file's profile.
+The dialog still appears, to say what is being asked, but it can only deny.
 
 ### 1. Build the firmware
 
@@ -151,7 +154,8 @@ firmware, flash the images from
 
 A push button between PB1 (header pin 29) and GND (header pin 28, right next
 to it). Without a button, touch the two pins together with a paperclip: that
-is a press.
+is a press, for as long as they touch. Contact that drops out for less than
+30 ms does not end it.
 
 ### 4. Set up the host
 
@@ -168,9 +172,9 @@ sudo zig-out/bin/dabao-fanguard --dongle /dev/fanguard-dongle --enroll work
 The udev rule makes the dongle's serial port root-only, keeps ModemManager
 away from it and names it `/dev/fanguard-dongle`. `--enroll PROFILE` stores
 the public half of the dongle's key for that profile in
-`/etc/fanguard/PROFILE.pub`, after a press of the button to confirm. Enrol
-every profile that the configuration names; the dongle has keys for
-`personal` and `work`.
+`/etc/fanguard/PROFILE.pub`, after the button has been held down for 2
+seconds to confirm. Enrol every profile that the configuration names; the
+dongle has keys for `personal` and `work`.
 
 ### 5. Run
 
@@ -182,11 +186,11 @@ sudo zig-out/bin/dabao-fanguard --dongle /dev/fanguard-dongle --user "$USER"
 
 The dongle has one key per profile. The daemon names the profile of the file
 when it asks for a signature, and the dongle signs with that profile's key
-when its button is pressed. The press is the same for every profile, and
+when its button is held down. The gesture is the same for every profile, and
 there is nothing to switch.
 
 - The dialog names the profile next to the file, so you can see whether a
-  `personal` or a `work` file is being asked for before you press.
+  `personal` or a `work` file is being asked for before you answer.
 - A signature made with one profile's key does not allow a file of another
   profile: the daemon checks it against the key enrolled for the file's own
   profile.
@@ -194,16 +198,21 @@ there is nothing to switch.
   or linked afterwards. A file that ends up in the watched folders of two
   profiles needs the approval of both, one after the other.
 
-### What a press proves, and what it does not
+### What the button proves, and what it does not
 
 - The dongle has no display. The user learns which file is asked for from
   the dialog on the host, and a program running as the same user could cover
-  or imitate that dialog. A press says "someone pressed for the request that
-  was pending", as with other touch-to-confirm keys.
-- The press must start after the request arrived.
-- One press allows one open of a file, or one run of a program (the few opens
-  that make up running it count as one). The same process opening the same
-  file again needs another press.
+  or imitate that dialog. Approving says "someone held the button down for
+  the request that was pending", as with other touch-to-confirm keys.
+- Approving takes a deliberate 2 seconds; a touch by accident, or a press
+  let go sooner, denies.
+- The press must start after the request arrived: a button that is already
+  down neither approves nor denies until it has been let go and pressed
+  again.
+- One press answers one request: approving allows one open of a file, or one
+  run of a program (the few opens that make up running it count as one). The
+  same process opening the same file again needs the button again. A denial
+  is remembered for `--cache` seconds, for that process and file.
 - The dialog program can deny but not allow, and it is itself refused every
   watched file. Neither it nor the dongle's device may be inside a watched
   folder.
@@ -214,7 +223,7 @@ there is nothing to switch.
   that flashing needs PROG held down while plugging in.
 - The dongle signs with the key of whichever profile the computer names, and
   has no display to say which. Profiles tell you what is being asked; they do
-  not limit what a press can allow.
+  not limit what the button can allow.
 
 ## Test
 

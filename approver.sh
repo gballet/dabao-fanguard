@@ -7,11 +7,12 @@
 # $FANGUARD_PROFILE names the profile that the file belongs to. What the exit
 # status means depends on $FANGUARD_APPROVAL, both set by fanguard:
 #   dialog  Continue/Deny dialog. exit 0: allow, anything else: deny.
-#   dongle  The dongle's button allows, by signing with its key for that
-#           profile; this dialog only tells the user what is being asked,
-#           and offers "Deny". exit 0: keep waiting for the button, anything
-#           else: deny now. fanguard closes the dialog once the button is
-#           pressed or the request times out.
+#   dongle  The dongle's button decides: held down for 2 seconds it allows,
+#           by signing with its key for that profile; pressed briefly it
+#           denies. This dialog only tells the user what is being asked, and
+#           offers "Deny" too. exit 0: keep waiting for the button, anything
+#           else: deny now. fanguard closes the dialog once the button has
+#           answered or the request times out.
 #   warning Not a request: fanguard has started, but some of the paths it
 #           was given cannot be watched. stdin has "count=N" and one
 #           "unwatched=PATH" line for each, whatever their profile:
@@ -88,7 +89,8 @@ title="fanguard: access request"
 if [ "${FANGUARD_APPROVAL:-dialog}" = dongle ]; then
 	msg="$msg
 
-Press the button on your fanguard dongle to allow, with its \"$profile\" key."
+On your fanguard dongle, hold the button down for 2 seconds to allow, with its \"$profile\" key.
+A short press denies."
 	if [ -z "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
 		# No screen to show a dialog on: the button still works.
 		echo "fanguard: $msg" >&2

@@ -12,12 +12,12 @@
  *   - without it, an external "approver" program: it gets the request on
  *     stdin, and exit status 0 allows, anything else denies;
  *   - with it, the fanguard dongle: it gets the SHA-256 of the request and
- *     signs it when its button is pressed. Only a signature that verifies
- *     under the public key enrolled for the file's profile allows. The
- *     approver still runs, to show the request, but can only deny (exit
- *     status other than 0). So an approver that has been tampered with cannot
- *     approve anything, and an old signature cannot be used again (the nonce
- *     is new every time).
+ *     signs it when its button is held down for 2 seconds; a short press
+ *     denies. Only a signature that verifies under the public key enrolled
+ *     for the file's profile allows. The approver still runs, to show the
+ *     request, but can only deny (exit status other than 0). So an approver
+ *     that has been tampered with cannot approve anything, and an old
+ *     signature cannot be used again (the nonce is new every time).
  * Either way the access is denied after --timeout seconds.
  *
  * The dongle has a key for each profile. A request names the profile of its
@@ -528,7 +528,8 @@ static int dongle_fd = -1;
 
 struct dongle_reply {
 	bool armed;         /* the dongle has the request, waiting for the button */
-	bool approved;      /* button pressed, signature verified */
+	bool approved;      /* button held down, signature verified */
+	bool refused;       /* button pressed briefly: the user says no */
 	bool denied;        /* the dongle gave up on the request */
 	bool bad_signature; /* signed by a key other than the expected one */
 	bool pubkey;        /* the dongle reported the key of the profile asked about */
@@ -605,6 +606,7 @@ static void dongle_read(const struct fg_dongle_expect *expect, uint8_t *pubkey_o
 		case FG_DONGLE_NONE: return;
 		case FG_DONGLE_ARMED: r->armed = true; break;
 		case FG_DONGLE_APPROVED: r->approved = true; break;
+		case FG_DONGLE_REFUSED: r->refused = true; break;
 		case FG_DONGLE_DENIED: r->denied = true; break;
 		case FG_DONGLE_BAD_SIGNATURE: r->bad_signature = true; break;
 		case FG_DONGLE_PUBKEY: r->pubkey = true; break;
@@ -614,7 +616,7 @@ static void dongle_read(const struct fg_dongle_expect *expect, uint8_t *pubkey_o
 
 static bool dongle_answered(const struct dongle_reply *r)
 {
-	return r->approved || r->denied || r->bad_signature || r->pubkey;
+	return r->approved || r->refused || r->denied || r->bad_signature || r->pubkey;
 }
 
 /* Sends cmd, again every DONGLE_RESEND_MS until the dongle confirms it, and
@@ -645,8 +647,8 @@ static bool dongle_ask(const char *cmd, size_t len, const struct fg_dongle_expec
 
 /* --enroll: stores the public key that the dongle on cfg.dongle has for a
  * profile in the key directory. A signature over a random challenge, which
- * needs a button press, shows that the dongle holds the matching private key
- * and that the button works. */
+ * needs the button held down, shows that the dongle holds the matching
+ * private key and that the button works. */
 static int enroll(const char *name)
 {
 	const struct fg_str profile = cstr(name);
@@ -676,15 +678,16 @@ static int enroll(const char *name)
 		return 1;
 	len = fg_dongle_sign_cmd(profile, challenge, cmd, sizeof cmd);
 	expect = (struct fg_dongle_expect){ .digest = challenge, .pubkey = pubkey };
-	fprintf(stderr, "Press the button on the dongle to confirm (within %d seconds)...\n",
-		cfg.timeout_s);
+	fprintf(stderr, "Hold the dongle's button down for 2 seconds to confirm "
+			"(within %d seconds)...\n", cfg.timeout_s);
 	bool answered = dongle_ask(cmd, len, &expect, NULL, (int64_t)cfg.timeout_s * 1000, &r);
 	if (!r.approved) {
 		if (!answered)
 			dongle_send(FG_DONGLE_CANCEL, sizeof FG_DONGLE_CANCEL - 1);
 		fprintf(stderr, "fanguard: %s, nothing enrolled\n",
 			r.bad_signature ? "the dongle's signature does not match its key" :
-					  "the button was not pressed");
+			r.refused ? "the button was let go too soon" :
+				    "the button was not held down");
 		return 1;
 	}
 
@@ -794,7 +797,8 @@ static void exec_approver(int in_fd, const char *mode, const char *profile)
 }
 
 /* May the file of profile p that req describes be accessed? The approver
- * says, or with a dongle the button: the dongle signs with p's key. */
+ * says, or with a dongle the button: held down, the dongle signs with p's
+ * key; pressed briefly, it denies. */
 static bool decide(const struct profile *p, const char *req, size_t reqlen)
 {
 	uint8_t digest[FG_DIGEST_LEN];
@@ -844,7 +848,7 @@ static bool decide(const struct profile *p, const char *req, size_t reqlen)
 		if (stop)
 			why = "interrupted";
 		else if (left <= 0)
-			why = cfg.dongle ? "the button was not pressed in time" : "approver timed out";
+			why = cfg.dongle ? "the button was not touched in time" : "approver timed out";
 		else if (cfg.dongle && dongle_fd < 0)
 			why = "dongle not connected";
 		if (why)
@@ -891,7 +895,9 @@ static bool decide(const struct profile *p, const char *req, size_t reqlen)
 			dongle_read(&expect, NULL, &dongle);
 			if (dongle.approved) {
 				allow = true;
-				why = "button pressed";
+				why = "button held down";
+			} else if (dongle.refused) {
+				why = "denied with the button";
 			} else if (dongle.bad_signature) {
 				why = "signed by a key that is not the enrolled one";
 			} else if (dongle.denied) {

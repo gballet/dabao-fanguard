@@ -34,8 +34,10 @@ pub const Event = enum(c_uint) {
     none = c.FG_DONGLE_NONE,
     /// The dongle has the request and is waiting for the button.
     armed = c.FG_DONGLE_ARMED,
-    /// The button was pressed and the signature verifies.
+    /// The button was held down and the signature verifies.
     approved = c.FG_DONGLE_APPROVED,
+    /// The button was pressed briefly: the user denies the request.
+    refused = c.FG_DONGLE_REFUSED,
     /// The dongle gave up on the request (timeout, cancelled, replaced).
     denied = c.FG_DONGLE_DENIED,
     /// A signature for the request that does not verify under the enrolled key.
@@ -82,7 +84,10 @@ pub fn classify(line: []const u8, expect: Expect, pubkey_out: ?*[pubkey_len]u8) 
     if (!std.mem.eql(u8, &got, want)) return .none;
 
     if (std.mem.eql(u8, verb, "ARMED")) return if (words.next() == null) .armed else .none;
-    if (std.mem.eql(u8, verb, "DENY")) return .denied;
+    if (std.mem.eql(u8, verb, "DENY")) {
+        const reason = words.next() orelse return .denied;
+        return if (std.mem.eql(u8, reason, "button")) .refused else .denied;
+    }
     if (std.mem.eql(u8, verb, "SIG")) {
         const sig = parseHex(sig_len, words.next() orelse return .none) orelse return .none;
         if (words.next() != null) return .none;
@@ -260,6 +265,9 @@ test "armed and deny lines" {
     try testing.expectEqual(Event.armed, event("FG2 ARMED " ++ kat_digest_hex, signing));
     try testing.expectEqual(Event.denied, event("FG2 DENY " ++ kat_digest_hex ++ " timeout", signing));
     try testing.expectEqual(Event.denied, event("FG2 DENY " ++ kat_digest_hex, signing));
+    try testing.expectEqual(Event.refused, event("FG2 DENY " ++ kat_digest_hex ++ " button", signing));
+    // a denial by the button of another request is not about this one
+    try testing.expectEqual(Event.none, event("FG2 DENY " ++ kat_digest_hex ++ " button", .{ .digest = &kat_pubkey }));
 }
 
 test "a public key counts only for the profile asked about" {

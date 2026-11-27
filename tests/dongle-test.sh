@@ -11,10 +11,10 @@
 #
 # Two profiles are watched: "personal" (the folder vault) and "work" (the
 # folder office). The test approver never denies, except where a check below
-# says so. So an access succeeds exactly when the simulated button is pressed
-# and the key that signs is the one enrolled for the file's profile. fanguard
-# runs with its default decision cache, which must not let a press count
-# twice.
+# says so. So an access succeeds exactly when the simulated button is held
+# down for 2 seconds and the key that signs is the one enrolled for the file's
+# profile; a shorter press denies. fanguard runs with its default decision
+# cache, which must not let a press count twice.
 
 set -u
 export LC_ALL=C
@@ -98,10 +98,11 @@ button() { # name, then pairs of seconds: wait, hold down
 	done) &
 	PRESS_PID=$!
 }
-press() { button "$1" "$2" 0.3; } # name, seconds from now
+hold() { button "$1" "$2" 2.4; } # name, seconds from now: long enough to approve
+tap() { button "$1" "$2" 0.3; }  # name, seconds from now: a short press
 start() { # log name, dongle name, key directory
 	log=$W/$1.log
-	"$FANGUARD" -a $APPROVER -t 4 --dongle "$W/$2.tty" --key-dir "$W/$3" \
+	"$FANGUARD" -a $APPROVER -t 6 --dongle "$W/$2.tty" --key-dir "$W/$3" \
 		--config "$W/protected.json" 2>"$log" &
 	FPID=$!
 	for _ in $(seq 25); do
@@ -133,25 +134,37 @@ denied() { # name, command...: fanguard must refuse
 		ok "$name"
 	fi
 }
+denied_at_once() { # as denied, and well before the time is up
+	t0=$(date +%s%N)
+	denied "$@"
+	[ $((($(date +%s%N) - t0) / 1000000)) -lt 3000 ] || fail "$1: only when the time was up"
+}
 
-# ---- enrolling: the key of each profile, confirmed with a press
-enroll() { # seconds to wait for the press, profile, log name
+# ---- enrolling: the key of each profile, confirmed by holding the button
+enroll() { # seconds to wait for the button, profile, log name
 	"$FANGUARD" -t "$1" --dongle "$W/a.tty" --key-dir "$W/keys" --enroll "$2" 2>"$W/enroll-$3.log"
 }
 
 start_sim a
 if enroll 2 personal none || [ -e "$W/keys/personal.pub" ]; then
-	fail "enrolling without a button press: a key was stored"
+	fail "enrolling without touching the button: a key was stored"
 else
-	ok "enrolling without a button press stores nothing"
+	ok "enrolling without touching the button stores nothing"
 fi
 stop_sim
 
 start_sim a
+tap a 0.5
+if enroll 5 personal tap || [ -e "$W/keys/personal.pub" ]; then
+	fail "enrolling with a short press: a key was stored"
+else
+	ok "enrolling with a short press stores nothing"
+fi
+wait $PRESS_PID
 for profile in personal work; do
-	press a 1
+	hold a 0.5
 	if enroll 5 $profile $profile && grep -Eqx '[0-9a-f]{64}' "$W/keys/$profile.pub"; then
-		ok "enrolling $profile with a button press stores its key"
+		ok "enrolling $profile with the button held down stores its key"
 	else
 		fail "enrolling $profile"
 		cat "$W/enroll-$profile.log"
@@ -166,31 +179,38 @@ else
 	ok "each profile has a key of its own"
 fi
 
-# ---- approving
+# ---- approving and denying
 start_sim a
 start approve a keys
-press a 1
-allowed "a button press allows" SECRET-vault as_user cat "$D/secret"
+hold a 0.5
+allowed "holding the button down allows" SECRET-vault as_user cat "$D/secret"
 wait $PRESS_PID
-denied "no button press: denied when the time is up" as_user cat "$D/secret"
+tap a 0.5
+denied_at_once "a short press denies" as_user cat "$D/secret"
+wait $PRESS_PID
+grep -q 'DENIED (denied with the button)' "$W/approve.log" || fail "the log does not show the denial by button"
+button a 0.5 1.5
+denied_at_once "a press let go before the 2 seconds are up denies" as_user cat "$D/secret"
+wait $PRESS_PID
+denied "button not touched: denied when the time is up" as_user cat "$D/secret"
 denied "root needs the button as well" cat "$D/secret"
 
 echo 1 >"$W/a.button"
 sleep 0.3
-denied "a button held down before the request does not count" as_user cat "$D/secret"
+denied "a button held down since before the request does not allow" as_user cat "$D/secret"
 echo 0 >"$W/a.button"
 
-press a 1
+hold a 0.5
 denied "the approver can deny, whatever the button does" as_user cat "$D/refused"
 wait $PRESS_PID
 sleep 0.5
-press a 1
+hold a 0.5
 allowed "one press allows one read: the first" SECRET-vault as_user cat "$D/secret"
 denied "one press allows one read: the second" as_user cat "$D/secret"
 wait $PRESS_PID
 
 # The same process opens the file twice: the cache must not allow the second.
-press a 1
+hold a 0.5
 allowed "one press allows one open, also to the same process" SECRET-vault \
 	as_user sh -c "read -r a <'$D/secret'; echo \"\$a\"
 		{ read -r b <'$D/secret'; } 2>/dev/null; echo \"\$b\""
@@ -205,24 +225,24 @@ else
 fi
 
 # The approver denies at the same moment as the signature arrives: fanguard
-# is stopped while the button is pressed and the approver exits.
+# is stopped while the button is held down and the approver exits.
 as_user cat "$D/late" >"$W/late.out" 2>&1 &
 LATE_PID=$!
 sleep 1
 kill -STOP $FPID
-echo 1 >"$W/a.button"; sleep 0.3; echo 0 >"$W/a.button"
+echo 1 >"$W/a.button"; sleep 2.4; echo 0 >"$W/a.button"
 touch "$W/deny-now"
 sleep 0.5
 kill -CONT $FPID
 if wait $LATE_PID || ! grep -q 'Operation not permitted' "$W/late.out"; then
-	fail "the approver's denial lost against a button press: $(cat "$W/late.out")"
+	fail "the approver's denial lost against the button: $(cat "$W/late.out")"
 else
-	ok "the approver's denial stands against a simultaneous button press"
+	ok "the approver's denial stands against a simultaneous approval by button"
 fi
 
 # The signature is there before fanguard has read that the dongle got the
 # request: the dongle is cut off while fanguard asks, then fanguard is stopped
-# while the dongle answers and the button is pressed. The approver is shown
+# while the dongle answers and the button is held down. The approver is shown
 # the request all the same, and its denial stands.
 buffered() { # file to read
 	asked=$(grep -c "request: open $1 " "$W/approve.log")
@@ -237,33 +257,33 @@ buffered() { # file to read
 	kill -STOP $FPID
 	kill -CONT $SIM_PID
 	sleep 0.3
-	echo 1 >"$W/a.button"; sleep 0.3; echo 0 >"$W/a.button"
+	echo 1 >"$W/a.button"; sleep 2.4; echo 0 >"$W/a.button"
 	sleep 0.3
 	kill -CONT $FPID
 	wait $BUF_PID
 }
 : >"$W/shown"
-allowed "a press that fanguard reads late allows" SECRET-vault buffered "$D/secret"
+allowed "an approval that fanguard reads late allows" SECRET-vault buffered "$D/secret"
 if grep -qx "personal path=$D/secret" "$W/shown"; then
 	ok "... after the approver was shown the request"
 else
-	fail "a press that fanguard read late allowed a request nobody was shown"
+	fail "an approval that fanguard read late allowed a request nobody was shown"
 fi
 denied "... and not what the approver denies" buffered "$D/refused"
 
 # ---- running programs: one exec is one press, whatever opens it takes
-press a 1
+hold a 0.5
 allowed "one press runs a program" hello as_user "$D/say" hello
 wait $PRESS_PID
 denied "running it again needs another press" as_user "$D/say" hello
-press a 1
+hold a 0.5
 allowed "one press runs a script" script-ran as_user "$D/run.sh"
 wait $PRESS_PID
 denied "running the script again needs another press" as_user "$D/run.sh"
 
-# ---- profiles: the same press, the key of the file's profile
-press a 1
-allowed "a press allows a file of the other profile as well" SECRET-office as_user cat "$O/plans"
+# ---- profiles: the same gesture, the key of the file's profile
+hold a 0.5
+allowed "the button allows a file of the other profile as well" SECRET-office as_user cat "$O/plans"
 wait $PRESS_PID
 if grep -qx "work path=$O/plans" "$W/shown"; then
 	ok "the approver is told which profile a file belongs to"
@@ -275,10 +295,10 @@ fi
 # folder of the other profile it belongs to both, and takes a press for each.
 as_user mv "$O/moved" "$D/moved"
 sleep 0.5
-press a 1
+hold a 0.5
 denied "one press does not allow a file of two profiles" as_user cat "$D/moved"
 wait $PRESS_PID
-button a 1 0.3 1 0.3
+button a 0.5 2.4 1 2.4
 allowed "... a press for each profile does" SECRET-moved as_user cat "$D/moved"
 wait $PRESS_PID
 if grep -q "request: open $D/moved (profile work)" "$W/approve.log" &&
@@ -292,11 +312,11 @@ fi
 stop_sim
 denied "dongle unplugged: denied" as_user cat "$D/secret"
 start_sim a
-press a 1
-allowed "dongle plugged in again: a button press allows" SECRET-vault as_user cat "$D/secret"
+hold a 0.5
+allowed "dongle plugged in again: the button allows" SECRET-vault as_user cat "$D/secret"
 wait $PRESS_PID
 stop_fanguard
-grep -q 'ALLOWED (button pressed)' "$W/approve.log" || fail "the log does not show the button press"
+grep -q 'ALLOWED (button held down)' "$W/approve.log" || fail "the log does not show the approval by button"
 
 # ---- each profile has its own key: with the two public keys exchanged, the
 # dongle's signatures are by the wrong one
@@ -304,7 +324,7 @@ mkdir "$W/swapped"
 cp "$W/keys/personal.pub" "$W/swapped/work.pub"
 cp "$W/keys/work.pub" "$W/swapped/personal.pub"
 start swapped a swapped
-press a 1
+hold a 0.5
 denied "a signature by the key of another profile does not allow" as_user cat "$D/secret"
 wait $PRESS_PID
 stop_fanguard
@@ -314,8 +334,8 @@ grep -q 'not the enrolled one' "$W/swapped.log" || fail "the log does not name t
 # ---- another dongle, whose keys are not the enrolled ones
 start_sim b
 start other b keys
-press b 1
-denied "a press on a dongle that is not enrolled does not allow" as_user cat "$D/secret"
+hold b 0.5
+denied "the button of a dongle that is not enrolled does not allow" as_user cat "$D/secret"
 wait $PRESS_PID
 stop_fanguard
 stop_sim
