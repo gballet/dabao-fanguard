@@ -17,17 +17,21 @@ bounds-checked slices (`src/args.zig`, `src/config.zig`, `src/text.zig`,
 zig build -Drelease
 ```
 
-`-Drelease` builds in ReleaseSafe mode, which keeps Zig's bounds checks. The
-executable is written to `zig-out/bin/dabao-fanguard`.
+It needs Zig 0.16. `-Drelease` builds in ReleaseSafe mode, which keeps Zig's
+bounds checks. The executable is written to `zig-out/bin/dabao-fanguard`.
 
 ## Run
 
-Install the dialog approver at its default path, then watch a folder:
+Install fanguard and the dialog approver, then watch a folder:
 
 ```sh
+sudo install -D -m 755 zig-out/bin/dabao-fanguard /usr/local/sbin/dabao-fanguard
 sudo install -D -m 755 approver.sh /usr/local/lib/fanguard/approve-dialog.sh
-sudo zig-out/bin/dabao-fanguard --user "$USER" ~/.ssh
+sudo dabao-fanguard --user "$USER" ~/.ssh
 ```
+
+fanguard refuses to start from `zig-out/` in your home folder: see
+[Self-protection](#self-protection).
 
 The daemon runs in the foreground until it receives `SIGINT` or `SIGTERM`.
 See `--help` for the options.
@@ -68,7 +72,7 @@ be in.
 
 ```sh
 sudo install -D -m 644 protected.json /etc/fanguard/protected.json
-sudo zig-out/bin/dabao-fanguard --user "$USER"
+sudo dabao-fanguard --user "$USER"
 ```
 
 `/etc/fanguard/protected.json` is read when no path is given on the command
@@ -161,8 +165,8 @@ Once:
 sudo install -m 644 dongle/70-fanguard-dongle.rules /etc/udev/rules.d/
 sudo udevadm control --reload && sudo udevadm trigger
 sudo mkdir -p /etc/fanguard
-sudo zig-out/bin/dabao-fanguard --dongle /dev/fanguard-dongle --enroll personal
-sudo zig-out/bin/dabao-fanguard --dongle /dev/fanguard-dongle --enroll work
+sudo dabao-fanguard --dongle /dev/fanguard-dongle --enroll personal
+sudo dabao-fanguard --dongle /dev/fanguard-dongle --enroll work
 ```
 
 The udev rule makes the dongle's serial port root-only, keeps ModemManager
@@ -175,7 +179,7 @@ every profile that the configuration names; the dongle has keys for
 ### 5. Run
 
 ```sh
-sudo zig-out/bin/dabao-fanguard --dongle /dev/fanguard-dongle --user "$USER"
+sudo dabao-fanguard --dongle /dev/fanguard-dongle --user "$USER"
 ```
 
 ### Profiles
@@ -215,6 +219,29 @@ there is nothing to switch.
 - The dongle signs with the key of whichever profile the computer names, and
   has no display to say which. Profiles tell you what is being asked; they do
   not limit what a press can allow.
+
+## Self-protection
+
+Whoever can change the files fanguard trusts gets past it: an approver of
+theirs approves everything without a dongle (and runs as root without
+`--user`), a dongle key of theirs lets their own dongle sign, and an
+executable of theirs is what root starts next time, and a configuration file
+of theirs leaves out what it likes. So fanguard refuses to start unless each
+of these is owned by root and writable only by root:
+
+- its own executable,
+- the approver,
+- the configuration file,
+- with `--dongle`, each profile's dongle key and the dongle's device path,
+
+and the same goes for every folder and symlink on the way to them (whoever
+can write to a folder can swap the file inside it). A folder with the sticky
+bit, such as `/tmp`, is fine as long as the entry in it is root's. The
+dongle's device must also be readable and writable by root alone, as the udev
+rule sets it up; it is checked again each time the dongle is plugged back in.
+
+This protects fanguard from other users, including the user whose files it
+watches. It does not protect it from root.
 
 ## Demonstrator
 

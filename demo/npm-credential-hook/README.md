@@ -124,12 +124,12 @@ The test suite asserts the no-network and no-content-leak properties.
 
 ## Testing `dabao-fanguard` with it
 
-On a Linux host with `dabao-fanguard` built (see the
-[main README](../../README.md)):
+On a Linux host with `dabao-fanguard` built and installed (see the
+[main README](../../README.md); fanguard refuses to start from `zig-out/`):
 
 ```sh
-# terminal 1 — from the repository root, gate the files a stealer wants
-sudo zig-out/bin/dabao-fanguard --user "$USER" ~/.ssh ~/.aws ~/.npmrc ~/.config/gh
+# terminal 1 — gate the files a stealer wants
+sudo dabao-fanguard --user "$USER" ~/.ssh ~/.aws ~/.npmrc ~/.config/gh
 
 # terminal 2 — run the “attack” against the real home
 cd demo/npm-credential-hook

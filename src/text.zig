@@ -79,6 +79,20 @@ pub fn joinPath(dir: []const u8, name: []const u8, out: []u8) ?[:0]u8 {
     return std.fmt.bufPrintZ(out, "{s}/{s}", .{ dir, name }) catch null;
 }
 
+pub const Component = struct { start: usize, end: usize };
+
+/// The next component of `path` after byte `from`: the bytes after the next
+/// run of slashes, up to the slash (or end) that follows them. null when
+/// only slashes, or nothing, are left. path[0..end] is then the path up to
+/// and including that component, and path[0..start] the folder holding it.
+pub fn nextComponent(path: []const u8, from: usize) ?Component {
+    var start = @min(from, path.len);
+    while (start < path.len and path[start] == '/') start += 1;
+    if (start == path.len) return null;
+    const end = std.mem.indexOfScalarPos(u8, path, start, '/') orelse path.len;
+    return .{ .start = start, .end = end };
+}
+
 // Layout of the record after a FAN_REPORT_DFID_NAME event (linux/fanotify.h):
 //   struct fanotify_event_info_header { u8 info_type; u8 pad; u16 len; }
 //   __kernel_fsid_t fsid;                                    (8 bytes)
@@ -193,6 +207,13 @@ export fn fg_join_path(dir: c.struct_fg_str, name: c.struct_fg_str, out: [*c]u8,
     return path.len;
 }
 
+export fn fg_next_component(path: c.struct_fg_str, from: usize, start: [*c]usize, end: [*c]usize) bool {
+    const comp = nextComponent(slice(path), from) orelse return false;
+    start.* = comp.start;
+    end.* = comp.end;
+    return true;
+}
+
 export fn fg_dfid_name(record: c.struct_fg_str, info_type: u8, name: [*c]c.struct_fg_str) bool {
     name.* = str(dfidName(slice(record), info_type) orelse return false);
     return true;
@@ -282,6 +303,36 @@ test "joinPath needs room for the NUL" {
     var buf: [6]u8 = undefined;
     try testing.expectEqualStrings("ab/cd", joinPath("ab", "cd", &buf).?);
     try testing.expectEqual(@as(?[:0]u8, null), joinPath("ab", "cde", &buf));
+}
+
+test "nextComponent walks a path one entry at a time" {
+    const path = "/usr//local/lib/";
+    var parts: [4][]const u8 = undefined;
+    var parents: [4][]const u8 = undefined;
+    var n: usize = 0;
+    var end: usize = 0;
+    while (nextComponent(path, end)) |comp| : (n += 1) {
+        parts[n] = path[0..comp.end];
+        parents[n] = path[0..comp.start];
+        end = comp.end;
+    }
+    try testing.expectEqual(@as(usize, 3), n);
+    try testing.expectEqualStrings("/usr", parts[0]);
+    try testing.expectEqualStrings("/usr//local", parts[1]);
+    try testing.expectEqualStrings("/usr//local/lib", parts[2]);
+    try testing.expectEqualStrings("/", parents[0]);
+    try testing.expectEqualStrings("/usr//", parents[1]);
+    try testing.expectEqualStrings("/usr//local/", parents[2]);
+}
+
+test "nextComponent has nothing for the root, an empty path or an offset past the end" {
+    try testing.expectEqual(@as(?Component, null), nextComponent("/", 0));
+    try testing.expectEqual(@as(?Component, null), nextComponent("///", 0));
+    try testing.expectEqual(@as(?Component, null), nextComponent("", 0));
+    try testing.expectEqual(@as(?Component, null), nextComponent("/a", 99));
+    const rel = nextComponent("a/b", 0).?;
+    try testing.expectEqual(@as(usize, 0), rel.start);
+    try testing.expectEqual(@as(usize, 1), rel.end);
 }
 
 fn dfidRecord(buf: []u8, len: u16, handle_bytes: u32, name: []const u8) []u8 {

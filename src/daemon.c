@@ -209,6 +209,8 @@ static const char *esc(const char *s)
 static void drain_notifications(struct profile *p);
 static bool scan_pending(void);
 static void scan_step(int budget);
+static bool root_only_path_ok(const char *what, const char *path, bool may_be_missing);
+static void require_root_only(const char *what, const char *path, bool may_be_missing);
 
 /* ------------------------------------------------------- kernel response */
 
@@ -557,6 +559,18 @@ static bool dongle_ready(void)
 		logmsg("cannot open dongle %s: %s", esc(cfg.dongle), strerror(errno));
 		return false;
 	}
+	/* Checked on every open, since the device comes back with every replug.
+	 * Whoever else can write to it can send the dongle commands (or, during
+	 * --enroll, answer in its place); whoever else can read it sees what it
+	 * signs. The udev rule makes it root's, mode 0600. */
+	struct stat st;
+	if (fstat(fd, &st) < 0 || !S_ISCHR(st.st_mode) || st.st_uid != 0 ||
+	    (st.st_mode & (S_IRWXG | S_IRWXO))) {
+		logmsg("refusing dongle %s: it must be a character device that only root "
+		       "can read and write (see dongle/70-fanguard-dongle.rules)", esc(cfg.dongle));
+		close(fd);
+		return false;
+	}
 	struct termios t;
 	if (tcgetattr(fd, &t) == 0) {
 		/* Raw bytes, no modem control, and nobody else may open it. */
@@ -664,6 +678,8 @@ static int enroll(const char *name)
 			path);
 		return 1;
 	}
+	/* Whoever can write to the key's folder could swap the key afterwards. */
+	require_root_only("dongle key", path, true);
 	if (!dongle_ready())
 		return 1;
 	size_t len = fg_dongle_pubkey_cmd(profile, cmd, sizeof cmd);
@@ -704,6 +720,9 @@ int64_t fg_read_trusted_file(const char *what, const char *path, char *buf, size
 {
 	struct stat st;
 	size_t len = 0;
+	/* A missing file is reported below, as a file that cannot be read. */
+	if (!root_only_path_ok(what, path, true))
+		return -1;
 	int fd = open(path, O_RDONLY | O_CLOEXEC);
 	if (fd < 0 || fstat(fd, &st) < 0)
 		goto unreadable;
@@ -1344,7 +1363,129 @@ static void drain_notifications(struct profile *p)
 #endif
 }
 
-/* ------------------------------------------------------------- setup */
+/* ------------------------------------------------------ self-protection */
+/*
+ * fanguard trusts a few files: its own executable, the approver, and with a
+ * dongle the enrolled public key and the dongle's device. Whoever can change
+ * one of them gets past fanguard: an approver they wrote approves every
+ * request without a dongle (and runs as root without --user), a key of
+ * theirs lets their own dongle sign, and an executable of theirs is what
+ * root starts next time. So each must be root's and writable only by root,
+ * and so must every folder on the way to it: whoever can write to a folder
+ * can rename the file in it away and put another in its place, whatever the
+ * file's own mode. A folder that others may write to is fine if it has the
+ * sticky bit, as /tmp does: then only the owner of an entry, root here, can
+ * rename or remove it. Symlinks on the way must be root's too, and the path
+ * to their target is checked the same way.
+ *
+ * This is checked at startup, before any mark exists. Once these files are
+ * safe from other users, only root can change them; fanguard does not try
+ * to defend against root.
+ */
+
+#define MAX_LINKS 16 /* symlinks followed while checking one path */
+
+static bool fail_why(char *why, size_t whysz, const char *fmt, const char *path)
+{
+	snprintf(why, whysz, fmt, esc(path));
+	return false;
+}
+
+/* Checks every entry on the way to path, the last one included; if
+ * may_be_missing, the last one need not exist (yet). On failure, says why in
+ * why[whysz]. */
+static bool root_only_path(struct fg_str path, bool may_be_missing, int *links, char *why,
+			   size_t whysz)
+{
+	char prefix[PATH_MAX];
+	struct stat st;
+	if (path.len == 0 || path.ptr[0] != '/' || path.len >= sizeof prefix) {
+		snprintf(why, whysz, "not an absolute path of at most %d bytes", PATH_MAX - 1);
+		return false;
+	}
+	if (stat("/", &st) < 0 || st.st_uid != 0 || (st.st_mode & (S_IWGRP | S_IWOTH)))
+		return fail_why(why, whysz, "%s can be written by users other than root", "/");
+
+	size_t start, end = 0, next_start, next_end;
+	while (fg_next_component(path, end, &start, &end)) {
+		bool last = !fg_next_component(path, end, &next_start, &next_end);
+		memcpy(prefix, path.ptr, end);
+		prefix[end] = '\0';
+		if (lstat(prefix, &st) < 0) {
+			if (last && may_be_missing && errno == ENOENT)
+				return true;
+			snprintf(why, whysz, "cannot check %s: %s", esc(prefix), strerror(errno));
+			return false;
+		}
+		if (st.st_uid != 0)
+			return fail_why(why, whysz, "%s is not owned by root", prefix);
+
+		if (S_ISLNK(st.st_mode)) {
+			/* A symlink's own mode means nothing; where it points
+			 * must pass the same test. */
+			char target[PATH_MAX], joined[PATH_MAX];
+			struct fg_str t;
+			if (++*links > MAX_LINKS)
+				return fail_why(why, whysz, "too many symlinks on the way to %s",
+						prefix);
+			if (!read_link(prefix, target, sizeof target, &t) || t.len == 0)
+				return fail_why(why, whysz, "cannot read symlink %s", prefix);
+			if (t.ptr[0] != '/') {
+				/* Relative to the folder that holds the link. */
+				if (fg_join_path((struct fg_str){ prefix, start }, t, joined,
+						 sizeof joined) == 0)
+					return fail_why(why, whysz, "path too long behind %s", prefix);
+				t = cstr(joined);
+			}
+			if (!root_only_path(t, may_be_missing && last, links, why, whysz))
+				return false;
+		} else if ((st.st_mode & (S_IWGRP | S_IWOTH)) &&
+			   !(S_ISDIR(st.st_mode) && (st.st_mode & S_ISVTX) && !last)) {
+			return fail_why(why, whysz, "%s can be written by users other than root",
+					prefix);
+		}
+	}
+	return true;
+}
+
+/* False, after saying why on stderr, if `path` (the `what` of fanguard) is
+ * not safe from other users. */
+static bool root_only_path_ok(const char *what, const char *path, bool may_be_missing)
+{
+	char why[PATH_MAX * 3 + 64];
+	int links = 0;
+	if (root_only_path(cstr(path), may_be_missing, &links, why, sizeof why))
+		return true;
+	fprintf(stderr, "fanguard: %s %s is not protected from other users: %s\n", what,
+		esc(path), why);
+	return false;
+}
+
+static void require_root_only(const char *what, const char *path, bool may_be_missing)
+{
+	if (!root_only_path_ok(what, path, may_be_missing))
+		exit(1);
+}
+
+/* The executable that is running must be the one at the path checked. */
+static void check_self(void)
+{
+	char exe[PATH_MAX];
+	struct fg_str exe_s;
+	struct stat running, on_disk;
+	if (!read_link("/proc/self/exe", exe, sizeof exe - 1, &exe_s) ||
+	    stat("/proc/self/exe", &running) < 0) {
+		fprintf(stderr, "fanguard: cannot find my own executable: %s\n", strerror(errno));
+		exit(1);
+	}
+	exe[exe_s.len] = '\0';
+	require_root_only("executable", exe, false);
+	if (stat(exe, &on_disk) < 0 || on_disk.st_dev != running.st_dev ||
+	    on_disk.st_ino != running.st_ino) {
+		fprintf(stderr, "fanguard: executable %s was replaced while starting\n", esc(exe));
+		exit(1);
+	}
+}
 
 static void check_approver(void)
 {
@@ -1353,12 +1494,10 @@ static void check_approver(void)
 		fprintf(stderr, "fanguard: approver %s is not an executable file\n", cfg.approver);
 		exit(1);
 	}
-	if (st.st_uid != 0 || (st.st_mode & (S_IWGRP | S_IWOTH)))
-		fprintf(stderr,
-			"fanguard: WARNING: %s can be modified by non-root users;\n"
-			"          whoever can edit it can approve every request.\n",
-			cfg.approver);
+	require_root_only("approver", cfg.approver, false);
 }
+
+/* ------------------------------------------------------------- setup */
 
 static void resolve_user(void)
 {
@@ -1421,8 +1560,13 @@ int fg_run(const struct fg_config *conf)
 	/* Everything that may read files from disk happens before the marks
 	 * exist: this daemon must never open a watched file itself, because it
 	 * would then be blocked waiting for its own answer. */
+	check_self();
 	if (!conf->enroll)
 		check_approver();
+	/* The device may be unplugged now; dongle_ready() checks the device
+	 * itself each time it opens it. */
+	if (cfg.dongle)
+		require_root_only("dongle", cfg.dongle, true);
 	if (cfg.run_as)
 		resolve_user();
 	tzset();

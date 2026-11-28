@@ -24,7 +24,7 @@
 #   RUN apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install \
 #       -y -qq --no-install-recommends virtme-ng linux-image-$(dpkg --print-architecture) \
 #       qemu-system-arm qemu-system-x86 busybox-static udev kmod \
-#       procps util-linux passwd socat
+#       procps util-linux passwd socat binutils
 #   EOF
 #   docker build -t fanguard-vm -f Dockerfile.test .
 #   docker run --rm --privileged -v "$PWD":/src:ro fanguard-vm sh -c '
@@ -229,7 +229,8 @@ bad_config() { # name, file mode, expected message, file content
 	fi
 }
 one() { printf '{"profiles": {"%s": {"paths": [%s]}}}' "$1" "$2"; }
-bad_config "configuration anyone can write is refused" 666 'only root can write' \
+bad_config "configuration anyone can write is refused" 666 \
+	"$CONF is not protected from other users: $CONF can be written by users other than root" \
 	"$(one personal "\"$P\"")"
 bad_config "configuration with a relative path is refused" 644 \
 	'profile "personal": entry 2 is not an absolute path' "$(one personal "\"$P\", \"plain\"")"
@@ -328,6 +329,66 @@ must as_user ln "$Q/id_approver" "$H/hard-approver"
 check "hard link to a file created after start (no reports)" "$H/hard-quiet" SECRET-quiet
 check "hard link to a file the approver created (no reports)" "$H/hard-approver" SECRET-approver
 stop_fanguard
+
+# Self-protection: fanguard refuses to start if the user could change its
+# executable, its approver or its configuration, or a folder or symlink on
+# the way to them.
+refused() { # name, message (a grep pattern), command...
+	name=$1; want=$2; shift 2
+	out=$(timeout 5 "$@" -t 5 "$P" 2>&1)
+	rc=$?
+	if [ $rc -eq 1 ] && echo "$out" | grep -q "$want"; then
+		echo "ok    $name"
+		return
+	fi
+	echo "FAIL  $name: exit status $rc (124: fanguard kept running): $out"
+	fails=$((fails + 1))
+}
+starts() { # name, command...
+	name=$1; shift
+	"$@" -t 5 "$P" 2>"$LOG-self.log" &
+	FPID=$!
+	for _ in $(seq 25); do
+		grep -q 'mark(s) active' "$LOG-self.log" 2>/dev/null && break
+		sleep 0.2
+	done
+	if grep -q 'mark(s) active' "$LOG-self.log"; then
+		echo "ok    $name"
+	else
+		echo "FAIL  $name: $(cat "$LOG-self.log")"
+		fails=$((fails + 1))
+	fi
+	stop_fanguard
+}
+S=/usr/local/lib/fanguard-selftest # root's, mode 755
+rm -rf "$S" "$H/bin" /tmp/fanguard-test-approver.sh
+mkdir -p "$S"
+must as_user mkdir "$H/bin"
+must cp $APPROVER "$S/writable.sh"
+must chown $U "$S/writable.sh"
+must cp -p $APPROVER "$H/bin/approve.sh" # root's, in the user's folder
+must ln -s "$H/bin/approve.sh" "$S/link.sh" # root's link, to the user's folder
+must cp -p $APPROVER /tmp/fanguard-test-approver.sh
+must cp "$FANGUARD" "$S/fanguard-writable"
+must chown $U "$S/fanguard-writable"
+must cp -p "$FANGUARD" "$H/bin/fanguard"
+one personal "\"$P\"" >"$H/bin/protected.json" # root's, in the user's folder
+
+NP='is not protected from other users'
+refused "approver the user can write" "approver $S/writable.sh $NP: .* is not owned by root" \
+	"$FANGUARD" -a "$S/writable.sh"
+refused "approver in a folder the user can write" "approver $H/bin/approve.sh $NP: $H" \
+	"$FANGUARD" -a "$H/bin/approve.sh"
+refused "approver behind a symlink into a folder the user can write" \
+	"approver $S/link.sh $NP: $H" "$FANGUARD" -a "$S/link.sh"
+starts "approver of root's in a sticky folder (/tmp)" \
+	"$FANGUARD" -a /tmp/fanguard-test-approver.sh
+refused "executable the user can write" "executable $S/fanguard-writable $NP" \
+	"$S/fanguard-writable" -a $APPROVER
+refused "executable in a folder the user can write" "executable $H/bin/fanguard $NP: $H" \
+	"$H/bin/fanguard" -a $APPROVER
+refused "configuration in a folder the user can write" "$H/bin/protected.json $NP: $H" \
+	"$FANGUARD" -a $APPROVER --config "$H/bin/protected.json"
 
 echo
 if [ $fails -eq 0 ]; then
