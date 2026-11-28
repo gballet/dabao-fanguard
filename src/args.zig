@@ -27,11 +27,12 @@ pub const usage =
     \\approval program warn the user.
     \\
     \\Without --dongle, the approval program decides: exit status 0 allows.
-    \\With --dongle, only a press of the dongle's button allows; the
-    \\approval program shows what is asked for and can only deny (exit
-    \\status other than 0). The dongle has a key for each profile: the
-    \\approval program is told which profile the file belongs to, and
-    \\that profile's key signs when the button is pressed.
+    \\With --dongle, the dongle's button decides: held down for 2 seconds
+    \\it allows, pressed briefly it denies. The approval program shows what
+    \\is asked for and can only deny (exit status other than 0). The dongle
+    \\has a key for each profile: the approval program is told which
+    \\profile the file belongs to, and that profile's key signs when the
+    \\button is held down.
     \\
     \\  -f, --config FILE    watch the paths listed in FILE, a JSON file like
     \\                       {"profiles": {"work": {"paths": ["/home/me/w"]}}}
@@ -53,8 +54,8 @@ pub const usage =
     \\                       default:
 ++ " " ++ c.DEFAULT_KEY_DIR ++ "\n" ++
     \\      --enroll PROFILE read that profile's public key from the dongle,
-    \\                       confirm it with the button, write it to the
-    \\                       key directory and exit
+    \\                       confirm it by holding the button down, write it
+    \\                       to the key directory and exit
     \\  -h, --help           show this help
     \\
 ;

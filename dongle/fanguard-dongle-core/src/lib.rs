@@ -13,8 +13,9 @@
 //! host -> dongle                 dongle -> host
 //! FG2 PUBKEY <profile>           FG2 PUBKEY <profile> <pubkey>
 //! FG2 SIGN <profile> <digest>    FG2 ARMED <digest>
-//!   ... button pressed ...       FG2 SIG <digest> <signature>
-//!   ... or no press in time ...  FG2 DENY <digest> timeout
+//!   ... button held down ...     FG2 SIG <digest> <signature>
+//!   ... or pressed briefly ...   FG2 DENY <digest> button
+//!   ... or not touched in time   FG2 DENY <digest> timeout
 //! FG2 CANCEL                     FG2 DENY <digest> cancelled
 //! anything else                  FG2 ERR <reason>
 //! ```
@@ -24,9 +25,11 @@
 //! that `SIGN` named; the fixed context means these keys can never sign
 //! anything but a fanguard approval.
 //!
-//! One press signs one request. The press must start after the request
-//! arrived: a button that is already down when `SIGN` comes in does not
-//! count until it has been released and pressed again.
+//! The button answers one request per press. Holding it down for
+//! `APPROVE_PRESS_MS` approves: the dongle signs. Letting go sooner denies.
+//! The press must start after the request arrived: a button that is already
+//! down when `SIGN` comes in means nothing, neither while it stays down nor
+//! when it comes up; it counts once it has been released and pressed again.
 
 use ed25519_compact::{KeyPair, Seed};
 
@@ -35,7 +38,10 @@ pub const CONTEXT: &[u8] = b"fanguard-approval-v1\0";
 pub const DIGEST_LEN: usize = 32;
 /// The profiles, in the order of their key seeds.
 pub const PROFILES: [&str; 2] = ["personal", "work"];
-/// The button must read as pressed for this long before it counts.
+/// The button must be held down for this long to approve.
+pub const APPROVE_PRESS_MS: u64 = 2000;
+/// A change of the button's pin counts once it has lasted this long, so that
+/// contact bounce neither starts nor ends a press.
 pub const DEBOUNCE_MS: u64 = 30;
 /// A request the host never cancels is dropped after this long.
 pub const ARM_TIMEOUT_MS: u64 = 120_000;
@@ -47,10 +53,13 @@ struct Armed {
     profile: usize,
     digest: [u8; DIGEST_LEN],
     deadline_ms: u64,
-    /// The button has been seen up since the request arrived.
-    released: bool,
-    /// When the current press started, if the button is down.
-    pressed_since_ms: Option<u64>,
+    /// The button is down, bounce filtered out. Taken to be down when the
+    /// request arrives, so that it has to be seen up before a press counts.
+    down: bool,
+    /// Since when the pin has read the opposite of `down`, if it does now.
+    changed_ms: Option<u64>,
+    /// When the press that will answer the request started.
+    pressed_ms: Option<u64>,
 }
 
 pub struct Dongle {
@@ -110,23 +119,36 @@ impl Dongle {
             self.armed = None;
             return out;
         }
-        if !pressed {
-            armed.released = true;
-            armed.pressed_since_ms = None;
-        } else if armed.released {
-            let since = *armed.pressed_since_ms.get_or_insert(now_ms);
+        if pressed == armed.down {
+            armed.changed_ms = None;
+        } else {
+            let since = *armed.changed_ms.get_or_insert(now_ms);
             if now_ms - since >= DEBOUNCE_MS {
-                let mut msg = [0u8; CONTEXT.len() + DIGEST_LEN];
-                msg[..CONTEXT.len()].copy_from_slice(CONTEXT);
-                msg[CONTEXT.len()..].copy_from_slice(&armed.digest);
-                let sig = self.keys[armed.profile].sk.sign(msg, None);
-                out.push_str("FG2 SIG ");
-                push_hex(&mut out, &armed.digest);
-                out.push(' ');
-                push_hex(&mut out, &sig[..]);
-                out.push('\n');
-                self.armed = None;
+                armed.down = pressed;
+                armed.changed_ms = None;
+                if pressed {
+                    armed.pressed_ms = Some(since);
+                } else if armed.pressed_ms.is_some() {
+                    // let go before the time to approve was up
+                    deny(&mut out, &armed.digest, "button");
+                    self.armed = None;
+                    return out;
+                }
             }
+        }
+        // `pressed`, too: time during which the button may already be coming
+        // up does not count towards an approval.
+        if pressed && armed.pressed_ms.is_some_and(|since| now_ms - since >= APPROVE_PRESS_MS) {
+            let mut msg = [0u8; CONTEXT.len() + DIGEST_LEN];
+            msg[..CONTEXT.len()].copy_from_slice(CONTEXT);
+            msg[CONTEXT.len()..].copy_from_slice(&armed.digest);
+            let sig = self.keys[armed.profile].sk.sign(msg, None);
+            out.push_str("FG2 SIG ");
+            push_hex(&mut out, &armed.digest);
+            out.push(' ');
+            push_hex(&mut out, &sig[..]);
+            out.push('\n');
+            self.armed = None;
         }
         out
     }
@@ -169,8 +191,9 @@ impl Dongle {
                             profile: p,
                             digest,
                             deadline_ms: now_ms + ARM_TIMEOUT_MS,
-                            released: false,
-                            pressed_since_ms: None,
+                            down: true,
+                            changed_ms: None,
+                            pressed_ms: None,
                         });
                     }
                 }
@@ -228,6 +251,7 @@ mod tests {
     const D1: &str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
     const D2: &str = "ff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
 
+    /// A request armed at time 0.
     fn armed(profile: &str, digest: &str) -> Dongle {
         let mut d = Dongle::new(SEEDS);
         let reply = d.receive(format!("FG2 SIGN {profile} {digest}\n").as_bytes(), 0);
@@ -235,12 +259,29 @@ mod tests {
         d
     }
 
-    /// Releases, then holds the button from `t` until the dongle answers.
-    fn press(d: &mut Dongle, t: u64) -> String {
-        assert_eq!(d.tick(false, t), "");
-        assert_eq!(d.tick(true, t + 1), "");
-        d.tick(true, t + 1 + DEBOUNCE_MS)
+    /// Samples the button every 10 ms, as the firmware does, for `ms` from
+    /// `*t` on. Returns what the dongle said.
+    fn sample(d: &mut Dongle, t: &mut u64, down: bool, ms: u64) -> String {
+        let mut out = String::new();
+        let end = *t + ms;
+        while *t < end {
+            out += &d.tick(down, *t);
+            *t += 10;
+        }
+        out
     }
+
+    /// The button up, then down for `held_ms` from about `t`, then up again.
+    fn press(d: &mut Dongle, t: u64, held_ms: u64) -> String {
+        let mut t = t;
+        sample(d, &mut t, false, 50) + &sample(d, &mut t, true, held_ms) + &sample(d, &mut t, false, 50)
+    }
+
+    /// A press long enough to approve.
+    fn hold(d: &mut Dongle, t: u64) -> String { press(d, t, APPROVE_PRESS_MS + 100) }
+
+    /// A short press.
+    fn tap(d: &mut Dongle, t: u64) -> String { press(d, t, 200) }
 
     /// Does `reply` hold a signature for `digest` by the key of this profile?
     fn verify(d: &Dongle, profile: usize, digest: &str, reply: &str, context: &[u8]) -> bool {
@@ -254,7 +295,7 @@ mod tests {
     #[test]
     fn signature_verifies_over_context_and_digest() {
         let mut d = armed("personal", D1);
-        let reply = press(&mut d, 10);
+        let reply = hold(&mut d, 10);
         assert!(verify(&d, 0, D1, &reply, CONTEXT));
         // the bare digest, without the context, must not verify
         assert!(!verify(&d, 0, D1, &reply, b""));
@@ -263,12 +304,12 @@ mod tests {
     #[test]
     fn each_profile_signs_with_its_own_key() {
         let mut p = armed("personal", D1);
-        let reply = press(&mut p, 10);
+        let reply = hold(&mut p, 10);
         assert!(verify(&p, 0, D1, &reply, CONTEXT));
         assert!(!verify(&p, 1, D1, &reply, CONTEXT));
 
         let mut w = armed("work", D1);
-        let reply = press(&mut w, 10);
+        let reply = hold(&mut w, 10);
         assert!(verify(&w, 1, D1, &reply, CONTEXT));
         assert!(!verify(&w, 0, D1, &reply, CONTEXT));
     }
@@ -279,73 +320,115 @@ mod tests {
     fn known_answer() {
         let mut d = armed("personal", D1);
         assert_eq!(d.receive(b"FG2 PUBKEY personal\n", 0), format!("FG2 PUBKEY personal {KAT_PUBKEY}\n"));
-        assert_eq!(press(&mut d, 10), format!("FG2 SIG {D1} {KAT_SIG}\n"));
+        assert_eq!(hold(&mut d, 10), format!("FG2 SIG {D1} {KAT_SIG}\n"));
     }
     const KAT_PUBKEY: &str = "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c";
     const KAT_SIG: &str = "843b3715f13635e98a63d138ea64968dd356481b341503fb8dea12fff57cace8\
                            0f95021d84650e6df386d760e1fe885ee99134d705a15e4716bd740df9ea230f";
 
     #[test]
-    fn one_press_signs_one_request() {
+    fn a_short_press_denies() {
         let mut d = armed("personal", D1);
-        assert!(press(&mut d, 10).starts_with("FG2 SIG "));
+        assert_eq!(tap(&mut d, 10), format!("FG2 DENY {D1} button\n"));
         assert!(!d.is_armed());
-        // still held, and pressed again: nothing is armed, nothing is signed
-        assert_eq!(d.tick(true, 100), "");
-        assert_eq!(press(&mut d, 200), "");
+        // the request is answered: holding the button now signs nothing
+        assert_eq!(hold(&mut d, 1000), "");
+    }
+
+    #[test]
+    fn letting_go_just_before_the_time_is_up_denies() {
+        let mut d = armed("personal", D1);
+        assert_eq!(press(&mut d, 10, APPROVE_PRESS_MS - 10), format!("FG2 DENY {D1} button\n"));
+
+        let mut d = armed("personal", D1);
+        assert!(press(&mut d, 10, APPROVE_PRESS_MS + 10).starts_with("FG2 SIG "));
+    }
+
+    #[test]
+    fn the_signature_comes_while_the_button_is_still_down() {
+        let mut d = armed("personal", D1);
+        let mut t = 10;
+        assert_eq!(sample(&mut d, &mut t, false, 50), "");
+        assert_eq!(sample(&mut d, &mut t, true, APPROVE_PRESS_MS), "");
+        assert!(sample(&mut d, &mut t, true, 20).starts_with("FG2 SIG "));
+    }
+
+    #[test]
+    fn one_press_answers_one_request() {
+        let mut d = armed("personal", D1);
+        let mut t = 10;
+        sample(&mut d, &mut t, false, 50);
+        assert!(sample(&mut d, &mut t, true, APPROVE_PRESS_MS + 100).starts_with("FG2 SIG "));
+        assert!(!d.is_armed());
+
+        // The next request arrives while the button is still down from that
+        // press: neither holding on nor letting go answers it.
+        let reply = d.receive(format!("FG2 SIGN personal {D2}\n").as_bytes(), t);
+        assert_eq!(reply, format!("FG2 ARMED {D2}\n"));
+        assert_eq!(sample(&mut d, &mut t, true, 2 * APPROVE_PRESS_MS), "");
+        assert_eq!(sample(&mut d, &mut t, false, 100), "");
+        assert!(d.is_armed());
+        assert!(hold(&mut d, t).starts_with(&format!("FG2 SIG {D2} ")));
     }
 
     #[test]
     fn button_held_before_the_request_does_not_count() {
         let mut d = armed("personal", D1);
-        for t in 0..10 {
-            assert_eq!(d.tick(true, t * 100), "");
-        }
-        assert!(press(&mut d, 2000).starts_with("FG2 SIG "));
+        let mut t = 0;
+        assert_eq!(sample(&mut d, &mut t, true, 2 * APPROVE_PRESS_MS), "");
+        assert_eq!(sample(&mut d, &mut t, false, 100), "");
+        assert_eq!(tap(&mut d, t), format!("FG2 DENY {D1} button\n"));
     }
 
     #[test]
-    fn bounce_shorter_than_debounce_does_not_count() {
+    fn contact_bounce_neither_starts_nor_ends_a_press() {
+        // down for less than the debounce time: not a press, so not a denial
         let mut d = armed("personal", D1);
-        assert_eq!(d.tick(false, 0), "");
-        assert_eq!(d.tick(true, 1), "");
-        assert_eq!(d.tick(false, DEBOUNCE_MS - 1), "");
-        assert_eq!(d.tick(true, DEBOUNCE_MS), "");
-        assert_eq!(d.tick(true, 2 * DEBOUNCE_MS - 1), "");
+        assert_eq!(press(&mut d, 10, DEBOUNCE_MS - 10), "");
         assert!(d.is_armed());
+
+        // up for less than the debounce time during a hold: still one press
+        let mut d = armed("personal", D1);
+        let mut t = 10;
+        let mut out = sample(&mut d, &mut t, false, 50);
+        out += &sample(&mut d, &mut t, true, APPROVE_PRESS_MS / 2);
+        out += &sample(&mut d, &mut t, false, DEBOUNCE_MS - 10);
+        assert_eq!(out, "");
+        assert!(sample(&mut d, &mut t, true, APPROVE_PRESS_MS / 2).starts_with("FG2 SIG "));
     }
 
     #[test]
     fn cancel_timeout_and_replace_deny() {
         let mut d = armed("personal", D1);
         assert_eq!(d.receive(b"FG2 CANCEL\n", 5), format!("FG2 DENY {D1} cancelled\n"));
-        assert_eq!(press(&mut d, 10), "");
+        assert_eq!(hold(&mut d, 10), "");
 
         let mut d = armed("personal", D1);
         assert_eq!(d.tick(false, ARM_TIMEOUT_MS), format!("FG2 DENY {D1} timeout\n"));
-        assert_eq!(press(&mut d, ARM_TIMEOUT_MS + 10), "");
+        assert_eq!(hold(&mut d, ARM_TIMEOUT_MS + 10), "");
 
         let mut d = armed("personal", D1);
         let reply = d.receive(format!("FG2 SIGN personal {D2}\n").as_bytes(), 5);
         assert_eq!(reply, format!("FG2 DENY {D1} replaced\nFG2 ARMED {D2}\n"));
-        assert!(press(&mut d, 10).starts_with(&format!("FG2 SIG {D2} ")));
+        assert!(hold(&mut d, 10).starts_with(&format!("FG2 SIG {D2} ")));
 
         // the same request for another profile: that profile's key signs
         let mut d = armed("personal", D1);
         let reply = d.receive(format!("FG2 SIGN work {D1}\n").as_bytes(), 5);
         assert_eq!(reply, format!("FG2 DENY {D1} replaced\nFG2 ARMED {D1}\n"));
-        let reply = press(&mut d, 10);
+        let reply = hold(&mut d, 10);
         assert!(verify(&d, 1, D1, &reply, CONTEXT));
     }
 
     #[test]
     fn repeated_sign_keeps_the_press_in_progress() {
         let mut d = armed("personal", D1);
-        assert_eq!(d.tick(false, 10), "");
-        assert_eq!(d.tick(true, 11), "");
-        let again = d.receive(format!("FG2 SIGN personal {D1}\n").as_bytes(), 20);
+        let mut t = 10;
+        sample(&mut d, &mut t, false, 50);
+        assert_eq!(sample(&mut d, &mut t, true, APPROVE_PRESS_MS / 2), "");
+        let again = d.receive(format!("FG2 SIGN personal {D1}\n").as_bytes(), t);
         assert_eq!(again, format!("FG2 ARMED {D1}\n"));
-        assert!(d.tick(true, 11 + DEBOUNCE_MS).starts_with("FG2 SIG "));
+        assert!(sample(&mut d, &mut t, true, APPROVE_PRESS_MS / 2 + 20).starts_with("FG2 SIG "));
     }
 
     #[test]

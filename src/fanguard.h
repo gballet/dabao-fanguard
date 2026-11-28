@@ -149,8 +149,9 @@ size_t fg_dongle_pubkey_cmd(struct fg_str profile, char *out, size_t cap);
 
 enum fg_dongle_event {
 	FG_DONGLE_NONE,          /* nothing (more) of interest in the bytes */
-	FG_DONGLE_ARMED,         /* waiting for a press to sign the request */
-	FG_DONGLE_APPROVED,      /* button pressed, signature verified */
+	FG_DONGLE_ARMED,         /* waiting for the button to answer the request */
+	FG_DONGLE_APPROVED,      /* button held down, signature verified */
+	FG_DONGLE_REFUSED,       /* button pressed briefly: the user says no */
 	FG_DONGLE_DENIED,        /* the dongle gave up on the request */
 	FG_DONGLE_BAD_SIGNATURE, /* signed, but not by the enrolled key */
 	FG_DONGLE_PUBKEY,        /* the profile's public key was reported */
