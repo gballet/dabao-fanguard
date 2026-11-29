@@ -7,18 +7,15 @@
  *
  * Watched files are grouped into profiles. Every decision starts from a
  * canonical request: "key=value" lines naming the machine, the profile, the
- * file and the process, with a fresh random nonce. Who decides depends on
- * --dongle:
- *   - without it, an external "approver" program: it gets the request on
- *     stdin, and exit status 0 allows, anything else denies;
- *   - with it, the fanguard dongle: it gets the SHA-256 of the request and
- *     signs it when its button is held down for 2 seconds; a short press
- *     denies. Only a signature that verifies under the public key enrolled
- *     for the file's profile allows. The approver still runs, to show the
- *     request, but can only deny (exit status other than 0). So an approver
- *     that has been tampered with cannot approve anything, and an old
- *     signature cannot be used again (the nonce is new every time).
- * Either way the access is denied after --timeout seconds.
+ * file and the process, with a fresh random nonce. Only the fanguard dongle
+ * can approve: it gets the SHA-256 of the request and signs it when its
+ * button is held down for 2 seconds; a short press denies. Only a signature
+ * that verifies under the public key enrolled for the file's profile allows.
+ * An external "approver" program runs alongside, to show the request (on
+ * stdin) to the user, and can only deny (exit status other than 0). So an
+ * approver that has been tampered with cannot approve anything, and an old
+ * signature cannot be used again (the nonce is new every time). The access is
+ * denied after --timeout seconds.
  *
  * The dongle has a key for each profile. A request names the profile of its
  * file, the approver shows that name to the user, and the dongle is asked to
@@ -84,7 +81,7 @@ static struct {
 	int timeout_s;
 	int cache_s;
 	bool recursive;
-	const char *dongle;  /* serial device of the dongle; NULL: no dongle */
+	const char *dongle;  /* serial device of the dongle, the only approver */
 	const char *key_dir; /* holds PROFILE.pub for each profile */
 } cfg;
 
@@ -99,7 +96,7 @@ struct profile {
 	const char *name;
 	int fan_fd;   /* permission events */
 	int notif_fd; /* reports new files and folders; -1 if unsupported */
-	uint8_t pubkey[FG_PUBKEY_LEN]; /* with a dongle: its key for this profile */
+	uint8_t pubkey[FG_PUBKEY_LEN]; /* the dongle's key for this profile */
 };
 
 static struct profile profiles[FG_MAX_PROFILES];
@@ -315,38 +312,35 @@ static bool pq_pop(struct pending *out)
 }
 
 /* ------------------------------------------------------- decision cache */
-/* Short-lived per-(profile, pid, inode) memory so a program that opens the
- * same file several times in a row does not produce a burst of prompts. With
- * a dongle only denials are remembered: every access needs a press of its
- * own. A file marked by two profiles is asked about for each of them, and
- * the answer for one is not the answer for the other. */
+/* Short-lived per-(profile, pid, inode) memory of denials, so a program that
+ * opens the same file several times in a row after a denial does not produce
+ * a burst of prompts. Approvals are never remembered: every access needs a
+ * press of its own. A file marked by two profiles is asked about for each of
+ * them, and a denial for one is not a denial for the other. */
 
 struct cache_ent {
 	const struct profile *profile;
 	pid_t pid;
 	dev_t dev;
 	ino_t ino;
-	bool allow;
 	int64_t expires;
 };
 
 static struct cache_ent cache[CACHE_SLOTS];
 
-/* -1 miss, 0 deny, 1 allow */
-static int cache_get(const struct profile *p, pid_t pid, dev_t dev, ino_t ino)
+static bool cache_denied(const struct profile *p, pid_t pid, dev_t dev, ino_t ino)
 {
 	int64_t t = now_ms();
 	for (size_t i = 0; i < CACHE_SLOTS; i++) {
 		struct cache_ent *e = &cache[i];
 		if (e->expires > t && e->profile == p && e->pid == pid && e->dev == dev &&
 		    e->ino == ino)
-			return e->allow;
+			return true;
 	}
-	return -1;
+	return false;
 }
 
-static void cache_put(const struct profile *p, pid_t pid, dev_t dev, ino_t ino, bool allow,
-		      int ttl_s)
+static void cache_deny(const struct profile *p, pid_t pid, dev_t dev, ino_t ino, int ttl_s)
 {
 	if (ttl_s <= 0)
 		return;
@@ -360,7 +354,7 @@ static void cache_put(const struct profile *p, pid_t pid, dev_t dev, ino_t ino, 
 		if (cache[i].expires < slot->expires)
 			slot = &cache[i];
 	}
-	*slot = (struct cache_ent){ p, pid, dev, ino, allow, t + (int64_t)ttl_s * 1000 };
+	*slot = (struct cache_ent){ p, pid, dev, ino, t + (int64_t)ttl_s * 1000 };
 }
 
 /* ------------------------------------------------------ exec follow-ups */
@@ -465,17 +459,15 @@ static void drain_events(const struct profile *p)
 			}
 			/* The running approver and everything it spawns are
 			 * answered at once: they would otherwise wait on the very
-			 * request they are showing, until the timeout. Without a
-			 * dongle the approver decides anyway, so it is allowed.
-			 * With a dongle it must not get at a watched file without
-			 * a press, like anyone else, so it is denied. */
+			 * request they are showing, until the timeout. It must not
+			 * get at a watched file without a press, like anyone else,
+			 * so it is denied. */
 			if (approver_pid > 0 && is_descendant_of(m->pid, approver_pid)) {
 				struct stat st;
 				stat_and_mark(p, m->fd, &st);
-				if (cfg.dongle)
-					logmsg("denied: the approver (pid %d) tried to open "
-					       "a watched file", m->pid);
-				respond(p, m->fd, !cfg.dongle);
+				logmsg("denied: the approver (pid %d) tried to open a watched file",
+				       m->pid);
+				respond(p, m->fd, false);
 				continue;
 			}
 			bool is_exec = false;
@@ -815,24 +807,20 @@ static void exec_approver(int in_fd, const char *mode, const char *profile)
 	_exit(127);
 }
 
-/* May the file of profile p that req describes be accessed? The approver
- * says, or with a dongle the button: held down, the dongle signs with p's
- * key; pressed briefly, it denies. */
+/* May the file of profile p that req describes be accessed? Only the dongle
+ * can say yes: with its button held down, it signs with p's key. A short
+ * press denies, and so can the approver, which shows the request. */
 static bool decide(const struct profile *p, const char *req, size_t reqlen)
 {
+	if (!dongle_ready()) {
+		logmsg("  -> DENIED (dongle not connected)");
+		return false;
+	}
 	uint8_t digest[FG_DIGEST_LEN];
 	char sign_cmd[FG_DONGLE_CMD_MAX];
-	size_t sign_len = 0;
-	struct fg_dongle_expect expect = { 0 };
-	if (cfg.dongle) {
-		if (!dongle_ready()) {
-			logmsg("  -> DENIED (dongle not connected)");
-			return false;
-		}
-		fg_sha256((struct fg_str){ req, reqlen }, digest);
-		sign_len = fg_dongle_sign_cmd(cstr(p->name), digest, sign_cmd, sizeof sign_cmd);
-		expect = (struct fg_dongle_expect){ .digest = digest, .pubkey = p->pubkey };
-	}
+	fg_sha256((struct fg_str){ req, reqlen }, digest);
+	size_t sign_len = fg_dongle_sign_cmd(cstr(p->name), digest, sign_cmd, sizeof sign_cmd);
+	struct fg_dongle_expect expect = { .digest = digest, .pubkey = p->pubkey };
 
 	int in[2];
 	pid_t pid = -1;
@@ -845,7 +833,7 @@ static bool decide(const struct profile *p, const char *req, size_t reqlen)
 		return false;
 	}
 	if (pid == 0)
-		exec_approver(in[0], cfg.dongle ? "dongle" : "dialog", p->name);
+		exec_approver(in[0], "dongle", p->name);
 
 	approver_pid = pid;
 	close(in[0]);
@@ -867,12 +855,12 @@ static bool decide(const struct profile *p, const char *req, size_t reqlen)
 		if (stop)
 			why = "interrupted";
 		else if (left <= 0)
-			why = cfg.dongle ? "the button was not touched in time" : "approver timed out";
-		else if (cfg.dongle && dongle_fd < 0)
+			why = "the button was not touched in time";
+		else if (dongle_fd < 0)
 			why = "dongle not connected";
 		if (why)
 			break;
-		if (cfg.dongle && !dongle.armed && now >= resend_at) {
+		if (!dongle.armed && now >= resend_at) {
 			dongle_send(sign_cmd, sign_len);
 			resend_at = now + DONGLE_RESEND_MS;
 		}
@@ -884,7 +872,7 @@ static bool decide(const struct profile *p, const char *req, size_t reqlen)
 		int64_t wait = left;
 		if (!exited && pidfd < 0 && wait > 100)
 			wait = 100;
-		if (cfg.dongle && !dongle.armed && wait > DONGLE_RESEND_MS)
+		if (!dongle.armed && wait > DONGLE_RESEND_MS)
 			wait = DONGLE_RESEND_MS;
 		if (scan_pending())
 			wait = 0;
@@ -899,14 +887,9 @@ static bool decide(const struct profile *p, const char *req, size_t reqlen)
 
 		if (!exited && waitpid(pid, &status, WNOHANG) == pid) {
 			exited = true;
-			bool ok = WIFEXITED(status) && WEXITSTATUS(status) == 0;
-			if (!cfg.dongle) {
-				allow = ok;
-				why = ok ? "approver allowed" : "approver denied";
-			} else if (!ok) {
-				/* Exit status 0 only means that the notice is gone. */
+			/* Exit status 0 only means that the notice is gone. */
+			if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
 				why = "approver denied";
-			}
 		}
 		/* After the approver, so that its denial stands even if a
 		 * signature arrived at the same moment. */
@@ -925,7 +908,7 @@ static bool decide(const struct profile *p, const char *req, size_t reqlen)
 		}
 	}
 
-	if (cfg.dongle && !allow)
+	if (!allow)
 		dongle_send(FG_DONGLE_CANCEL, sizeof FG_DONGLE_CANCEL - 1);
 	if (!exited) {
 		kill(-pid, SIGKILL);
@@ -1023,9 +1006,8 @@ static void handle_event(const struct pending *ev)
 		return;
 	}
 
-	int cached = cache_get(p, ev->pid, st.st_dev, st.st_ino);
-	if (cached >= 0) {
-		respond(p, ev->fd, cached);
+	if (cache_denied(p, ev->pid, st.st_dev, st.st_ino)) {
+		respond(p, ev->fd, false);
 		return;
 	}
 
@@ -1090,8 +1072,8 @@ static void handle_event(const struct pending *ev)
 	bool allow = decide(p, req, n);
 	respond(p, ev->fd, allow);
 
-	if (!allow || !cfg.dongle)
-		cache_put(p, ev->pid, st.st_dev, st.st_ino, allow, cfg.cache_s);
+	if (!allow)
+		cache_deny(p, ev->pid, st.st_dev, st.st_ino, cfg.cache_s);
 	if (allow && is_exec)
 		exec_grant_put(p, ev->pid, st.st_dev, st.st_ino);
 }
@@ -1371,12 +1353,12 @@ static void drain_notifications(struct profile *p)
 
 /* ------------------------------------------------------ self-protection */
 /*
- * fanguard trusts a few files: its own executable, the approver, and with a
- * dongle the enrolled public key and the dongle's device. Whoever can change
- * one of them gets past fanguard: an approver they wrote approves every
- * request without a dongle (and runs as root without --user), a key of
- * theirs lets their own dongle sign, and an executable of theirs is what
- * root starts next time. So each must be root's and writable only by root,
+ * fanguard trusts a few files: its own executable, the approver, the
+ * enrolled public keys and the dongle's device. Whoever can change one of
+ * them gets past fanguard: an approver they wrote runs their code at every
+ * request (as root without --user), a key of theirs lets their own dongle
+ * sign, and an executable of theirs is what root starts next time. So each
+ * must be root's and writable only by root,
  * and so must every folder on the way to it: whoever can write to a folder
  * can rename the file in it away and put another in its place, whatever the
  * file's own mode. A folder that others may write to is fine if it has the
@@ -1571,8 +1553,7 @@ int fg_run(const struct fg_config *conf)
 		check_approver();
 	/* The device may be unplugged now; dongle_ready() checks the device
 	 * itself each time it opens it. */
-	if (cfg.dongle)
-		require_root_only("dongle", cfg.dongle, true);
+	require_root_only("dongle", cfg.dongle, true);
 	if (cfg.run_as)
 		resolve_user();
 	tzset();
@@ -1596,10 +1577,9 @@ int fg_run(const struct fg_config *conf)
 	for (size_t i = 0; i < n_profiles; i++) {
 		profiles[i] = (struct profile){ .name = conf->profiles[i].name, .fan_fd = -1,
 						.notif_fd = -1 };
-		if (cfg.dongle)
-			load_dongle_key(&profiles[i]);
+		load_dongle_key(&profiles[i]);
 	}
-	if (cfg.dongle && !dongle_ready())
+	if (!dongle_ready())
 		logmsg("warning: every request is denied until the dongle is connected");
 
 	bool follow = false;
@@ -1659,9 +1639,9 @@ int fg_run(const struct fg_config *conf)
 	}
 	while (scan_pending() && !stop)
 		scan_step(SCAN_BUDGET);
-	logmsg("fanguard: %d mark(s) active in %zu profile(s), approver %s%s%s%s", n_marks,
-	       n_profiles, cfg.approver, cfg.run_as ? " running as " : "",
-	       cfg.run_as ? cfg.run_as : "", cfg.dongle ? ", approval by dongle" : "");
+	logmsg("fanguard: %d mark(s) active in %zu profile(s), approver %s%s%s, approval by dongle",
+	       n_marks, n_profiles, cfg.approver, cfg.run_as ? " running as " : "",
+	       cfg.run_as ? cfg.run_as : "");
 
 	while (!stop) {
 		struct pending ev;

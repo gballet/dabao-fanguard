@@ -67,6 +67,13 @@ fn run(gpa: std.mem.Allocator, o: *const args.Options) error{OutOfMemory}!u8 {
     if (o.enroll == null and (o.config != null or o.paths.items.len == 0)) {
         if (!try loadConfig(gpa, o, &profiles)) return 1;
     }
+    if (o.list_profiles) {
+        for (profiles.items[0..profiles.len]) |p| {
+            writeAll(1, p.name);
+            writeAll(1, "\n");
+        }
+        return 0;
+    }
     var list: [c.FG_MAX_PROFILES]c.struct_fg_profile_config = undefined;
     for (profiles.items[0..profiles.len], list[0..profiles.len]) |p, *out| {
         out.* = .{ .name = p.name.ptr, .paths = @ptrCast(p.paths.items.ptr), .n_paths = p.paths.items.len };
@@ -78,7 +85,7 @@ fn run(gpa: std.mem.Allocator, o: *const args.Options) error{OutOfMemory}!u8 {
         .timeout_s = o.timeout_s,
         .cache_s = o.cache_s,
         .recursive = o.recursive,
-        .dongle = if (o.dongle) |d| d.ptr else null,
+        .dongle = o.dongle.?.ptr, // args.parse requires it
         .key_dir = key_dir.ptr,
         .enroll = if (o.enroll) |e| e.ptr else null,
         .profiles = &list,

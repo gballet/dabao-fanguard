@@ -21,8 +21,8 @@
 #define DEFAULT_KEY_DIR "/etc/fanguard"
 
 /* Protected files are grouped into profiles, named in the configuration.
- * Every request names the profile of its file, and with a dongle each
- * profile has a key of its own that signs for it. */
+ * Every request names the profile of its file, and the dongle has a key of
+ * its own for each profile that signs for it. */
 #define FG_MAX_PROFILES 4
 #define FG_PROFILE_MAX 16            /* longest profile name */
 #define FG_DEFAULT_PROFILE "personal" /* for paths given on the command line */
@@ -47,7 +47,7 @@ struct fg_config {
 	int32_t timeout_s;    /* > 0 */
 	int32_t cache_s;      /* >= 0 */
 	bool recursive;
-	const char *dongle;   /* serial device of the dongle; NULL: no dongle */
+	const char *dongle;   /* serial device of the dongle, the only approver */
 	const char *key_dir;  /* holds PROFILE.pub, each dongle key's public half */
 	const char *enroll;   /* profile whose key to write there, then exit; or NULL */
 	const struct fg_profile_config *profiles; /* at most FG_MAX_PROFILES */

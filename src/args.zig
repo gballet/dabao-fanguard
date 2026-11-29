@@ -7,7 +7,7 @@ const c = @import("fanguard_h");
 const config = @import("config.zig");
 
 pub const usage =
-    \\usage: fanguard [options] [PATH...]
+    \\usage: fanguard --dongle DEV [options] [PATH...]
     \\       fanguard --dongle DEV [--key-dir DIR] --enroll PROFILE
     \\
     \\Ask for approval whenever a watched file is opened or executed.
@@ -26,11 +26,10 @@ pub const usage =
     \\instance, is not protected: fanguard watches the others and has the
     \\approval program warn the user.
     \\
-    \\Without --dongle, the approval program decides: exit status 0 allows.
-    \\With --dongle, the dongle's button decides: held down for 2 seconds
-    \\it allows, pressed briefly it denies. The approval program shows what
-    \\is asked for and can only deny (exit status other than 0). The dongle
-    \\has a key for each profile: the approval program is told which
+    \\Only the fanguard dongle can approve: its button held down for 2
+    \\seconds allows, pressed briefly it denies. The approval program shows
+    \\what is asked for and can only deny (exit status other than 0). The
+    \\dongle has a key for each profile: the approval program is told which
     \\profile the file belongs to, and that profile's key signs when the
     \\button is held down.
     \\
@@ -42,13 +41,13 @@ pub const usage =
 ++ " " ++ c.DEFAULT_APPROVER ++ "\n" ++
     \\  -u, --user USER      run the approver as USER (needed for a GUI dialog)
     \\  -t, --timeout SEC    deny if no answer within SEC seconds (default 30)
-    \\  -c, --cache SEC      reuse a decision for the same process+file
-    \\                       for SEC seconds (default 5, 0 = off); with
-    \\                       --dongle only denials are reused
+    \\  -c, --cache SEC      reuse a denial for the same process+file
+    \\                       for SEC seconds (default 5, 0 = off); an
+    \\                       approval is never reused
     \\  -r, --recursive      also watch every subdirectory, including
     \\                       ones added later
-    \\  -d, --dongle DEV     serial device of the fanguard dongle, e.g.
-    \\                       /dev/serial/by-id/usb-Baochip_...
+    \\  -d, --dongle DEV     serial device of the fanguard dongle (required),
+    \\                       e.g. /dev/serial/by-id/usb-Baochip_...
     \\  -k, --key-dir DIR    where PROFILE.pub, the public key of each
     \\                       profile's dongle key, is kept (absolute path)
     \\                       default:
@@ -56,6 +55,8 @@ pub const usage =
     \\      --enroll PROFILE read that profile's public key from the dongle,
     \\                       confirm it by holding the button down, write it
     \\                       to the key directory and exit
+    \\      --list-profiles  read the configuration as when watching, print
+    \\                       the name of each profile, one per line, and exit
     \\  -h, --help           show this help
     \\
 ;
@@ -71,6 +72,8 @@ pub const Options = struct {
     key_dir: ?[:0]const u8 = null,
     /// The profile to enrol, instead of running the daemon.
     enroll: ?[:0]const u8 = null,
+    /// Print the profiles' names instead of running the daemon.
+    list_profiles: bool = false,
     paths: std.ArrayList([*:0]const u8) = .empty,
 };
 
@@ -91,6 +94,7 @@ const Opt = enum {
     dongle,
     @"key-dir",
     enroll,
+    @"list-profiles",
     help,
 };
 
@@ -111,7 +115,7 @@ fn shortOpt(ch: u8) ?Opt {
 
 fn takesValue(opt: Opt) bool {
     return switch (opt) {
-        .recursive, .help => false,
+        .recursive, .@"list-profiles", .help => false,
         else => true,
     };
 }
@@ -121,6 +125,7 @@ fn flag(o: *Options, opt: Opt) bool {
     switch (opt) {
         .help => return true,
         .recursive => o.recursive = true,
+        .@"list-profiles" => o.list_profiles = true,
         else => unreachable,
     }
     return false;
@@ -197,13 +202,17 @@ pub fn parse(
         if (value.len == 0 or value[0] != '/')
             return invalid(msg, "{s} path must be absolute: {s}", .{ path[0], value });
     }
-    if (o.key_dir != null and o.dongle == null) return invalid(msg, "--key-dir needs --dongle", .{});
+    // Listing the profiles approves nothing: the installer does it before
+    // any key is enrolled.
+    if (o.dongle == null and !o.list_profiles)
+        return invalid(msg, "--dongle DEV is required: only the dongle can approve", .{});
     if (o.enroll) |name| {
-        if (o.dongle == null) return invalid(msg, "--enroll needs --dongle", .{});
         if (o.paths.items.len != 0 or o.config != null)
             return invalid(msg, "--enroll takes no PATH and no --config", .{});
         if (!config.validProfile(name)) return invalid(msg, "not a profile name: {s}", .{name});
     }
+    if (o.list_profiles and o.enroll != null)
+        return invalid(msg, "--list-profiles and --enroll do not go together", .{});
     return .run;
 }
 
@@ -219,7 +228,7 @@ fn apply(o: *Options, opt: Opt, value: [:0]const u8, msg: []u8) std.mem.Allocato
         .dongle => o.dongle = value,
         .@"key-dir" => o.key_dir = value,
         .enroll => o.enroll = value,
-        .recursive, .help => unreachable,
+        .recursive, .@"list-profiles", .help => unreachable,
     }
     return null;
 }
@@ -251,7 +260,7 @@ fn parseTest(o: *Options, args: []const [*:0]const u8) !Result {
 test "short, long, attached and mixed options" {
     var o: Options = .{};
     defer o.paths.deinit(testing.allocator);
-    const r = try parseTest(&o, &.{ "/a", "-rt5", "--cache=0", "-a", "/x/ok", "--user", "me", "/b" });
+    const r = try parseTest(&o, &.{ "/a", "-rt5", "--cache=0", "-a", "/x/ok", "--user", "me", "-d", "/dev/ttyACM0", "/b" });
     try testing.expectEqual(Result.run, r);
     try testing.expect(o.recursive);
     try testing.expectEqual(@as(i32, 5), o.timeout_s);
@@ -264,11 +273,11 @@ test "short, long, attached and mixed options" {
 
 test "numbers must parse completely and be in range" {
     for ([_][]const [*:0]const u8{
-        &.{ "-t", "5s", "/a" },
-        &.{ "-t", "0", "/a" },
-        &.{ "-c", "-1", "/a" },
-        &.{ "--timeout=99999999999", "/a" },
-        &.{ "--timeout=", "/a" },
+        &.{ "-t", "5s", "-d", "/dev/ttyACM0", "/a" },
+        &.{ "-t", "0", "-d", "/dev/ttyACM0", "/a" },
+        &.{ "-c", "-1", "-d", "/dev/ttyACM0", "/a" },
+        &.{ "--timeout=99999999999", "-d", "/dev/ttyACM0", "/a" },
+        &.{ "--timeout=", "-d", "/dev/ttyACM0", "/a" },
     }) |args| {
         var o: Options = .{};
         defer o.paths.deinit(testing.allocator);
@@ -278,12 +287,12 @@ test "numbers must parse completely and be in range" {
 
 test "missing values, unknown options, relative approver or config" {
     for ([_][]const [*:0]const u8{
-        &.{ "/a", "-t" },
-        &.{ "/a", "--approver" },
-        &.{ "-x", "/a" },
-        &.{ "--recursive=yes", "/a" },
-        &.{ "-a", "approve.sh", "/a" },
-        &.{ "-f", "protected.json" },
+        &.{ "-d", "/dev/ttyACM0", "/a", "-t" },
+        &.{ "-d", "/dev/ttyACM0", "/a", "--approver" },
+        &.{ "-d", "/dev/ttyACM0", "-x", "/a" },
+        &.{ "-d", "/dev/ttyACM0", "--recursive=yes", "/a" },
+        &.{ "-d", "/dev/ttyACM0", "-a", "approve.sh", "/a" },
+        &.{ "-d", "/dev/ttyACM0", "-f", "protected.json" },
         &.{ "--enroll", "-d", "/dev/ttyACM0", "-f", "/etc/p.json" },
     }) |args| {
         var o: Options = .{};
@@ -295,13 +304,18 @@ test "missing values, unknown options, relative approver or config" {
 test "-- ends options and -h asks for help" {
     var o: Options = .{};
     defer o.paths.deinit(testing.allocator);
-    try testing.expectEqual(Result.run, try parseTest(&o, &.{ "--", "-r", "-" }));
+    try testing.expectEqual(Result.run, try parseTest(&o, &.{ "-d", "/dev/ttyACM0", "--", "-r", "-" }));
     try testing.expect(!o.recursive);
     try testing.expectEqual(@as(usize, 2), o.paths.items.len);
 
     var h: Options = .{};
     defer h.paths.deinit(testing.allocator);
     try testing.expectEqual(Result.help, try parseTest(&h, &.{ "/a", "-rh" }));
+
+    // help needs no dongle
+    var hd: Options = .{};
+    defer hd.paths.deinit(testing.allocator);
+    try testing.expectEqual(Result.help, try parseTest(&hd, &.{"--help"}));
 }
 
 test "dongle options" {
@@ -333,15 +347,42 @@ test "dongle options" {
     }
 }
 
+test "nothing runs without a dongle: only the dongle can approve" {
+    for ([_][]const [*:0]const u8{
+        &.{"/a"},
+        &.{},
+        &.{ "-f", "/etc/p.json" },
+        &.{ "-a", "/x/ok", "-u", "me", "/a" },
+    }) |args| {
+        var o: Options = .{};
+        defer o.paths.deinit(testing.allocator);
+        try testing.expect(try parseTest(&o, args) == .invalid);
+    }
+}
+
 test "paths may come from a configuration file instead of the command line" {
     var none: Options = .{};
     defer none.paths.deinit(testing.allocator);
-    try testing.expectEqual(Result.run, try parseTest(&none, &.{"-r"}));
+    try testing.expectEqual(Result.run, try parseTest(&none, &.{ "-r", "-d", "/dev/ttyACM0" }));
     try testing.expect(none.config == null and none.paths.items.len == 0);
 
     var both: Options = .{};
     defer both.paths.deinit(testing.allocator);
-    try testing.expectEqual(Result.run, try parseTest(&both, &.{ "--config=/etc/p.json", "/a" }));
+    try testing.expectEqual(Result.run, try parseTest(&both, &.{ "--config=/etc/p.json", "-d", "/dev/ttyACM0", "/a" }));
     try testing.expectEqualStrings("/etc/p.json", both.config.?);
     try testing.expectEqual(@as(usize, 1), both.paths.items.len);
+}
+
+test "--list-profiles" {
+    var o: Options = .{};
+    defer o.paths.deinit(testing.allocator);
+    try testing.expectEqual(Result.run, try parseTest(&o, &.{ "--list-profiles", "-f", "/etc/p.json" }));
+    try testing.expect(o.list_profiles);
+
+    var bad: Options = .{};
+    defer bad.paths.deinit(testing.allocator);
+    try testing.expect(try parseTest(&bad, &.{ "--list-profiles=yes", "-f", "/etc/p.json" }) == .invalid);
+    var both: Options = .{};
+    defer both.paths.deinit(testing.allocator);
+    try testing.expect(try parseTest(&both, &.{ "--list-profiles", "--enroll", "work", "-d", "/dev/ttyACM0" }) == .invalid);
 }

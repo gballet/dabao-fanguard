@@ -1,12 +1,12 @@
 #!/bin/sh
-# fanguard approver: shows an access request in a dialog, or a warning about
-# paths that fanguard does not protect.
+# fanguard approver: shows an access request while the dongle's button
+# decides, or a warning about paths that fanguard does not protect. It can
+# never allow anything: only the dongle can.
 #
 # stdin : fanguard request (key=value lines, see writeRequest in src/text.zig)
 #
 # $FANGUARD_PROFILE names the profile that the file belongs to. What the exit
 # status means depends on $FANGUARD_APPROVAL, both set by fanguard:
-#   dialog  Continue/Deny dialog. exit 0: allow, anything else: deny.
 #   dongle  The dongle's button decides: held down for 2 seconds it allows,
 #           by signing with its key for that profile; pressed briefly it
 #           denies. This dialog only tells the user what is being asked, and
@@ -19,6 +19,55 @@
 #           $FANGUARD_PROFILE is empty. The exit status means nothing.
 #           fanguard does not wait: this may run until there is a user to
 #           tell, and fanguard ends it when fanguard itself stops.
+
+# Started at boot, by the service, fanguard has no desktop of its own to
+# pass on. Use the one of the user this runs as, if they are logged in, and
+# never another user's: a display is used only if it is this user's own.
+if [ -z "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
+	me=$(id -u)
+	rt=/run/user/$me
+	# The runtime folder, and the Wayland socket in it, must be this user's.
+	if [ -d "$rt" ] && [ ! -L "$rt" ] && [ "$(stat -c %u "$rt")" = "$me" ]; then
+		export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-$rt}"
+		for s in "$rt"/wayland-[0-9]*; do
+			if [ -S "$s" ] && [ ! -L "$s" ] && [ "$(stat -c %u "$s")" = "$me" ]; then
+				export WAYLAND_DISPLAY="${s##*/}"
+				break
+			fi
+		done
+	fi
+	# X11: the display of this user's graphical session, as logind knows it
+	# (the active one first), rather than whichever server happens to be :0.
+	if command -v loginctl >/dev/null 2>&1; then
+		d=
+		for s in $(loginctl list-sessions --no-legend 2>/dev/null | awk -v u="$me" '$2 == u { print $1 }'); do
+			sd=$(loginctl show-session "$s" --property=Display --value 2>/dev/null) || continue
+			case "$sd" in
+			:*[!0-9.]*) continue ;;
+			:[0-9]*) ;;
+			*) continue ;;
+			esac
+			if [ "$(loginctl show-session "$s" --property=Active --value 2>/dev/null)" = yes ]; then
+				d=$sd
+				break
+			fi
+			[ -n "$d" ] || d=$sd
+		done
+		if [ -n "$d" ]; then
+			export DISPLAY="$d"
+			# Where the display manager keeps this user's X cookie; without
+			# one of these, X looks in ~/.Xauthority.
+			if [ -z "${XAUTHORITY:-}" ]; then
+				for a in "$rt"/gdm/Xauthority "$rt"/xauth_*; do
+					if [ -f "$a" ] && [ "$(stat -c %u "$a")" = "$me" ]; then
+						export XAUTHORITY="$a"
+						break
+					fi
+				done
+			fi
+		fi
+	fi
+fi
 
 op= path= pid= uid= comm= exe= count= unwatched=
 while IFS='=' read -r k v; do
@@ -35,7 +84,7 @@ while IFS='=' read -r k v; do
 	esac
 done
 
-if [ "${FANGUARD_APPROVAL:-dialog}" = warning ]; then
+if [ "${FANGUARD_APPROVAL:-}" = warning ]; then
 	title="fanguard: files left unprotected"
 	msg="fanguard cannot watch $count of the paths it was told to watch. They are NOT protected:
 $unwatched
@@ -86,34 +135,24 @@ Program: $exe
 Profile: $profile"
 title="fanguard: access request"
 
-if [ "${FANGUARD_APPROVAL:-dialog}" = dongle ]; then
-	msg="$msg
+[ "${FANGUARD_APPROVAL:-}" = dongle ] || {
+	echo "fanguard approver: unknown FANGUARD_APPROVAL=${FANGUARD_APPROVAL:-}, denying" >&2
+	exit 1
+}
+msg="$msg
 
 On your fanguard dongle, hold the button down for 2 seconds to allow, with its \"$profile\" key.
 A short press denies."
-	if [ -z "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
-		# No screen to show a dialog on: the button still works.
-		echo "fanguard: $msg" >&2
-		exit 0
-	elif command -v zenity >/dev/null 2>&1; then
-		zenity --info --no-markup --title="$title" --text="$msg" --ok-label="Deny"
-	elif command -v kdialog >/dev/null 2>&1; then
-		kdialog --title "$title" --ok-label "Deny" --msgbox "$msg"
-	else
-		echo "fanguard: $msg" >&2
-		exit 0
-	fi
-	exit 1 # "Deny" clicked, or the dialog closed
-fi
-
-if command -v zenity >/dev/null 2>&1; then
-	exec zenity --question --no-markup --default-cancel \
-		--title="$title" --text="$msg" \
-		--ok-label="Continue" --cancel-label="Deny"
+if [ -z "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
+	# No screen to show a dialog on: the button still works.
+	echo "fanguard: $msg" >&2
+	exit 0
+elif command -v zenity >/dev/null 2>&1; then
+	zenity --info --no-markup --title="$title" --text="$msg" --ok-label="Deny"
 elif command -v kdialog >/dev/null 2>&1; then
-	exec kdialog --title "$title" \
-		--yes-label "Continue" --no-label "Deny" --yesno "$msg"
+	kdialog --title "$title" --ok-label "Deny" --msgbox "$msg"
+else
+	echo "fanguard: $msg" >&2
+	exit 0
 fi
-
-echo "fanguard approver: no zenity or kdialog found, denying" >&2
-exit 1
+exit 1 # "Deny" clicked, or the dialog closed
