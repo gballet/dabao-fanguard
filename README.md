@@ -167,6 +167,14 @@ Nothing else can allow it: the dialog appears, to say what is being asked,
 but it can only deny, and without the dongle plugged in every access is
 denied.
 
+The enrolled public keys are kept in `/etc/fanguard/PROFILE.pub`, one per
+profile (see [Set up the host](#4-set-up-the-host)). Each time the daemon
+opens the dongle, at startup or when it is plugged back in, it asks the
+dongle for its key of each profile and compares it with the enrolled one. A
+dongle that is not the enrolled one is refused right away, and the log says
+so; every access is then denied, as without a dongle. Its signatures would
+not verify anyway.
+
 ### 1. Build the firmware
 
 Rust runs only inside a container, with the network off while compiling; the

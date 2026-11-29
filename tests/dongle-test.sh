@@ -330,27 +330,29 @@ stop_fanguard
 grep -q 'ALLOWED (button held down)' "$W/approve.log" || fail "the log does not show the approval by button"
 
 # ---- each profile has its own key: with the two public keys exchanged, the
-# dongle's signatures are by the wrong one
+# dongle's key of each profile is not the one enrolled for it, so it is
+# refused as soon as fanguard opens it, before any press
 mkdir "$W/swapped"
 cp "$W/keys/personal.pub" "$W/swapped/work.pub"
 cp "$W/keys/work.pub" "$W/swapped/personal.pub"
 start swapped a swapped
-hold a 0.5
-denied "a signature by the key of another profile does not allow" as_user cat "$D/secret"
-wait $PRESS_PID
+denied_at_once "keys exchanged between the profiles: the dongle is refused" as_user cat "$D/secret"
 stop_fanguard
 stop_sim
-grep -q 'not the enrolled one' "$W/swapped.log" || fail "the log does not name the wrong key"
+grep -q 'refusing dongle .*: its key for profile "[a-z]*" is not the enrolled one' "$W/swapped.log" ||
+	fail "the log does not name the wrong key"
 
-# ---- another dongle, whose keys are not the enrolled ones
+# ---- another dongle, whose keys are not the enrolled ones: refused when it
+# is opened, however long its button is held down
 start_sim b
 start other b keys
 hold b 0.5
-denied "the button of a dongle that is not enrolled does not allow" as_user cat "$D/secret"
+denied_at_once "a dongle that is not enrolled is refused" as_user cat "$D/secret"
 wait $PRESS_PID
 stop_fanguard
 stop_sim
-grep -q 'not the enrolled one' "$W/other.log" || fail "the log does not name the wrong dongle"
+grep -q 'this is not the enrolled dongle' "$W/other.log" || fail "the log does not name the wrong dongle"
+! grep -q 'ALLOWED' "$W/other.log" || fail "the dongle that is not enrolled allowed an access"
 
 # ---- the key files
 chmod 666 "$W/keys/work.pub"
