@@ -58,8 +58,9 @@ sudo ./install.sh ~/.ssh/id_ed25519
 ```
 
 The user asked to approve is the one who ran `sudo`, or the one given with
-`--user USER`. It installs the daemon in `/usr/local/bin`, the dialog approver in
-`/usr/local/lib/fanguard` and the service `dabao-fanguard`, and writes the
+`--user USER`. It installs the daemon in `/usr/local/sbin` (as in
+[Run](#run)), the dialog approver in `/usr/local/lib/fanguard` and the
+service `dabao-fanguard`, and writes the
 paths given to `/etc/fanguard/protected.json` (see
 [Configuration](#configuration)). If that file is already there, it is kept as
 it is: give no path, and edit the file instead. With `--dongle`, the service

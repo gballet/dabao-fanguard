@@ -5,7 +5,7 @@
 #   zig build -Drelease
 #   sudo ./install.sh ~/.ssh/id_ed25519
 #
-# It installs the daemon in /usr/local/bin, the dialog approver in
+# It installs the daemon in /usr/local/sbin, the dialog approver in
 # /usr/local/lib/fanguard and the service in /etc/systemd/system. The paths
 # given are written to /etc/fanguard/protected.json, unless that file is
 # already there: then it is kept as it is, and no path may be given.
@@ -17,7 +17,7 @@
 #
 # With --dongle it also installs the dongle's udev rule, has the service use
 # /dev/fanguard-dongle, and enrols every profile of the configuration that
-# has no key yet (a press of the button each).
+# has no key yet (the button held down for 2 seconds each).
 #
 #   sudo ./install.sh --uninstall
 #
@@ -27,7 +27,7 @@
 set -eu
 
 NAME=dabao-fanguard
-BIN=/usr/local/bin/$NAME
+BIN=/usr/local/sbin/$NAME
 LIBDIR=/usr/local/lib/fanguard
 APPROVER=$LIBDIR/approve-dialog.sh
 ETC=/etc/fanguard
@@ -235,12 +235,21 @@ $q to $CONFIG and install fanguard?"
 		*) die "nothing installed" ;;
 		esac
 	else
+		# As tall as the list needs, within the terminal; whiptail scrolls
+		# the text when it is taller than that (dialog always does).
+		rows=$(tput lines 2>/dev/null) || rows=24
+		cols=$(tput cols 2>/dev/null) || cols=80
 		h=$((n + 11))
-		[ "$h" -le 22 ] || h=22
-		"$tool" --title "fanguard: files to protect" --yesno "$head
+		[ "$h" -le $((rows - 2)) ] || h=$((rows - 2))
+		w=76
+		[ "$w" -le $((cols - 4)) ] || w=$((cols - 4))
+		scroll=
+		[ "$tool" != whiptail ] || [ $((n + 11)) -le "$h" ] || scroll=--scrolltext
+		# shellcheck disable=SC2086 # $scroll is one word or none
+		"$tool" --title "fanguard: files to protect" $scroll --yesno "$head
 $files
 
-$q" "$h" 76 || die "nothing installed"
+$q" "$h" "$w" || die "nothing installed"
 	fi
 }
 
@@ -477,7 +486,7 @@ if $dongle; then
 	for p in $profiles; do
 		[ -e "$ETC/$p.pub" ] && continue
 		if [ -e "$DONGLE" ]; then
-			echo "Enrolling profile \"$p\": press the dongle's button."
+			echo "Enrolling profile \"$p\": hold the dongle's button down for 2 seconds."
 			"$BIN" --dongle "$DONGLE" --enroll "$p" || missing="$missing $p"
 		else
 			missing="$missing $p"
@@ -520,13 +529,27 @@ if [ -n "$missing" ]; then
 fi
 
 systemctl restart "$NAME.service"
-sleep 1
-if systemctl is-active --quiet "$NAME.service"; then
+# fanguard checks its files and configuration as it starts, and exits if one
+# is wrong; systemd then starts it again (Restart=on-failure). So one look
+# right after the start proves little: it has started only if it is still
+# running, never restarted, a few seconds later.
+restarts=$(systemctl show --property=NRestarts --value "$NAME.service")
+started=true
+for _ in 1 2 3; do
+	sleep 1
+	if [ "$(systemctl show --property=ActiveState --value "$NAME.service")" != active ] ||
+		[ "$(systemctl show --property=NRestarts --value "$NAME.service")" != "$restarts" ]; then
+		started=false
+		break
+	fi
+done
+if $started; then
 	echo
 	echo "fanguard is running, and starts at every boot. It protects the paths in $CONFIG."
 	echo "Log: journalctl -u $NAME"
 	echo "After editing $CONFIG: sudo systemctl restart $NAME"
 else
+	systemctl stop "$NAME.service" 2>/dev/null || true
 	echo "fanguard did not start; its log:" >&2
 	journalctl -u "$NAME" -n 20 --no-pager >&2 || true
 	exit 1

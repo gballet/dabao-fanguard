@@ -21,17 +21,52 @@
 #           tell, and fanguard ends it when fanguard itself stops.
 
 # Started at boot, by the service, fanguard has no desktop of its own to
-# pass on. Use the one of the user this runs as, if they are logged in.
+# pass on. Use the one of the user this runs as, if they are logged in, and
+# never another user's: a display is used only if it is this user's own.
 if [ -z "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
-	rt=/run/user/$(id -u)
-	if [ -d "$rt" ]; then
+	me=$(id -u)
+	rt=/run/user/$me
+	# The runtime folder, and the Wayland socket in it, must be this user's.
+	if [ -d "$rt" ] && [ ! -L "$rt" ] && [ "$(stat -c %u "$rt")" = "$me" ]; then
 		export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-$rt}"
 		for s in "$rt"/wayland-[0-9]*; do
-			[ -S "$s" ] && { export WAYLAND_DISPLAY="${s##*/}"; break; }
+			if [ -S "$s" ] && [ ! -L "$s" ] && [ "$(stat -c %u "$s")" = "$me" ]; then
+				export WAYLAND_DISPLAY="${s##*/}"
+				break
+			fi
 		done
-		[ -n "${XAUTHORITY:-}" ] || [ ! -f "$rt/gdm/Xauthority" ] || export XAUTHORITY="$rt/gdm/Xauthority"
 	fi
-	[ ! -S /tmp/.X11-unix/X0 ] || export DISPLAY=:0
+	# X11: the display of this user's graphical session, as logind knows it
+	# (the active one first), rather than whichever server happens to be :0.
+	if command -v loginctl >/dev/null 2>&1; then
+		d=
+		for s in $(loginctl list-sessions --no-legend 2>/dev/null | awk -v u="$me" '$2 == u { print $1 }'); do
+			sd=$(loginctl show-session "$s" --property=Display --value 2>/dev/null) || continue
+			case "$sd" in
+			:*[!0-9.]*) continue ;;
+			:[0-9]*) ;;
+			*) continue ;;
+			esac
+			if [ "$(loginctl show-session "$s" --property=Active --value 2>/dev/null)" = yes ]; then
+				d=$sd
+				break
+			fi
+			[ -n "$d" ] || d=$sd
+		done
+		if [ -n "$d" ]; then
+			export DISPLAY="$d"
+			# Where the display manager keeps this user's X cookie; without
+			# one of these, X looks in ~/.Xauthority.
+			if [ -z "${XAUTHORITY:-}" ]; then
+				for a in "$rt"/gdm/Xauthority "$rt"/xauth_*; do
+					if [ -f "$a" ] && [ "$(stat -c %u "$a")" = "$me" ]; then
+						export XAUTHORITY="$a"
+						break
+					fi
+				done
+			fi
+		fi
+	fi
 fi
 
 op= path= pid= uid= comm= exe= count= unwatched=
