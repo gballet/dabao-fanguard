@@ -14,7 +14,7 @@
 //! display shows, after every I2C write that changes it: as text, or as a PBM
 //! image if the name ends in .pbm. Watch it with `watch -n 0.2 cat screen`.
 //! The display is a model of its SSD1306 controller (see
-//! fanguard_dongle_core::ssd1306_model); messages about the commands it gets
+//! fanguard_dongle_core::sim::ssd1306); messages about the commands it gets
 //! go to stderr.
 
 use std::io::{Read, Write};
@@ -23,7 +23,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use fanguard_dongle_core::display::{I2cWrite, SCREEN_HEIGHT};
-use fanguard_dongle_core::ssd1306_model::{Nack, Ssd1306};
+use fanguard_dongle_core::sim::ssd1306::{Nack, Ssd1306};
 use fanguard_dongle_core::{parse_hex, push_hex, Dongle, PROFILES};
 
 const SAMPLE: Duration = Duration::from_millis(10);

@@ -7,3 +7,11 @@ description = "fanguard dongle: protocol, button logic and signing, without hard
 [dependencies]
 # Same version as xous-core's Cargo.lock; no default features, so no other crates.
 ed25519-compact = { version = "1", default-features = false }
+
+[features]
+# The hardware models (`sim`) and the simulator; the firmware leaves it off.
+sim = []
+
+[[bin]]
+name = "fanguard-dongle-sim"
+required-features = ["sim"]

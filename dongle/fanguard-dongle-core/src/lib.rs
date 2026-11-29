@@ -241,10 +241,12 @@ pub fn parse_hex<const N: usize>(hex: &str) -> Option<[u8; N]> {
     Some(out)
 }
 
-/// The screen: the I2C interface screen code writes to, and a model of the
-/// display controller for the simulator and tests.
+/// The screen: the I2C interface screen code writes to.
 pub mod display;
-pub mod ssd1306_model;
+/// Models of the board's hardware, for the simulator and the tests; never
+/// built into the firmware.
+#[cfg(any(test, feature = "sim"))]
+pub mod sim;
 
 #[cfg(test)]
 mod tests {

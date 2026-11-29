@@ -154,12 +154,19 @@ dongle does not show up, the firmware's log is on the board's serial pins
 firmware, flash the images from
 <https://ci.betrusted.io/releases/latest/baochip/> the same way.
 
-### 3. Wire the button
+### 3. Wire the button and the screen
 
 A push button between PB1 (header pin 29) and GND (header pin 28, right next
 to it). Without a button, touch the two pins together with a paperclip: that
 is a press, for as long as they touch. Contact that drops out for less than
 30 ms does not end it.
+
+The screen is an SSD1306 OLED module, 128x64, at I2C address 0x3C on I2C
+bus 0: its GND to GND (header pin 25), VCC to 3V3 (pin 36), SCL to PB11
+(pin 27) and SDA to PB12 (pin 26). The board has no pull-ups on PB11 and
+PB12; the module's own hold the bus up. The firmware does not draw on it
+yet; the dongle simulator shows it (see
+`dongle/fanguard-dongle-core/src/bin/fanguard-dongle-sim.rs`).
 
 ### 4. Set up the host
 

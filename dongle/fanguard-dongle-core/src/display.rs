@@ -1,13 +1,14 @@
 //! What screen code needs to talk to the dongle's display: an I2C write, and
-//! the facts about the display. Uses `core` only, so it works without `std`.
+//! the facts about the display.
 //!
-//! The display is an SSD1306 OLED controller on I2C bus 0 at address 0x3C.
-//! Screen code written against [`I2cWrite`] runs unchanged on the board and
-//! in the simulator:
+//! The display is a 128x64 SSD1306 OLED module at address 0x3C on I2C bus 0,
+//! on the Dabao header: SCL to PB11 (pin 27), SDA to PB12 (pin 26), VCC to
+//! 3V3 (pin 36), GND to GND (pin 25). Screen code written against
+//! [`I2cWrite`] runs unchanged on the board and in the simulator:
 //!
-//! - the firmware implements it over Xous I2C bus 0;
-//! - the simulator and the tests use [`crate::ssd1306_model::Ssd1306`], a
-//!   model of the controller that keeps the picture in memory.
+//! - the firmware implements it over Xous's I2C server (see below);
+//! - the simulator and the tests use `sim::ssd1306::Ssd1306`, a model of the
+//!   controller that keeps the picture in memory.
 //!
 //! # Talking to the SSD1306
 //!
@@ -24,16 +25,29 @@
 //!
 //! # Implementing it on Xous
 //!
-//! `bao1x_api::i2c::I2cApi::i2c_write(dev, adr, data)` sends the 7-bit
-//! address `dev`, then the byte `adr`, then `data`. So the first byte of
-//! `bytes` (the control byte) goes as `adr`:
+//! The bus belongs to the I2C server of `bao1x-hal-service`. It starts at
+//! boot, whatever the app, puts PB11 and PB12 in their I2C function and runs
+//! the bus at 400 kHz; the firmware leaves those two pins alone. They get no
+//! pull-ups from the chip: the module's pull-ups hold the bus up.
+//!
+//! An app talks to that server through `bao1x_hal::i2c::I2c` (as
+//! dabao-console's `i2cdetect` does), which needs `bao1x-hal` among the
+//! firmware's dependencies and in `Cargo.lock` (`dongle/xous-core.patch`).
+//! Its `I2cApi::i2c_write(dev, adr, data)` sends START, the 7-bit address
+//! `dev` with the write bit, the byte `adr`, `data`, then STOP. So the first
+//! byte of `bytes` (the control byte) goes as `adr`. The driver under it
+//! asserts that `data` is shorter than 256 bytes: a write here may carry at
+//! most 256 bytes, control byte included, and a whole frame (1024 bytes of
+//! display RAM) takes several.
 //!
 //! ```ignore
+//! struct DongleI2c(bao1x_hal::i2c::I2c);
+//!
 //! impl I2cWrite for DongleI2c {
 //!     type Error = ();
 //!     fn write(&mut self, addr: u8, bytes: &[u8]) -> Result<(), ()> {
 //!         let Some((&control, rest)) = bytes.split_first() else { return Ok(()) };
-//!         match self.i2c.i2c_write(addr, control, rest) {
+//!         match self.0.i2c_write(addr, control, rest) {
 //!             Ok(bao1x_api::I2cResult::Ack(_)) => Ok(()),
 //!             _ => Err(()),
 //!         }
