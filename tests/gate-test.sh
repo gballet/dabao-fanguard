@@ -33,15 +33,23 @@
 #       mount -t tmpfs tmpfs /home &&
 #       FANGUARD=/src/zig-out/bin/dabao-fanguard sh /src/tests/gate-test.sh"'
 #
-# tests/dongle-test.sh runs the same way (socat is for that one).
+# tests/dongle-test.sh runs the same way (socat is for both).
 #
-# The test approver allows root (so the test can set things up) and denies
-# everyone else. Every check reads the file as root first, which must show
-# the secret, then as the test user, which fanguard must refuse (EPERM).
+# Only the dongle can approve, so fanguard runs with the dongle simulator
+# (DONGLE_SIM, built by dongle/build.sh) behind a pseudo terminal:
+#
+#   FANGUARD=/src/zig-out/bin/dabao-fanguard \
+#   DONGLE_SIM=/src/dongle/out/fanguard-dongle-sim sh /src/tests/gate-test.sh
+#
+# The test approver holds the simulated button down for root's requests (so
+# the test can set things up) and denies everyone else's. Every check reads
+# the file as root first, which must show the secret, then as the test user,
+# which fanguard must refuse (EPERM).
 
 set -u
 export LC_ALL=C
 FANGUARD=${FANGUARD:-./zig-out/bin/dabao-fanguard}
+DONGLE_SIM=${DONGLE_SIM:-./dongle/out/fanguard-dongle-sim}
 U=fgtest
 H=/home/$U
 D=$H/.ssh  # watched with -r
@@ -49,8 +57,11 @@ P=$H/plain # watched without -r
 Q=$H/quiet # watched without new-file reports
 LOG=/tmp/fanguard-test
 APPROVER=/usr/local/lib/fanguard-test-approver.sh
+G=/tmp/fanguard-gate # the simulated dongle: its terminal, button and keys
 
 [ "$(id -u)" -eq 0 ] || { echo "run as root (in a container)"; exit 2; }
+command -v socat >/dev/null || { echo "socat is not installed"; exit 2; }
+[ -x "$DONGLE_SIM" ] || { echo "no simulator at $DONGLE_SIM (run dongle/build.sh)"; exit 2; }
 
 id $U >/dev/null 2>&1 || useradd -m $U || exit 2
 rm -rf /home/fgtest-linked "$D" "$P" "$Q" "$H/token-link" "$H/sym" "$H/tree" \
@@ -61,9 +72,33 @@ echo SECRET-rename >"$D/id_rename"
 echo SECRET-plain >"$P/id_plain"
 chown -R $U:$U "$H"
 
-# When asked about $Q/trigger, the approver also creates a file in $Q, as a
-# dialog that saves its state there might. A warning about paths that are
-# not watched is kept for the test to look at. It denies every request of the
+# The dongle: the simulator, with a key for each profile enrolled in $G/keys
+# (read from the simulator, as --enroll would store them).
+rm -rf "$G"
+mkdir -p "$G/keys"
+echo 0 >"$G/button"
+for profile in personal work; do
+	echo "FG2 PUBKEY $profile"
+done | "$DONGLE_SIM" "$G/seed" "$G/button" | while read -r _ _ profile key; do
+	echo "$key" >"$G/keys/$profile.pub"
+done
+socat "PTY,link=$G/tty,raw,echo=0" "EXEC:$DONGLE_SIM $G/seed $G/button" &
+SIM_PID=$!
+for _ in $(seq 25); do
+	[ -e "$G/tty" ] && break
+	sleep 0.2
+done
+[ -e "$G/tty" ] || { echo "the simulator did not start"; exit 2; }
+# A pty starts out writable by group tty; fanguard wants the device root's
+# alone, as the udev rule makes the real one.
+chmod 600 "$(readlink -f "$G/tty")"
+DONGLE="-d $G/tty -k $G/keys"
+
+# For root, the approver holds the button down for 2.3 seconds, as a user
+# would: from a session of its own, since fanguard kills the approver once
+# the signature is in, and one press at a time, each released before the
+# next starts. Everyone else is denied. A warning about paths that are not
+# watched is kept for the test to look at. It denies every request of the
 # profile that $LOG-deny-profile names, if that file is there.
 mkdir -p "$(dirname $APPROVER)"
 cat >$APPROVER <<EOF
@@ -74,11 +109,10 @@ if [ "\$FANGUARD_APPROVAL" = warning ]; then
 	exit
 fi
 [ "\$FANGUARD_PROFILE" != "\$(cat "$LOG-deny-profile" 2>/dev/null)" ] || exit 1
-case "\$req" in *"path=$Q/trigger"*)
-	echo SECRET-approver >"$Q/id_approver"
-	chown $U:$U "$Q/id_approver" ;;
-esac
-printf '%s\n' "\$req" | grep -qx 'uid=0'
+printf '%s\n' "\$req" | grep -qx 'uid=0' || exit 1
+setsid flock "$G/button.lock" sh -c \
+	'sleep 0.3; echo 1 >"$G/button"; sleep 2.3; echo 0 >"$G/button"' </dev/null >/dev/null 2>&1 &
+exit 0
 EOF
 chmod 755 $APPROVER
 
@@ -92,7 +126,7 @@ FPID=
 start() { # log name, fanguard arguments; $WRAP may prefix the command
 	log=$LOG-$1.log
 	shift
-	${WRAP-} "$FANGUARD" -a $APPROVER -t 5 -c 0 "$@" 2>"$log" &
+	${WRAP-} "$FANGUARD" -a $APPROVER -t 5 -c 0 $DONGLE "$@" 2>"$log" &
 	FPID=$!
 	for _ in $(seq 25); do
 		grep -q 'mark(s) active' "$log" 2>/dev/null && return
@@ -103,9 +137,10 @@ start() { # log name, fanguard arguments; $WRAP may prefix the command
 	exit 2
 }
 stop_fanguard() { kill $FPID; wait $FPID 2>/dev/null; }
+stop_all() { stop_fanguard; kill $SIM_PID 2>/dev/null; }
 
 as_user() { runuser -u $U -- "$@"; }
-must() { "$@" || { echo "setup failed: $*"; stop_fanguard; exit 2; }; }
+must() { "$@" || { echo "setup failed: $*"; stop_all; exit 2; }; }
 
 fails=0
 check() { # name, path, secret
@@ -219,7 +254,7 @@ stop_fanguard
 bad_config() { # name, file mode, expected message, file content
 	printf '%s\n' "$4" >"$CONF"
 	chmod "$2" "$CONF"
-	timeout 5 "$FANGUARD" -a $APPROVER --config "$CONF" 2>"$LOG-config.log"
+	timeout 5 "$FANGUARD" -a $APPROVER $DONGLE --config "$CONF" 2>"$LOG-config.log"
 	rc=$?
 	if [ $rc -eq 1 ] && grep -q "$3" "$LOG-config.log"; then
 		echo "ok    $1"
@@ -319,15 +354,12 @@ WRAP="setpriv --inh-caps=-dac_read_search --bounding-set=-dac_read_search"
 start quiet "$Q"
 WRAP=
 grep -q 'no CAP_DAC_READ_SEARCH' "$LOG-quiet.log" ||
-	{ echo "setup failed: fanguard still follows new files"; stop_fanguard; exit 2; }
+	{ echo "setup failed: fanguard still follows new files"; stop_all; exit 2; }
 must sh -c "echo SECRET-quiet >'$Q/id_quiet'"
 must chown $U:$U "$Q/id_quiet"
-must sh -c ": >'$Q/trigger'" # the approver creates $Q/id_approver
 must as_user ln "$Q/id_quiet" "$H/hard-quiet"
-must as_user ln "$Q/id_approver" "$H/hard-approver"
 
 check "hard link to a file created after start (no reports)" "$H/hard-quiet" SECRET-quiet
-check "hard link to a file the approver created (no reports)" "$H/hard-approver" SECRET-approver
 stop_fanguard
 
 # Self-protection: fanguard refuses to start if the user could change its
@@ -335,7 +367,7 @@ stop_fanguard
 # the way to them.
 refused() { # name, message (a grep pattern), command...
 	name=$1; want=$2; shift 2
-	out=$(timeout 5 "$@" -t 5 "$P" 2>&1)
+	out=$(timeout 5 "$@" $DONGLE -t 5 "$P" 2>&1)
 	rc=$?
 	if [ $rc -eq 1 ] && echo "$out" | grep -q "$want"; then
 		echo "ok    $name"
@@ -346,7 +378,7 @@ refused() { # name, message (a grep pattern), command...
 }
 starts() { # name, command...
 	name=$1; shift
-	"$@" -t 5 "$P" 2>"$LOG-self.log" &
+	"$@" $DONGLE -t 5 "$P" 2>"$LOG-self.log" &
 	FPID=$!
 	for _ in $(seq 25); do
 		grep -q 'mark(s) active' "$LOG-self.log" 2>/dev/null && break
@@ -389,6 +421,18 @@ refused "executable in a folder the user can write" "executable $H/bin/fanguard 
 	"$H/bin/fanguard" -a $APPROVER
 refused "configuration in a folder the user can write" "$H/bin/protected.json $NP: $H" \
 	"$FANGUARD" -a $APPROVER --config "$H/bin/protected.json"
+
+# Only the dongle can approve: without one, fanguard does not start.
+out=$(timeout 5 "$FANGUARD" -a $APPROVER -t 5 "$P" 2>&1)
+rc=$?
+if [ $rc -eq 2 ] && echo "$out" | grep -q -- '--dongle DEV is required'; then
+	echo "ok    fanguard does not start without a dongle"
+else
+	echo "FAIL  fanguard without a dongle: exit status $rc (124: it kept running): $out"
+	fails=$((fails + 1))
+fi
+
+kill $SIM_PID 2>/dev/null
 
 echo
 if [ $fails -eq 0 ]; then

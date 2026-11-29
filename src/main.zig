@@ -78,7 +78,7 @@ fn run(gpa: std.mem.Allocator, o: *const args.Options) error{OutOfMemory}!u8 {
         .timeout_s = o.timeout_s,
         .cache_s = o.cache_s,
         .recursive = o.recursive,
-        .dongle = if (o.dongle) |d| d.ptr else null,
+        .dongle = o.dongle.?.ptr, // args.parse requires it
         .key_dir = key_dir.ptr,
         .enroll = if (o.enroll) |e| e.ptr else null,
         .profiles = &list,

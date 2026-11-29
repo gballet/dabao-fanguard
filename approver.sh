@@ -1,12 +1,12 @@
 #!/bin/sh
-# fanguard approver: shows an access request in a dialog, or a warning about
-# paths that fanguard does not protect.
+# fanguard approver: shows an access request while the dongle's button
+# decides, or a warning about paths that fanguard does not protect. It can
+# never allow anything: only the dongle can.
 #
 # stdin : fanguard request (key=value lines, see writeRequest in src/text.zig)
 #
 # $FANGUARD_PROFILE names the profile that the file belongs to. What the exit
 # status means depends on $FANGUARD_APPROVAL, both set by fanguard:
-#   dialog  Continue/Deny dialog. exit 0: allow, anything else: deny.
 #   dongle  The dongle's button decides: held down for 2 seconds it allows,
 #           by signing with its key for that profile; pressed briefly it
 #           denies. This dialog only tells the user what is being asked, and
@@ -35,7 +35,7 @@ while IFS='=' read -r k v; do
 	esac
 done
 
-if [ "${FANGUARD_APPROVAL:-dialog}" = warning ]; then
+if [ "${FANGUARD_APPROVAL:-}" = warning ]; then
 	title="fanguard: files left unprotected"
 	msg="fanguard cannot watch $count of the paths it was told to watch. They are NOT protected:
 $unwatched
@@ -86,34 +86,24 @@ Program: $exe
 Profile: $profile"
 title="fanguard: access request"
 
-if [ "${FANGUARD_APPROVAL:-dialog}" = dongle ]; then
-	msg="$msg
+[ "${FANGUARD_APPROVAL:-}" = dongle ] || {
+	echo "fanguard approver: unknown FANGUARD_APPROVAL=${FANGUARD_APPROVAL:-}, denying" >&2
+	exit 1
+}
+msg="$msg
 
 On your fanguard dongle, hold the button down for 2 seconds to allow, with its \"$profile\" key.
 A short press denies."
-	if [ -z "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
-		# No screen to show a dialog on: the button still works.
-		echo "fanguard: $msg" >&2
-		exit 0
-	elif command -v zenity >/dev/null 2>&1; then
-		zenity --info --no-markup --title="$title" --text="$msg" --ok-label="Deny"
-	elif command -v kdialog >/dev/null 2>&1; then
-		kdialog --title "$title" --ok-label "Deny" --msgbox "$msg"
-	else
-		echo "fanguard: $msg" >&2
-		exit 0
-	fi
-	exit 1 # "Deny" clicked, or the dialog closed
-fi
-
-if command -v zenity >/dev/null 2>&1; then
-	exec zenity --question --no-markup --default-cancel \
-		--title="$title" --text="$msg" \
-		--ok-label="Continue" --cancel-label="Deny"
+if [ -z "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
+	# No screen to show a dialog on: the button still works.
+	echo "fanguard: $msg" >&2
+	exit 0
+elif command -v zenity >/dev/null 2>&1; then
+	zenity --info --no-markup --title="$title" --text="$msg" --ok-label="Deny"
 elif command -v kdialog >/dev/null 2>&1; then
-	exec kdialog --title "$title" \
-		--yes-label "Continue" --no-label "Deny" --yesno "$msg"
+	kdialog --title "$title" --ok-label "Deny" --msgbox "$msg"
+else
+	echo "fanguard: $msg" >&2
+	exit 0
 fi
-
-echo "fanguard approver: no zenity or kdialog found, denying" >&2
-exit 1
+exit 1 # "Deny" clicked, or the dialog closed

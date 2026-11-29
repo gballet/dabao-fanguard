@@ -1,8 +1,9 @@
 # dabao-fanguard
 
 `dabao-fanguard` asks for approval whenever a watched file is opened or
-executed: with a Continue/Deny dialog, or with the button of a hardware
-dongle. It uses fanotify permission events, so it runs on Linux, as root.
+executed, and only the button of a hardware dongle can give it: a dialog
+shows what is asked for, but can only deny. It uses fanotify permission
+events, so it runs on Linux, as root.
 
 The event loop and system calls are in C (`src/daemon.c`). The command line,
 the configuration file and every string that comes from outside (`/proc`,
@@ -21,12 +22,14 @@ bounds checks. The executable is written to `zig-out/bin/dabao-fanguard`.
 
 ## Run
 
-Install fanguard and the dialog approver, then watch a folder:
+fanguard needs the dongle: without one, nothing could ever be approved, so
+it does not start. Set the dongle up first (see [Dongle](#dongle)), then
+install fanguard and the dialog approver and watch a folder:
 
 ```sh
 sudo install -D -m 755 zig-out/bin/dabao-fanguard /usr/local/sbin/dabao-fanguard
 sudo install -D -m 755 approver.sh /usr/local/lib/fanguard/approve-dialog.sh
-sudo dabao-fanguard --user "$USER" ~/.ssh
+sudo dabao-fanguard --dongle /dev/fanguard-dongle --user "$USER" ~/.ssh
 ```
 
 fanguard refuses to start from `zig-out/` in your home folder: see
@@ -81,8 +84,8 @@ since whoever can edit it can take a file off the list. It is read once, at
 startup: restart the daemon after changing it.
 
 A profile is a name for a group of files. Every request says which profile
-its file belongs to, and the dialog shows it. With a dongle, each profile
-also has a key of its own; see [Profiles](#profiles).
+its file belongs to, and the dialog shows it. Each profile also has a key of
+its own on the dongle; see [Profiles](#profiles).
 
 ## Dongle
 
@@ -97,7 +100,9 @@ file's profile. The button answers:
 
 The dongle generated its keys itself. The daemon allows the access only if
 the signature verifies under the public key enrolled for the file's profile.
-The dialog still appears, to say what is being asked, but it can only deny.
+Nothing else can allow it: the dialog appears, to say what is being asked,
+but it can only deny, and without the dongle plugged in every access is
+denied.
 
 ### 1. Build the firmware
 
@@ -227,6 +232,8 @@ there is nothing to switch.
 - The dialog program can deny but not allow, and it is itself refused every
   watched file. Neither it nor the dongle's device may be inside a watched
   folder.
+- Without the dongle, nothing is allowed: fanguard does not start without
+  `--dongle`, and while the dongle is unplugged every access is denied.
 - In developer mode, any firmware flashed onto the board can read the keys.
   Flashing needs the bootloader; by default a Dabao waits in the bootloader
   each time it is plugged in, until PROG is pressed. Typing `bootwait disable`
@@ -239,16 +246,16 @@ there is nothing to switch.
 ## Self-protection
 
 Whoever can change the files fanguard trusts gets past it: an approver of
-theirs approves everything without a dongle (and runs as root without
-`--user`), a dongle key of theirs lets their own dongle sign, and an
-executable of theirs is what root starts next time, and a configuration file
-of theirs leaves out what it likes. So fanguard refuses to start unless each
-of these is owned by root and writable only by root:
+theirs runs their code at every request (as root without `--user`), a
+dongle key of theirs lets their own dongle sign, and an executable of theirs
+is what root starts next time, and a configuration file of theirs leaves out
+what it likes. So fanguard refuses to start unless each of these is owned by
+root and writable only by root:
 
 - its own executable,
 - the approver,
 - the configuration file,
-- with `--dongle`, each profile's dongle key and the dongle's device path,
+- each profile's dongle key and the dongle's device path,
 
 and the same goes for every folder and symlink on the way to them (whoever
 can write to a folder can swap the file inside it). A folder with the sticky
@@ -287,7 +294,7 @@ zig build test
 
 runs the unit tests. `tests/gate-test.sh` and `tests/dongle-test.sh` check the
 daemon end to end; they need root and a throwaway VM, see the comments at
-their top. `tests/dongle-test.sh` uses the dongle simulator, which
+their top. Both use the dongle simulator, which
 `dongle/build.sh` builds from the same code as the firmware (protocol, button
 logic, signature); only the code that touches the board's hardware is not
 covered by it.
