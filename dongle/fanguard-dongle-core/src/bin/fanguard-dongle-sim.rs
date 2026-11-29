@@ -6,13 +6,15 @@
 //! The protocol runs on stdin/stdout; put it behind a terminal with, e.g.,
 //!   socat PTY,link=/run/fanguard-sim,raw,echo=0 EXEC:"fanguard-dongle-sim seed button"
 //! SEED_FILE holds the 32-byte key seed of each profile, one per line, as 64
-//! hex digits; it is created from /dev/urandom if missing. BUTTON_FILE stands
-//! in for the button pin: the button is down while the file starts with '1'
-//! (`echo 1 > button`).
+//! hex digits; it is created from the system's random number generator if
+//! missing. BUTTON_FILE stands in for the button pin: the button is down
+//! while the file starts with '1' (`echo 1 > button`).
 //!
 //! SCREEN_FILE (or, without it, $FANGUARD_DONGLE_SCREEN) receives what the
 //! display shows, after every I2C write that changes it: as text, or as a PBM
-//! image if the name ends in .pbm. Watch it with `watch -n 0.2 cat screen`.
+//! image if the name ends in .pbm. Watch it with `watch -n 0.2 cat screen`,
+//! or in PowerShell with
+//! `while (1) { Clear-Host; Get-Content -Encoding UTF8 screen; sleep -m 200 }`.
 //! The display is a model of its SSD1306 controller (see
 //! fanguard_dongle_core::sim::ssd1306); messages about the commands it gets
 //! go to stderr.
@@ -42,7 +44,7 @@ fn load_seeds(path: &str) -> std::io::Result<[[u8; 32]; PROFILES.len()]> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let mut hex = String::new();
             for seed in &mut seeds {
-                std::fs::File::open("/dev/urandom")?.read_exact(seed)?;
+                fill_random(seed)?;
                 push_hex(&mut hex, seed);
                 hex.push('\n');
             }
@@ -51,6 +53,28 @@ fn load_seeds(path: &str) -> std::io::Result<[[u8; 32]; PROFILES.len()]> {
         Err(e) => return Err(e),
     }
     Ok(seeds)
+}
+
+#[cfg(not(windows))]
+fn fill_random(buf: &mut [u8]) -> std::io::Result<()> {
+    std::fs::File::open("/dev/urandom")?.read_exact(buf)
+}
+
+#[cfg(windows)]
+fn fill_random(buf: &mut [u8]) -> std::io::Result<()> {
+    #[link(name = "bcrypt")]
+    extern "system" {
+        fn BCryptGenRandom(alg: *mut core::ffi::c_void, buf: *mut u8, len: u32, flags: u32) -> i32;
+    }
+    const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x2;
+    let len = u32::try_from(buf.len()).map_err(std::io::Error::other)?;
+    // SAFETY: `buf` is valid for writes of `len` bytes; no algorithm handle
+    // is needed with BCRYPT_USE_SYSTEM_PREFERRED_RNG.
+    let status = unsafe { BCryptGenRandom(core::ptr::null_mut(), buf.as_mut_ptr(), len, BCRYPT_USE_SYSTEM_PREFERRED_RNG) };
+    if status != 0 {
+        return Err(std::io::Error::other(format!("BCryptGenRandom: NTSTATUS {status:#x}")));
+    }
+    Ok(())
 }
 
 fn button_down(path: &str) -> bool {
@@ -87,10 +111,26 @@ impl SimScreen {
             let mut tmp = path.clone().into_os_string();
             tmp.push(".new");
             std::fs::write(&tmp, &picture)?;
-            std::fs::rename(&tmp, path)?;
+            replace(tmp.as_ref(), path)?;
             self.shown = picture;
         }
         Ok(())
+    }
+}
+
+/// Renames `from` over `to`. Windows refuses while a reader has `to` open, as
+/// a viewer that polls the screen file does for a moment each time: try again
+/// for up to half a second.
+fn replace(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    let mut tries = 0;
+    loop {
+        match std::fs::rename(from, to) {
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && tries < 50 => {
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            done => return done,
+        }
     }
 }
 
