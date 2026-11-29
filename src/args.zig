@@ -202,7 +202,10 @@ pub fn parse(
         if (value.len == 0 or value[0] != '/')
             return invalid(msg, "{s} path must be absolute: {s}", .{ path[0], value });
     }
-    if (o.dongle == null) return invalid(msg, "--dongle DEV is required: only the dongle can approve", .{});
+    // Listing the profiles approves nothing: the installer does it before
+    // any key is enrolled.
+    if (o.dongle == null and !o.list_profiles)
+        return invalid(msg, "--dongle DEV is required: only the dongle can approve", .{});
     if (o.enroll) |name| {
         if (o.paths.items.len != 0 or o.config != null)
             return invalid(msg, "--enroll takes no PATH and no --config", .{});

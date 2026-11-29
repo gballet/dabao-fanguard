@@ -11,13 +11,15 @@
 # already there: then it is kept as it is, and no path may be given.
 #
 # --user defaults to the user who ran sudo. With no path, no configuration
-# yet and a terminal, it asks who approves (that same default filled in),
-# looks in their home for files known to hold secrets (SSH and GnuPG private
-# keys, tokens, wallets) and lets you tick the ones to protect.
+# yet and a terminal, it asks whose desktop shows the requests (that same
+# default filled in), looks in their home for files known to hold secrets
+# (SSH and GnuPG private keys, tokens, wallets) and lets you tick the ones to
+# protect.
 #
-# With --dongle it also installs the dongle's udev rule, has the service use
-# /dev/fanguard-dongle, and enrols every profile of the configuration that
-# has no key yet (the button held down for 2 seconds each).
+# It also installs the dongle's udev rule, has the service use
+# /dev/fanguard-dongle (only the dongle can approve), and enrols every
+# profile of the configuration that has no key yet (the button held down for
+# 2 seconds each).
 #
 #   sudo ./install.sh --uninstall
 #
@@ -41,12 +43,11 @@ BUILT=${FANGUARD_BIN:-$SRC/zig-out/bin/$NAME}
 
 usage() {
 	cat <<EOF
-usage: sudo $0 [--user USER] [--dongle] [PATH...]
+usage: sudo $0 [--user USER] [PATH...]
        sudo $0 --uninstall
 
-  --user USER   the user who is asked to approve, on their desktop
-                (default: the user who ran sudo)
-  --dongle      approve with the fanguard dongle's button
+  --user USER   the user who sees the requests, on their desktop
+                (default: the user who ran sudo); the dongle approves
   PATH          a file or folder to protect, written to $CONFIG
                 (only when that file does not exist yet); with none, the
                 installer looks for secrets in USER's home and asks
@@ -163,7 +164,7 @@ pick_dialog() { # TOOL LIST HOME OUT
 	[ "$lh" -le $((rows - 14)) ] || lh=$((rows - 14))
 	[ "$lh" -ge 1 ] || lh=1
 	"$tool" --title "fanguard: files to protect" --separate-output --checklist \
-		"These files in $home look like secrets. fanguard will ask for your approval each time a program opens a ticked one.
+		"These files in $home look like secrets. fanguard will ask for the dongle's button each time a program opens a ticked one.
 
 Space ticks or unticks, Enter accepts." \
 		$((lh + 11)) "$w" "$lh" "$@" 2>"$out.tags" || die "cancelled: nothing installed"
@@ -178,8 +179,8 @@ Space ticks or unticks, Enter accepts." \
 # The same with a numbered list on the terminal.
 pick_plain() { # LIST HOME OUT
 	list=$1 home=$2 out=$3
-	echo "These files in $home look like secrets. fanguard will ask for your"
-	echo "approval each time a program opens one you choose:"
+	echo "These files in $home look like secrets. fanguard will ask for the"
+	echo "dongle's button each time a program opens one you choose:"
 	echo
 	n=0 ticked=
 	while IFS="$TAB" read -r state path reason; do
@@ -225,7 +226,7 @@ confirm() { # TOOL CHOSEN HOME USER
 	else
 		head="Protect these $n files:" q="Write them"
 	fi
-	q="Approvals go to $4.
+	q="Requests are shown to $4; the dongle's button approves them.
 $q to $CONFIG and install fanguard?"
 	if [ "$tool" = plain ]; then
 		printf '\n%s\n%s\n%s [Y/n] ' "$head" "$files" "$q"
@@ -287,10 +288,10 @@ accounts() {
 		done
 }
 
-# Asks which user approves, offering DEFAULT; sets user.
+# Asks which user sees the requests, offering DEFAULT; sets user.
 ask_user() { # TOOL DEFAULT
 	tool=$1 default=$2
-	q="Who approves? fanguard asks this user before a protected file is opened, and looks for secrets in their home."
+	q="Who sees the requests? fanguard shows this user what is asked for before a protected file is opened (only the dongle's button approves), and looks for secrets in their home."
 	accounts >"$work/accounts"
 	while :; do
 		if [ "$tool" = plain ]; then
@@ -325,14 +326,14 @@ ask_user() { # TOOL DEFAULT
 				done <"$work/accounts"
 				n=$(($# / 2))
 				[ "$n" -le 10 ] || n=10
-				"$tool" --title "fanguard: who approves" --menu "$q" $((n + 10)) 70 $((n + 1)) \
+				"$tool" --title "fanguard: whose desktop" --menu "$q" $((n + 10)) 70 $((n + 1)) \
 					"$@" "(other)" "type a user name" 2>"$work/ans" || die "cancelled: nothing installed"
 				ans=$(cat "$work/ans")
 			else
 				ans='(other)'
 			fi
 			if [ "$ans" = "(other)" ]; then
-				"$tool" --title "fanguard: who approves" --inputbox "$q" 10 70 "$default" \
+				"$tool" --title "fanguard: whose desktop" --inputbox "$q" 10 70 "$default" \
 					2>"$work/ans" || die "cancelled: nothing installed"
 				ans=$(cat "$work/ans")
 			fi
@@ -342,13 +343,13 @@ ask_user() { # TOOL DEFAULT
 		if [ "$tool" = plain ]; then
 			echo "$problem"
 		else
-			"$tool" --title "fanguard: who approves" --msgbox "$problem" 8 70 || true
+			"$tool" --title "fanguard: whose desktop" --msgbox "$problem" 8 70 || true
 		fi
 	done
 	user=$ans
 }
 
-# Asks who approves, finds secrets in their home and lets the user choose;
+# Asks who sees the requests, finds secrets in their home and lets the user choose;
 # sets user, and leaves the chosen files in $work/chosen, one a line.
 interact() { # DEFAULT-USER
 	work=$(mktemp -d)
@@ -379,12 +380,11 @@ interact() { # DEFAULT-USER
 	confirm "$tool" "$work/chosen" "$home" "$user"
 }
 
-user='' dongle=false uninstall=false
+user='' uninstall=false
 while [ $# -gt 0 ]; do
 	case "$1" in
 	--user) [ $# -ge 2 ] || die "--user needs a value"; user=$2; shift 2 ;;
 	--user=*) user=${1#--user=}; shift ;;
-	--dongle) dongle=true; shift ;;
 	--uninstall) uninstall=true; shift ;;
 	-h | --help) usage; exit 0 ;;
 	--) shift; break ;;
@@ -398,7 +398,7 @@ done
 [ -d /run/systemd/system ] || die "this system does not run systemd; start $NAME some other way (see README.md)"
 
 if $uninstall; then
-	if [ -n "$user" ] || [ $# -gt 0 ] || $dongle; then
+	if [ -n "$user" ] || [ $# -gt 0 ]; then
 		die "--uninstall takes no other option or PATH"
 	fi
 	systemctl disable --now "$NAME.service" 2>/dev/null || true
@@ -478,21 +478,19 @@ fi
 profiles=$("$BIN" --list-profiles) || die "fix $CONFIG, then run this again"
 
 missing=
-if $dongle; then
-	install -D -o root -g root -m 644 "$SRC/dongle/70-fanguard-dongle.rules" "$RULES"
-	udevadm control --reload
-	udevadm trigger --subsystem-match=tty --action=add
-	udevadm settle || true
-	for p in $profiles; do
-		[ -e "$ETC/$p.pub" ] && continue
-		if [ -e "$DONGLE" ]; then
-			echo "Enrolling profile \"$p\": hold the dongle's button down for 2 seconds."
-			"$BIN" --dongle "$DONGLE" --enroll "$p" || missing="$missing $p"
-		else
-			missing="$missing $p"
-		fi
-	done
-fi
+install -D -o root -g root -m 644 "$SRC/dongle/70-fanguard-dongle.rules" "$RULES"
+udevadm control --reload
+udevadm trigger --subsystem-match=tty --action=add
+udevadm settle || true
+for p in $profiles; do
+	[ -e "$ETC/$p.pub" ] && continue
+	if [ -e "$DONGLE" ]; then
+		echo "Enrolling profile \"$p\": hold the dongle's button down for 2 seconds."
+		"$BIN" --dongle "$DONGLE" --enroll "$p" || missing="$missing $p"
+	else
+		missing="$missing $p"
+	fi
+done
 
 {
 	echo "[Unit]"
@@ -502,11 +500,7 @@ fi
 	echo "Before=systemd-user-sessions.service"
 	echo
 	echo "[Service]"
-	if $dongle; then
-		echo "ExecStart=$BIN --user $user --dongle $DONGLE"
-	else
-		echo "ExecStart=$BIN --user $user"
-	fi
+	echo "ExecStart=$BIN --user $user --dongle $DONGLE"
 	echo "Restart=on-failure"
 	echo "RestartSec=2"
 	echo
