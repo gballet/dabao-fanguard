@@ -1,19 +1,31 @@
 //! The dongle without the board: runs the same protocol, button and signing
 //! code as the firmware, for testing the daemon.
 //!
-//!   fanguard-dongle-sim SEED_FILE BUTTON_FILE
+//!   fanguard-dongle-sim SEED_FILE BUTTON_FILE [SCREEN_FILE]
 //!
 //! The protocol runs on stdin/stdout; put it behind a terminal with, e.g.,
 //!   socat PTY,link=/run/fanguard-sim,raw,echo=0 EXEC:"fanguard-dongle-sim seed button"
 //! SEED_FILE holds the 32-byte key seed of each profile, one per line, as 64
-//! hex digits; it is created from /dev/urandom if missing. BUTTON_FILE stands
-//! in for the button pin: the button is down while the file starts with '1'
-//! (`echo 1 > button`).
+//! hex digits; it is created from the system's random number generator if
+//! missing. BUTTON_FILE stands in for the button pin: the button is down
+//! while the file starts with '1' (`echo 1 > button`).
+//!
+//! SCREEN_FILE (or, without it, $FANGUARD_DONGLE_SCREEN) receives what the
+//! display shows, after every I2C write that changes it: as text, or as a PBM
+//! image if the name ends in .pbm. Watch it with `watch -n 0.2 cat screen`,
+//! or in PowerShell with
+//! `while (1) { Clear-Host; Get-Content -Encoding UTF8 screen; sleep -m 200 }`.
+//! The display is a model of its SSD1306 controller (see
+//! fanguard_dongle_core::sim::ssd1306); messages about the commands it gets
+//! go to stderr.
 
 use std::io::{Read, Write};
+use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use fanguard_dongle_core::display::{I2cWrite, SCREEN_HEIGHT};
+use fanguard_dongle_core::sim::ssd1306::{Nack, Ssd1306};
 use fanguard_dongle_core::{parse_hex, push_hex, Dongle, PROFILES};
 
 const SAMPLE: Duration = Duration::from_millis(10);
@@ -32,7 +44,7 @@ fn load_seeds(path: &str) -> std::io::Result<[[u8; 32]; PROFILES.len()]> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let mut hex = String::new();
             for seed in &mut seeds {
-                std::fs::File::open("/dev/urandom")?.read_exact(seed)?;
+                fill_random(seed)?;
                 push_hex(&mut hex, seed);
                 hex.push('\n');
             }
@@ -43,18 +55,110 @@ fn load_seeds(path: &str) -> std::io::Result<[[u8; 32]; PROFILES.len()]> {
     Ok(seeds)
 }
 
+#[cfg(not(windows))]
+fn fill_random(buf: &mut [u8]) -> std::io::Result<()> {
+    std::fs::File::open("/dev/urandom")?.read_exact(buf)
+}
+
+#[cfg(windows)]
+fn fill_random(buf: &mut [u8]) -> std::io::Result<()> {
+    #[link(name = "bcrypt")]
+    extern "system" {
+        fn BCryptGenRandom(alg: *mut core::ffi::c_void, buf: *mut u8, len: u32, flags: u32) -> i32;
+    }
+    const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x2;
+    let len = u32::try_from(buf.len()).map_err(std::io::Error::other)?;
+    // SAFETY: `buf` is valid for writes of `len` bytes; no algorithm handle
+    // is needed with BCRYPT_USE_SYSTEM_PREFERRED_RNG.
+    let status = unsafe { BCryptGenRandom(core::ptr::null_mut(), buf.as_mut_ptr(), len, BCRYPT_USE_SYSTEM_PREFERRED_RNG) };
+    if status != 0 {
+        return Err(std::io::Error::other(format!("BCryptGenRandom: NTSTATUS {status:#x}")));
+    }
+    Ok(())
+}
+
 fn button_down(path: &str) -> bool {
     let mut first = [0u8; 1];
     matches!(std::fs::File::open(path).and_then(|mut f| f.read(&mut first)), Ok(1) if first[0] == b'1')
 }
 
+/// The display, as screen code sees I2C bus 0 on the board: a model of its
+/// controller, drawn to a file after every write that changes the picture.
+struct SimScreen {
+    panel: Ssd1306,
+    path: Option<PathBuf>,
+    shown: String,
+}
+
+impl SimScreen {
+    fn new(path: Option<PathBuf>) -> std::io::Result<Self> {
+        let mut screen = SimScreen { panel: Ssd1306::new(SCREEN_HEIGHT), path, shown: String::new() };
+        screen.draw()?;
+        Ok(screen)
+    }
+
+    fn draw(&mut self) -> std::io::Result<()> {
+        for msg in self.panel.take_log() {
+            eprintln!("fanguard-dongle-sim: screen: {msg}");
+        }
+        let Some(path) = &self.path else { return Ok(()) };
+        let picture = match path.extension() {
+            Some(ext) if ext == "pbm" => self.panel.render_pbm(),
+            _ => self.panel.render_text(),
+        };
+        if picture != self.shown {
+            // written aside and renamed, so a reader never sees half a picture
+            let mut tmp = path.clone().into_os_string();
+            tmp.push(".new");
+            std::fs::write(&tmp, &picture)?;
+            replace(tmp.as_ref(), path)?;
+            self.shown = picture;
+        }
+        Ok(())
+    }
+}
+
+/// Renames `from` over `to`. Windows refuses while a reader has `to` open, as
+/// a viewer that polls the screen file does for a moment each time: try again
+/// for up to half a second.
+fn replace(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    let mut tries = 0;
+    loop {
+        match std::fs::rename(from, to) {
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && tries < 50 => {
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            done => return done,
+        }
+    }
+}
+
+impl I2cWrite for SimScreen {
+    type Error = Nack;
+
+    fn write(&mut self, addr: u8, bytes: &[u8]) -> Result<(), Nack> {
+        let result = self.panel.write(addr, bytes);
+        if let Err(e) = self.draw() {
+            eprintln!("fanguard-dongle-sim: screen: {e}");
+        }
+        result
+    }
+}
+
 fn main() -> std::io::Result<()> {
     let args: Vec<String> = std::env::args().collect();
-    let [_, seed_file, button_file] = args.as_slice() else {
-        eprintln!("usage: fanguard-dongle-sim SEED_FILE BUTTON_FILE");
-        std::process::exit(2);
+    let (seed_file, button_file, screen_file) = match args.as_slice() {
+        [_, seed, button] => (seed, button, std::env::var_os("FANGUARD_DONGLE_SCREEN").filter(|f| !f.is_empty())),
+        [_, seed, button, screen] => (seed, button, Some(screen.into())),
+        _ => {
+            eprintln!("usage: fanguard-dongle-sim SEED_FILE BUTTON_FILE [SCREEN_FILE]");
+            std::process::exit(2);
+        }
     };
     let mut dongle = Dongle::new(load_seeds(seed_file)?);
+    // The screen code (#22) draws on this through I2cWrite.
+    let _screen = SimScreen::new(screen_file.map(PathBuf::from))?;
 
     // stdin is read on its own thread, so the button can be sampled meanwhile.
     let (tx, rx) = mpsc::channel::<Vec<u8>>();

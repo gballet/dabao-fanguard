@@ -54,8 +54,8 @@ RUN git apply /tmp/xous-core.patch
 # target/ and gone with the previous build.
 RUN --network=none --mount=type=cache,target=/home/builder/xous-core/target,uid=1000,gid=1000 \
     rm -f target/LAST_LANG \
-    && cargo test --locked --release -p fanguard-dongle-core \
-    && cargo build --locked --release -p fanguard-dongle-core --bin fanguard-dongle-sim \
+    && cargo test --locked --release -p fanguard-dongle-core --features sim \
+    && cargo build --locked --release -p fanguard-dongle-core --features sim --bin fanguard-dongle-sim \
     && cargo --locked xtask dabao fanguard-dongle --no-verify \
     && mkdir /home/builder/out \
     && cp target/release/fanguard-dongle-sim /home/builder/out/ \
