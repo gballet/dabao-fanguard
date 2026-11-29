@@ -1,9 +1,12 @@
 #!/bin/sh
 # Installs dabao-fanguard as a systemd service that starts at boot, before
-# anyone can log in. Build it first, as yourself:
+# anyone can log in:
 #
-#   zig build -Drelease
 #   sudo ./install.sh ~/.ssh/id_ed25519
+#
+# It first builds fanguard from this checkout (zig build -Drelease), as the
+# user who owns the checkout rather than as root. FANGUARD_BIN=FILE installs
+# FILE instead, without building.
 #
 # It installs the daemon in /usr/local/sbin, the dialog approver in
 # /usr/local/lib/fanguard and the service in /etc/systemd/system. The paths
@@ -276,6 +279,46 @@ sudo_user() {
 	fi
 }
 
+# ------------------------------------------------------------------ build
+#
+# As root, the build would leave files in the checkout that its owner cannot
+# remove, and run the whole toolchain as root: it runs as the owner instead.
+
+# Prints where OWNER finds zig. sudo resets PATH, so if root's PATH has no
+# zig, OWNER's login shell is asked.
+find_zig() { # OWNER
+	if command -v zig 2>/dev/null; then
+		return 0
+	fi
+	if [ "$1" != root ]; then
+		runuser -l "$1" -c 'command -v zig' 2>/dev/null </dev/null | tail -n 1
+	fi
+}
+
+build() {
+	owner=$(stat -c %U "$SRC/build.zig") || die "$SRC/build.zig not found: run the install.sh of a fanguard checkout"
+	zig=$(find_zig "$owner")
+	case "$zig" in
+	/*) [ -x "$zig" ] || zig= ;;
+	*) zig= ;;
+	esac
+	if [ -z "$zig" ] || [ "$owner" = UNKNOWN ]; then
+		[ -x "$BUILT" ] || die "zig not found, and fanguard is not built: build it as yourself (zig build -Drelease), then run this again"
+		echo "install.sh: warning: zig not found, so $BUILT is installed as it was last built" >&2
+		return 0
+	fi
+	echo "Building fanguard as $owner: zig build -Drelease"
+	if [ "$owner" = root ]; then
+		# zig keeps its cache in HOME, which a service, for one, has not set.
+		home=${HOME:-$(getent passwd root | cut -d: -f6)}
+		(cd "$SRC" && HOME=$home "$zig" build -Drelease) || die "the build failed"
+	else
+		# runuser sets HOME to the owner's, where zig keeps its cache.
+		(cd "$SRC" && runuser -u "$owner" -- "$zig" build -Drelease) || die "the build failed"
+	fi
+	[ -x "$BUILT" ] || die "the build did not write $BUILT"
+}
+
 # Prints "NAME<TAB>HOME" for each account that looks like a person's: uid
 # 1000 or more, a login shell and a home folder.
 accounts() {
@@ -428,7 +471,11 @@ if ! $ui; then
 	[ -z "$problem" ] || die "$problem"
 fi
 
-[ -x "$BUILT" ] || die "$BUILT not found: build it first, as yourself (not root): zig build -Drelease"
+if [ -n "${FANGUARD_BIN:-}" ]; then
+	[ -x "$BUILT" ] || die "FANGUARD_BIN: $BUILT is not an executable"
+else
+	build
+fi
 
 if [ -e "$CONFIG" ]; then
 	[ $# -eq 0 ] || die "$CONFIG already exists: add the paths to it by hand, then run this again without PATH"

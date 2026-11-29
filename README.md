@@ -53,9 +53,15 @@ this with `FANGUARD_APPROVAL=warning`; see `approver.sh`.
 before anyone can log in:
 
 ```sh
-zig build -Drelease
 sudo ./install.sh ~/.ssh/id_ed25519
 ```
+
+It builds fanguard first (`zig build -Drelease`), as the user who owns the
+checkout, so that the build does not run as root or leave files in the
+checkout that only root can remove. It looks for `zig` on root's `PATH`, then
+on that user's (from their login shell, since `sudo` resets `PATH`). If it
+finds none, it installs `zig-out/bin/dabao-fanguard` as it was last built.
+`FANGUARD_BIN=FILE` installs FILE instead, without building.
 
 The user who sees the requests is the one who ran `sudo`, or the one given
 with `--user USER`; only the dongle approves. It installs the daemon in
