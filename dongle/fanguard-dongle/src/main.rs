@@ -3,16 +3,21 @@
 //! Wiring: a push button between PB1 (header pin 29) and GND (header pin 28,
 //! right next to it). The pin has its pull-up enabled, so it reads low while
 //! the button is pressed. Bridging the two pins with a paperclip does the same.
+//! The screen, an SSD1306 OLED module, is on I2C bus 0: SCL on PB11 (pin 27),
+//! SDA on PB12 (pin 26), 3V3 (pin 36) and GND (pin 25). The dongle works
+//! without it.
 //!
-//! The protocol, the button logic and the signature are in
-//! fanguard-dongle-core; this file connects them to USB serial, the pin, the
-//! key slots and the random number generator.
+//! The protocol, the button logic, the signature and the screen's driver are
+//! in fanguard-dongle-core; this file connects them to USB serial, the pin,
+//! the I2C bus, the key slots and the random number generator.
 
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use bao1x_api::iox::IoxHal;
-use bao1x_api::{IoGpio, IoSetup, IoxDir, IoxEnable, IoxFunction, IoxPort, IoxValue};
+use bao1x_api::{I2cApi, I2cResult, IoGpio, IoSetup, IoxDir, IoxEnable, IoxFunction, IoxPort, IoxValue};
+use fanguard_dongle_core::display::I2cWrite;
+use fanguard_dongle_core::screen::Screen;
 use fanguard_dongle_core::{Dongle, PROFILES};
 use usb_bao1x::UsbHid;
 
@@ -58,6 +63,23 @@ fn send(usb: &UsbHid, reply: &str) {
     }
 }
 
+/// I2C bus 0, through the I2C server of the HAL service, which has set up
+/// its pins and clock.
+struct I2cBus(bao1x_hal::i2c::I2c);
+
+impl I2cWrite for I2cBus {
+    type Error = ();
+
+    fn write(&mut self, addr: u8, bytes: &[u8]) -> Result<(), ()> {
+        // i2c_write takes the first byte after the address apart from the rest.
+        let Some((&first, rest)) = bytes.split_first() else { return Ok(()) };
+        match self.0.i2c_write(addr, first, rest) {
+            Ok(I2cResult::Ack(_)) => Ok(()),
+            _ => Err(()),
+        }
+    }
+}
+
 fn main() -> ! {
     log_server::init_wait().unwrap();
     log::set_max_level(log::LevelFilter::Info);
@@ -95,9 +117,18 @@ fn main() -> ! {
 
     let usb = UsbHid::new();
     let start = Instant::now();
+    let mut screen = Screen::new(I2cBus(bao1x_hal::i2c::I2c::new()), 0);
+    // When the screen needs a turn though the host is silent.
+    let mut wake_ms = screen.update(&mut dongle, 0);
+    if !screen.works() {
+        log::warn!("no display answers on I2C bus 0; going on without one");
+    }
     loop {
         let received = if dongle.is_armed() {
             rx.recv_timeout(SAMPLE).ok()
+        } else if let Some(at_ms) = wake_ms {
+            let now_ms = start.elapsed().as_millis() as u64;
+            rx.recv_timeout(Duration::from_millis(at_ms.saturating_sub(now_ms))).ok()
         } else {
             Some(rx.recv().expect("serial thread died"))
         };
@@ -113,5 +144,7 @@ fn main() -> ! {
         if !reply.is_empty() {
             send(&usb, &reply);
         }
+        // After the reply: the host does not wait for the screen.
+        wake_ms = screen.update(&mut dongle, now_ms);
     }
 }

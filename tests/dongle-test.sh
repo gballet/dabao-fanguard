@@ -421,11 +421,11 @@ else
 	fail "a profile without an enrolled key: exit status $rc (124: fanguard kept running)"
 fi
 
-# ---- the screen: the simulator draws the display to a file. Nothing draws
-# on it yet, so it shows a display that is off.
+# ---- the screen: the simulator draws the display to a file. Right after
+# starting, the display is on, with the "fanguard ready" screen.
 screen_shown() { # file, first line, line count
 	[ "$(head -n 1 "$1" 2>/dev/null)" = "$2" ] && [ "$(wc -l <"$1")" -eq "$3" ] &&
-		grep -qx '.*ssd1306 128x64: display off, contrast 0x7f' "$1"
+		grep -qx '.*ssd1306 128x64: display on, contrast 0x8f' "$1"
 }
 "$DONGLE_SIM" "$W/s.seed" "$W/s.button" "$W/screen" </dev/null 2>"$W/screen.log"
 if screen_shown "$W/screen" "┌$(printf '─%.0s' $(seq 128))┐" 35; then

@@ -1,8 +1,8 @@
 diff --git a/Cargo.lock b/Cargo.lock
-index eec3589e..0ecd5838 100644
+index eec3589e..2e350dfb 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
-@@ -2766,6 +2766,29 @@ dependencies = [
+@@ -2766,6 +2766,30 @@ dependencies = [
   "once_cell",
  ]
  
@@ -11,6 +11,7 @@ index eec3589e..0ecd5838 100644
 +version = "0.1.0"
 +dependencies = [
 + "bao1x-api 0.1.4",
++ "bao1x-hal",
 + "bao1x-hal-service",
 + "fanguard-dongle-core",
 + "keystore",
