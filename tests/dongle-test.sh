@@ -451,7 +451,7 @@ if screen_shown "$W/screen.pbm" P1 131 &&
 else
 	fail "the simulator does not show the screen as an image: $(cat "$W/screen.log")"
 fi
-# Keep stdin open past READY_MS: the panel turns itself off.
+# Keep stdin open past screen::READY_MS (5 s): the panel turns itself off.
 sleep 6 | "$DONGLE_SIM" "$W/s.seed" "$W/s.button" "$W/screen-off" 2>"$W/screen.log"
 if [ "$(head -n 1 "$W/screen-off" 2>/dev/null)" = "┌$(printf '─%.0s' $(seq 128))┐" ] &&
 	[ "$(wc -l <"$W/screen-off")" -eq 35 ] &&

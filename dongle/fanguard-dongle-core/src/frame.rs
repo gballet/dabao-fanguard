@@ -23,9 +23,10 @@ impl Frame {
     pub fn blank() -> Self { Frame { ram: [0; SCREEN_WIDTH * PAGES] } }
 
     /// The bytes of one page, left to right.
-    pub fn page(&self, page: usize) -> &[u8] { &self.ram[SCREEN_WIDTH * page..SCREEN_WIDTH * (page + 1)] }
+    pub(crate) fn page(&self, page: usize) -> &[u8] { &self.ram[SCREEN_WIDTH * page..SCREEN_WIDTH * (page + 1)] }
 
-    pub fn get(&self, x: usize, y: usize) -> bool { self.ram[SCREEN_WIDTH * (y / 8) + x] >> (y % 8) & 1 == 1 }
+    #[cfg(test)]
+    pub(crate) fn get(&self, x: usize, y: usize) -> bool { self.ram[SCREEN_WIDTH * (y / 8) + x] >> (y % 8) & 1 == 1 }
 
     /// Lights a pixel; one that is off the screen is left out.
     pub fn set(&mut self, x: usize, y: usize) {

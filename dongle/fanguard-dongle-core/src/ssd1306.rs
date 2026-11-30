@@ -56,6 +56,10 @@ impl<I: I2cWrite> Display<I> {
     /// it shows is sent. If not (at first, after `sleep`, after an error),
     /// the controller is set up again, takes the whole picture and is
     /// turned on: so a display that lost power in between comes back.
+    ///
+    /// A controller that resets without an I2C error, such as on a brownout,
+    /// is not noticed here: it stays dark until the next `sleep` or error
+    /// makes this set it up again.
     pub fn show(&mut self, frame: Frame) -> Result<(), I::Error> {
         let result = self.send(&frame);
         self.shown = result.is_ok().then_some(frame);

@@ -43,6 +43,10 @@ pub enum View {
     Result(Outcome),
 }
 
+fn profile_name(profile: usize) -> &'static str {
+    PROFILES.get(profile).copied().unwrap_or("?")
+}
+
 /// The picture of a view (blank for `View::Off`).
 pub fn render(view: View) -> Frame {
     let mut f = Frame::blank();
@@ -54,7 +58,7 @@ pub fn render(view: View) -> Frame {
         }
         View::Request { profile, bar } => {
             f.text_centred(0, 1, "Sign with key");
-            f.text_centred(12, 2, PROFILES[profile]);
+            f.text_centred(12, 2, profile_name(profile));
             f.text_centred(32, 1, "Hold 2 s: allow");
             f.text_centred(42, 1, "Tap: deny");
             f.outline(0, 54, SCREEN_WIDTH, 10);
@@ -62,7 +66,7 @@ pub fn render(view: View) -> Frame {
         }
         View::Result(outcome) => {
             let (title, detail) = match outcome {
-                Outcome::Signed(profile) => ("SIGNED", PROFILES[profile]),
+                Outcome::Signed(profile) => ("SIGNED", profile_name(profile)),
                 Outcome::Refused => ("DENIED", "short press"),
                 Outcome::TimedOut => ("DENIED", "no press in time"),
                 Outcome::Cancelled => ("DENIED", "cancelled by host"),
@@ -205,6 +209,12 @@ mod tests {
             *t += 10;
         }
         out
+    }
+
+    #[test]
+    fn an_unknown_profile_does_not_panic_when_rendered() {
+        let _ = render(View::Request { profile: PROFILES.len(), bar: 0 });
+        let _ = render(View::Result(Outcome::Signed(PROFILES.len())));
     }
 
     #[test]

@@ -78,9 +78,15 @@ impl I2cWrite for I2cBus {
             return Ok(());
         }
         match self.0.i2c_write(addr, first, rest) {
-            // A short write would leave the panel with a mixed picture; the
-            // driver resends only what differs from the last whole frame.
+            // bao1x-hal's i2c_write answers with the length of `data`, not
+            // counting the address byte. A short write would leave the panel
+            // with a mixed picture; the driver resends only what differs from
+            // the last whole frame.
             Ok(I2cResult::Ack(n)) if n == rest.len() => Ok(()),
+            Ok(I2cResult::Ack(n)) => {
+                log::warn!("I2C wrote {n} of {} screen bytes", rest.len());
+                Err(())
+            }
             _ => Err(()),
         }
     }
