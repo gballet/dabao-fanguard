@@ -421,23 +421,45 @@ else
 	fail "a profile without an enrolled key: exit status $rc (124: fanguard kept running)"
 fi
 
-# ---- the screen: the simulator draws the display to a file. Nothing draws
-# on it yet, so it shows a display that is off.
+# ---- the screen: the simulator draws the display to a file. Right after
+# starting, the display is on, with the "fanguard ready" screen.
 screen_shown() { # file, first line, line count
 	[ "$(head -n 1 "$1" 2>/dev/null)" = "$2" ] && [ "$(wc -l <"$1")" -eq "$3" ] &&
-		grep -qx '.*ssd1306 128x64: display off, contrast 0x7f' "$1"
+		grep -qx '.*ssd1306 128x64: display on, contrast 0x8f' "$1"
 }
+screen_has() { # file, sed range, pattern
+	sed -n "$2" "$1" | grep -qE "$3"
+}
+screen_lacks() { ! screen_has "$@"; }
 "$DONGLE_SIM" "$W/s.seed" "$W/s.button" "$W/screen" </dev/null 2>"$W/screen.log"
-if screen_shown "$W/screen" "┌$(printf '─%.0s' $(seq 128))┐" 35; then
+# "fanguard" (y 14-27) and "ready" (y 40-46), above an empty first row.
+if screen_shown "$W/screen" "┌$(printf '─%.0s' $(seq 128))┐" 35 &&
+	screen_lacks "$W/screen" '2p' '▀|▄|█' &&
+	screen_has "$W/screen" '9,15p' '▀|▄|█' &&
+	screen_has "$W/screen" '22,25p' '▀|▄|█'; then
 	ok "the simulator shows the screen in a file"
 else
 	fail "the simulator does not show the screen: $(cat "$W/screen.log")"
 fi
 FANGUARD_DONGLE_SCREEN=$W/screen.pbm "$DONGLE_SIM" "$W/s.seed" "$W/s.button" </dev/null 2>"$W/screen.log"
-if screen_shown "$W/screen.pbm" P1 131; then
+# The PBM has two lines per pixel row, after three lines of header.
+if screen_shown "$W/screen.pbm" P1 131 &&
+	screen_lacks "$W/screen.pbm" '4,7p' 0 &&
+	screen_has "$W/screen.pbm" '32,59p' 0 &&
+	screen_has "$W/screen.pbm" '84,97p' 0; then
 	ok "... or as an image"
 else
 	fail "the simulator does not show the screen as an image: $(cat "$W/screen.log")"
+fi
+# Keep stdin open past screen::READY_MS (5 s): the panel turns itself off.
+sleep 6 | "$DONGLE_SIM" "$W/s.seed" "$W/s.button" "$W/screen-off" 2>"$W/screen.log"
+if [ "$(head -n 1 "$W/screen-off" 2>/dev/null)" = "┌$(printf '─%.0s' $(seq 128))┐" ] &&
+	[ "$(wc -l <"$W/screen-off")" -eq 35 ] &&
+	grep -qx '.*ssd1306 128x64: display off, contrast 0x8f' "$W/screen-off" &&
+	screen_lacks "$W/screen-off" '2,33p' '▀|▄|█'; then
+	ok "the screen turns off after the ready banner"
+else
+	fail "the screen does not turn off after the ready banner: $(cat "$W/screen.log")"
 fi
 
 echo

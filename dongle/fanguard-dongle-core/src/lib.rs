@@ -31,6 +31,8 @@
 //! down when `SIGN` comes in means nothing, neither while it stays down nor
 //! when it comes up; it counts once it has been released and pressed again.
 
+use std::time::Duration;
+
 use ed25519_compact::{KeyPair, Seed};
 
 /// Prefix of every signed message.
@@ -62,12 +64,36 @@ struct Armed {
     pressed_ms: Option<u64>,
 }
 
+/// What the dongle is doing, for the screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Status {
+    Idle,
+    /// A request for the key of the profile with this index is waiting for
+    /// the button. `held_ms`: how long the press that will answer it has
+    /// lasted, if one is under way.
+    Waiting { profile: usize, held_ms: Option<u64> },
+}
+
+/// How a request ended, for the screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// Signed with the key of the profile with this index.
+    Signed(usize),
+    /// The button was let go before the time to approve was up.
+    Refused,
+    TimedOut,
+    /// The host took the request back.
+    Cancelled,
+}
+
 pub struct Dongle {
     keys: [KeyPair; PROFILES.len()],
     line: Vec<u8>,
     /// The current line is too long; drop bytes until the next newline.
     overflow: bool,
     armed: Option<Armed>,
+    /// How the last request ended, until `take_outcome` fetches it.
+    outcome: Option<Outcome>,
 }
 
 impl Dongle {
@@ -78,6 +104,7 @@ impl Dongle {
             line: Vec::with_capacity(MAX_LINE),
             overflow: false,
             armed: None,
+            outcome: None,
         }
     }
 
@@ -85,6 +112,20 @@ impl Dongle {
 
     /// A request is waiting for the button; call `tick` regularly.
     pub fn is_armed(&self) -> bool { self.armed.is_some() }
+
+    pub fn status(&self, now_ms: u64) -> Status {
+        match &self.armed {
+            None => Status::Idle,
+            Some(a) => Status::Waiting {
+                profile: a.profile,
+                held_ms: a.pressed_ms.map(|since| now_ms.saturating_sub(since)),
+            },
+        }
+    }
+
+    /// How the last request ended, once: `None` if that was fetched already
+    /// or another request has replaced it.
+    pub fn take_outcome(&mut self) -> Option<Outcome> { self.outcome.take() }
 
     /// Takes bytes received from the host and returns the bytes to send back.
     pub fn receive(&mut self, bytes: &[u8], now_ms: u64) -> String {
@@ -117,6 +158,7 @@ impl Dongle {
         if now_ms >= armed.deadline_ms {
             deny(&mut out, &armed.digest, "timeout");
             self.armed = None;
+            self.outcome = Some(Outcome::TimedOut);
             return out;
         }
         if pressed == armed.down {
@@ -132,6 +174,7 @@ impl Dongle {
                     // let go before the time to approve was up
                     deny(&mut out, &armed.digest, "button");
                     self.armed = None;
+                    self.outcome = Some(Outcome::Refused);
                     return out;
                 }
             }
@@ -148,6 +191,7 @@ impl Dongle {
             out.push(' ');
             push_hex(&mut out, &sig[..]);
             out.push('\n');
+            self.outcome = Some(Outcome::Signed(armed.profile));
             self.armed = None;
         }
         out
@@ -187,6 +231,7 @@ impl Dongle {
                         if let Some(old) = other {
                             deny(out, &old.digest, "replaced");
                         }
+                        self.outcome = None;
                         self.armed = Some(Armed {
                             profile: p,
                             digest,
@@ -202,11 +247,25 @@ impl Dongle {
                 out.push('\n');
             }
             (Some("CANCEL"), None, None, None) => match self.armed.take() {
-                Some(a) => deny(out, &a.digest, "cancelled"),
+                Some(a) => {
+                    deny(out, &a.digest, "cancelled");
+                    self.outcome = Some(Outcome::Cancelled);
+                }
                 None => out.push_str("FG2 ERR nothing to cancel\n"),
             },
             _ => out.push_str("FG2 ERR unknown command\n"),
         }
+    }
+}
+
+/// How long a loop may wait before it must call `tick` and the screen's
+/// `update` again: one button sample while a request is waiting, otherwise
+/// until the screen's deadline, or until the host sends something.
+pub fn next_wait(dongle: &Dongle, now_ms: u64, wake_ms: Option<u64>, sample: Duration) -> Option<Duration> {
+    if dongle.is_armed() {
+        Some(sample)
+    } else {
+        wake_ms.map(|at_ms| Duration::from_millis(at_ms.saturating_sub(now_ms)))
     }
 }
 
@@ -241,8 +300,12 @@ pub fn parse_hex<const N: usize>(hex: &str) -> Option<[u8; N]> {
     Some(out)
 }
 
-/// The screen: the I2C interface screen code writes to.
+/// The screen: the I2C interface to it, the picture, the controller's driver
+/// and what is shown when.
 pub mod display;
+pub mod frame;
+pub mod screen;
+pub mod ssd1306;
 /// Models of the board's hardware, for the simulator and the tests; never
 /// built into the firmware.
 #[cfg(any(test, feature = "sim"))]
@@ -289,6 +352,17 @@ mod tests {
 
     /// A short press.
     fn tap(d: &mut Dongle, t: u64) -> String { press(d, t, 200) }
+
+    #[test]
+    fn the_loop_waits_for_the_button_or_the_screen() {
+        let mut d = Dongle::new(SEEDS);
+        let sample = Duration::from_millis(10);
+        assert_eq!(next_wait(&d, 40, Some(100), sample), Some(Duration::from_millis(60)));
+        assert_eq!(next_wait(&d, 40, None, sample), None);
+
+        d.receive(format!("FG2 SIGN personal {D1}\n").as_bytes(), 0);
+        assert_eq!(next_wait(&d, 40, Some(100), sample), Some(sample));
+    }
 
     /// Does `reply` hold a signature for `digest` by the key of this profile?
     fn verify(d: &Dongle, profile: usize, digest: &str, reply: &str, context: &[u8]) -> bool {

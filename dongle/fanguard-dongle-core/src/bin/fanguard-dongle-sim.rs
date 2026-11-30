@@ -16,8 +16,8 @@
 //! or in PowerShell with
 //! `while (1) { Clear-Host; Get-Content -Encoding UTF8 screen; sleep -m 200 }`.
 //! The display is a model of its SSD1306 controller (see
-//! fanguard_dongle_core::sim::ssd1306); messages about the commands it gets
-//! go to stderr.
+//! fanguard_dongle_core::sim::ssd1306), driven by the firmware's own screen
+//! code; messages about the commands it gets go to stderr.
 
 use std::io::{Read, Write};
 use std::path::PathBuf;
@@ -25,8 +25,9 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use fanguard_dongle_core::display::{I2cWrite, SCREEN_HEIGHT};
+use fanguard_dongle_core::screen::Screen;
 use fanguard_dongle_core::sim::ssd1306::{Nack, Ssd1306};
-use fanguard_dongle_core::{parse_hex, push_hex, Dongle, PROFILES};
+use fanguard_dongle_core::{next_wait, parse_hex, push_hex, Dongle, PROFILES};
 
 const SAMPLE: Duration = Duration::from_millis(10);
 
@@ -82,8 +83,8 @@ fn button_down(path: &str) -> bool {
     matches!(std::fs::File::open(path).and_then(|mut f| f.read(&mut first)), Ok(1) if first[0] == b'1')
 }
 
-/// The display, as screen code sees I2C bus 0 on the board: a model of its
-/// controller, drawn to a file after every write that changes the picture.
+/// The display, as the screen code sees I2C bus 0 on the board: a model of
+/// its controller, drawn to a file after every write that changes the picture.
 struct SimScreen {
     panel: Ssd1306,
     path: Option<PathBuf>,
@@ -157,8 +158,9 @@ fn main() -> std::io::Result<()> {
         }
     };
     let mut dongle = Dongle::new(load_seeds(seed_file)?);
-    // The screen code (#22) draws on this through I2cWrite.
-    let _screen = SimScreen::new(screen_file.map(PathBuf::from))?;
+    let mut screen = Screen::new(SimScreen::new(screen_file.map(PathBuf::from))?, 0);
+    // When the screen needs a turn though the host is silent.
+    let mut wake_ms = screen.update(&mut dongle, 0);
 
     // stdin is read on its own thread, so the button can be sampled meanwhile.
     let (tx, rx) = mpsc::channel::<Vec<u8>>();
@@ -174,17 +176,18 @@ fn main() -> std::io::Result<()> {
     let start = Instant::now();
     let mut stdout = std::io::stdout();
     loop {
-        let received = if dongle.is_armed() {
-            match rx.recv_timeout(SAMPLE) {
+        let now_ms = start.elapsed().as_millis() as u64;
+        let wait = next_wait(&dongle, now_ms, wake_ms, SAMPLE);
+        let received = match wait {
+            Some(wait) => match rx.recv_timeout(wait) {
                 Ok(bytes) => Some(bytes),
                 Err(mpsc::RecvTimeoutError::Timeout) => None,
                 Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
-            }
-        } else {
-            match rx.recv() {
+            },
+            None => match rx.recv() {
                 Ok(bytes) => Some(bytes),
                 Err(_) => return Ok(()),
-            }
+            },
         };
         let now_ms = start.elapsed().as_millis() as u64;
         let mut reply = String::new();
@@ -196,5 +199,7 @@ fn main() -> std::io::Result<()> {
             stdout.write_all(reply.as_bytes())?;
             stdout.flush()?;
         }
+        // After the reply: the host does not wait for the screen.
+        wake_ms = screen.update(&mut dongle, now_ms);
     }
 }
