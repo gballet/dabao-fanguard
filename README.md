@@ -190,6 +190,10 @@ This writes `loader.uf2`, `xous.uf2` and `apps.uf2` (the Xous loader, the
 kernel with its services, and the dongle app), their checksums, and the
 dongle simulator used by the tests to `dongle/out/`.
 
+xous-core is built as pinned but for `dongle/xous-core.patch`: it adds the
+dongle's two crates to the workspace, and fixes a wait in the I2C driver
+that could go on for ever, so that the dongle hung while drawing its screen.
+
 ### 2. Flash the board
 
 Before the first time: the images are signed with Xous's public developer

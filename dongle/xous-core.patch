@@ -46,3 +46,62 @@ index c0af1dee..7a49d746 100644
    "services/swaptest1",
    "services/swaptest2",
    "apps-dabao/bio-stream",
+diff --git a/libs/bao1x-hal/src/udma/i2c.rs b/libs/bao1x-hal/src/udma/i2c.rs
+index 8ab0fa83..ed3b88fd 100644
+--- a/libs/bao1x-hal/src/udma/i2c.rs
++++ b/libs/bao1x-hal/src/udma/i2c.rs
+@@ -373,6 +373,32 @@ impl<'a> I2cDriver<'a> {
+         self.pending.take();
+     }
+ 
++    /// (fanguard) Upstream waited here, with no way out, to see the block busy with its
++    /// command list empty: the tail of a transaction. A thread that loses the CPU until the
++    /// transaction is over finds the block idle, and idle it stays: that wait never ended.
++    /// Idle with nothing queued, for longer than commands take to reach the block, means
++    /// that the transaction is over; i2c_await() then finds it done.
++    #[cfg(not(feature = "mpw"))]
++    fn await_cmds(&self) {
++        const IDLE_SPINS: usize = 10_000;
++        let mut idle = 0;
++        loop {
++            let busy = self.csr.rf(utra::udma_i2c_0::REG_STATUS_R_BUSY) != 0;
++            let queued = self.csr.rf(utra::udma_i2c_0::REG_CMD_SIZE_R_CMD_SIZE) != 0;
++            if busy && !queued {
++                return;
++            }
++            if busy || queued {
++                idle = 0;
++            } else {
++                idle += 1;
++                if idle > IDLE_SPINS {
++                    return;
++                }
++            }
++        }
++    }
++
+     fn busy(&self) -> bool {
+         self.csr.rf(utra::udma_i2c_0::REG_STATUS_R_BUSY) != 0
+             || self.udma_busy(Bank::Custom)
+@@ -431,9 +457,7 @@ impl<'a> I2cDriver<'a> {
+         }
+         // wait for the commands to propagate before returning
+         #[cfg(not(feature = "mpw"))]
+-        while self.csr.rf(utra::udma_i2c_0::REG_STATUS_R_BUSY) == 0
+-            || self.csr.rf(utra::udma_i2c_0::REG_CMD_SIZE_R_CMD_SIZE) != 0
+-        {}
++        self.await_cmds();
+         #[cfg(feature = "mpw")]
+         while self.csr.rf(utra::udma_i2c_0::REG_STATUS_R_BUSY) == 0 {}
+         self.pending = I2cPending::Write(data.len());
+@@ -496,9 +520,7 @@ impl<'a> I2cDriver<'a> {
+         }
+         // wait for the commands to propagate before returning
+         #[cfg(not(feature = "mpw"))]
+-        while self.csr.rf(utra::udma_i2c_0::REG_STATUS_R_BUSY) == 0
+-            || self.csr.rf(utra::udma_i2c_0::REG_CMD_SIZE_R_CMD_SIZE) != 0
+-        {}
++        self.await_cmds();
+         #[cfg(feature = "mpw")]
+         while self.csr.rf(utra::udma_i2c_0::REG_STATUS_R_BUSY) == 0 {}
+         self.pending = I2cPending::Read(len);

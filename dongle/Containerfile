@@ -46,7 +46,9 @@ FROM sources AS build
 ENV CARGO_NET_OFFLINE=true
 COPY --chown=builder fanguard-dongle-core apps-dabao/fanguard-dongle-core
 COPY --chown=builder fanguard-dongle apps-dabao/fanguard-dongle
-# Adds the two crates to the workspace and to Cargo.lock; nothing else.
+# Adds the two crates to the workspace and to Cargo.lock, and fixes a wait in
+# the I2C driver that never ended when its thread lost the CPU until the
+# transaction was over: with the display in use, the dongle hung. Nothing else.
 COPY xous-core.patch /tmp/xous-core.patch
 RUN git apply /tmp/xous-core.patch
 # target/ is kept between builds to save time. LAST_LANG in it would tell the
