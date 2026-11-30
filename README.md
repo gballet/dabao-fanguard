@@ -229,11 +229,14 @@ to it). Without a button, touch the two pins together with a paperclip: that
 is a press, for as long as they touch. Contact that drops out for less than
 30 ms does not end it.
 
-The screen is an SSD1306 OLED module, 128x64, at I2C address 0x3C on I2C
-bus 0: its GND to GND (header pin 25), VCC to 3V3 (pin 36), SCL to PB11
-(pin 27) and SDA to PB12 (pin 26). The board has no pull-ups on PB11 and
-PB12; the module's own hold the bus up. The firmware does not draw on it
-yet; the dongle simulator shows it (see
+The screen is optional: an SSD1306 OLED module, 128x64, at I2C address 0x3C
+on I2C bus 0: its GND to GND (header pin 25), VCC to 3V3 (pin 36), SCL to
+PB11 (pin 27) and SDA to PB12 (pin 26). The board has no pull-ups on PB11 and
+PB12; the module's own hold the bus up. It shows "fanguard ready" for a few
+seconds when the dongle starts. While a request waits, it names the profile
+whose key would sign and what the button does, with a bar that fills while
+the button is held down; then it says how the request ended. Otherwise it is
+off. The dongle simulator shows the same screen in a file (see
 `dongle/fanguard-dongle-core/src/bin/fanguard-dongle-sim.rs`).
 
 ### 4. Set up the host
@@ -279,10 +282,10 @@ there is nothing to switch.
 
 ### What the button proves, and what it does not
 
-- The dongle has no display. The user learns which file is asked for from
-  the dialog on the host, and a program running as the same user could cover
-  or imitate that dialog. Approving says "someone held the button down for
-  the request that was pending", as with other touch-to-confirm keys.
+- The dongle does not show the file. The user learns which file is asked for
+  from the dialog on the host, and a program running as the same user could
+  cover or imitate that dialog. Approving says "someone held the button down
+  for the request that was pending", as with other touch-to-confirm keys.
 - Approving takes a deliberate 2 seconds; a touch by accident, or a press
   let go sooner, denies.
 - The press must start after the request arrived: a button that is already
@@ -302,9 +305,10 @@ there is nothing to switch.
   each time it is plugged in, until PROG is pressed. Typing `bootwait disable`
   on the bootloader's serial console makes it start the firmware directly, so
   that flashing needs PROG held down while plugging in.
-- The dongle signs with the key of whichever profile the computer names, and
-  has no display to say which. Profiles tell you what is being asked; they do
-  not limit what the button can allow.
+- The dongle signs with the key of whichever profile the computer names.
+  With a screen, it shows that profile before you press; without one, it has
+  no way to say which. Profiles tell you what is being asked; they do not
+  limit what the button can allow.
 
 ## Self-protection
 
