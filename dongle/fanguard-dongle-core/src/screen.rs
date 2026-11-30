@@ -2,9 +2,10 @@
 //!
 //! - After power-on: "fanguard ready", for `READY_MS`.
 //! - While a request waits for the button: the profile whose key would sign,
-//!   what the button does, and a bar that fills while the button is held
-//!   down. This is the dongle's own word on which key is asked for; the host
-//!   cannot make it name another.
+//!   the path of the file, what the button does, and a bar that fills while
+//!   the button is held down. The profile is the dongle's own word on which
+//!   key is asked for; the path is what the daemon said the request is
+//!   about. A path too long for the screen runs through it like a ticker.
 //! - Once the request is answered: how, for `RESULT_MS`.
 //! - Otherwise the panel is off, so that it does not wear.
 //!
@@ -13,7 +14,7 @@
 //! dongle works without it.
 
 use crate::display::{I2cWrite, SCREEN_HEIGHT, SCREEN_WIDTH};
-use crate::frame::Frame;
+use crate::frame::{text_width, ticker_round, Frame};
 use crate::ssd1306::Display;
 use crate::{Dongle, Outcome, Status, APPROVE_PRESS_MS, PROFILES};
 
@@ -27,10 +28,20 @@ const RETRY_MS: u64 = 1_000;
 const BAR_STEP: usize = 4;
 const BAR_STEPS: u64 = ((SCREEN_WIDTH - 4) / BAR_STEP) as u64;
 
-// The request screen says "Hold 2 s", and the layout below is for a 64-row
-// panel: on a 32-row one, the lower lines and the bar would be clipped.
-const _: () = assert!(APPROVE_PRESS_MS == 2000);
+/// Where the path is written. A page of display RAM to itself, so that a
+/// step of the ticker is one write.
+const PATH_Y: usize = 32;
+/// A path that runs as a ticker shows its start for this long first.
+pub const PATH_HOLD_MS: u64 = 1_500;
+/// Then it moves at this speed: some 7 characters a second.
+pub const PATH_PX_PER_S: u64 = 40;
+/// It moves this many pixels at a time: 20 writes a second.
+const PATH_STEP: usize = 2;
+
+// The layout below is for a 64-row panel: on a 32-row one, the lower lines
+// and the bar would be clipped.
 const _: () = assert!(SCREEN_HEIGHT == 64);
+const _: () = assert!(PATH_Y % 8 == 0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum View {
@@ -38,8 +49,9 @@ pub enum View {
     Off,
     Ready,
     /// A request for the key of the profile with this index, with `bar` of
-    /// `BAR_STEPS` steps of the bar filled.
-    Request { profile: usize, bar: u64 },
+    /// `BAR_STEPS` steps of the bar filled and its path, if it runs as a
+    /// ticker, `shift` pixels along.
+    Request { profile: usize, bar: u64, shift: usize },
     Result(Outcome),
 }
 
@@ -47,8 +59,22 @@ fn profile_name(profile: usize) -> &'static str {
     PROFILES.get(profile).copied().unwrap_or("?")
 }
 
-/// The picture of a view (blank for `View::Off`).
-pub fn render(view: View) -> Frame {
+/// Does `path` have to run as a ticker, being wider than the screen?
+fn runs(path: &str) -> bool { text_width(1, path) > SCREEN_WIDTH }
+
+/// How far along the ticker of `path` is, for a request that has waited for
+/// `waited_ms`: 0 for a path that fits the screen.
+fn path_shift(path: &str, waited_ms: u64) -> usize {
+    if !runs(path) {
+        return 0;
+    }
+    let moved = waited_ms.saturating_sub(PATH_HOLD_MS) * PATH_PX_PER_S / 1000;
+    (moved % ticker_round(1, path) as u64) as usize / PATH_STEP * PATH_STEP
+}
+
+/// The picture of a view (blank for `View::Off`). `path` is that of the
+/// request, for `View::Request`.
+pub fn render(view: View, path: &str) -> Frame {
     let mut f = Frame::blank();
     match view {
         View::Off => {}
@@ -56,11 +82,15 @@ pub fn render(view: View) -> Frame {
             f.text_centred(14, 2, "fanguard");
             f.text_centred(40, 1, "ready");
         }
-        View::Request { profile, bar } => {
+        View::Request { profile, bar, shift } => {
             f.text_centred(0, 1, "Sign with key");
-            f.text_centred(12, 2, profile_name(profile));
-            f.text_centred(32, 1, "Hold 2 s: allow");
-            f.text_centred(42, 1, "Tap: deny");
+            f.text_centred(10, 2, profile_name(profile));
+            if runs(path) {
+                f.ticker(PATH_Y, 1, path, shift);
+            } else {
+                f.text_centred(PATH_Y, 1, path);
+            }
+            f.text_centred(44, 1, "Hold: allow Tap: deny");
             f.outline(0, 54, SCREEN_WIDTH, 10);
             f.fill(2, 56, BAR_STEP * bar.min(BAR_STEPS) as usize, 6);
         }
@@ -80,9 +110,11 @@ pub fn render(view: View) -> Frame {
 
 pub struct Screen<I: I2cWrite> {
     display: Display<I>,
-    /// What the display shows; `None` if that is not known (nothing was
-    /// sent yet, or the last attempt failed).
-    shown: Option<View>,
+    /// What the display shows, and for which request (see `Status`; 0 for
+    /// none): two requests may look the same but for their paths. `None`
+    /// if what it shows is not known (nothing was sent yet, or the last
+    /// attempt failed).
+    shown: Option<(View, u32)>,
     /// What to show while no request is waiting, and until when.
     note: Option<(View, u64)>,
     /// No attempt before this time, after one that failed.
@@ -108,29 +140,31 @@ impl<I: I2cWrite> Screen<I> {
         if let Some(outcome) = dongle.take_outcome() {
             self.note = Some((View::Result(outcome), now_ms + RESULT_MS));
         }
-        let view = match dongle.status(now_ms) {
-            Status::Waiting { profile, held_ms } => {
+        let (view, request, path) = match dongle.status(now_ms) {
+            Status::Waiting { request, profile, path, waited_ms, held_ms } => {
                 self.note = None;
-                View::Request { profile, bar: held_ms.map_or(0, |held| held * BAR_STEPS / APPROVE_PRESS_MS) }
+                let bar = held_ms.map_or(0, |held| held * BAR_STEPS / APPROVE_PRESS_MS);
+                (View::Request { profile, bar, shift: path_shift(path, waited_ms) }, request, path)
             }
             Status::Idle => {
                 self.note = self.note.filter(|&(_, until)| now_ms < until);
-                self.note.map_or(View::Off, |(view, _)| view)
+                (self.note.map_or(View::Off, |(view, _)| view), 0, "")
             }
         };
-        if self.shown != Some(view) && now_ms >= self.retry_ms {
+        let wanted = Some((view, request));
+        if self.shown != wanted && now_ms >= self.retry_ms {
             let sent = match view {
                 View::Off => self.display.sleep(),
-                _ => self.display.show(render(view)),
+                _ => self.display.show(render(view, path)),
             };
-            self.shown = sent.is_ok().then_some(view);
+            self.shown = wanted.filter(|_| sent.is_ok());
             if sent.is_err() {
                 self.retry_ms = now_ms + RETRY_MS;
             }
         }
         // Wake for whichever comes first: the note ending, or another
         // attempt at a picture that did not reach the panel.
-        let pending = self.shown != Some(view);
+        let pending = self.shown != wanted;
         match (self.note, pending) {
             (Some((_, until)), true) => Some(until.min(self.retry_ms)),
             (Some((_, until)), false) => Some(until),
@@ -146,7 +180,19 @@ mod tests {
     use crate::display::SCREEN_HEIGHT;
     use crate::sim::ssd1306::{Nack, Ssd1306};
 
+    const DIGEST: &str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
     const SIGN: &[u8] = b"FG2 SIGN work 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f\n";
+    /// Fits the screen, at 20 characters; the other one, at 29, does not.
+    const SHORT_PATH: &str = "/home/me/.ssh/id_rsa";
+    const LONG_PATH: &str = "/home/me/.config/gh/hosts.yml";
+
+    /// `SIGN` for the work key, with the path of the file.
+    fn sign(path: &str) -> Vec<u8> {
+        let mut line = format!("FG2 SIGN work {DIGEST} ");
+        crate::push_hex(&mut line, path.as_bytes());
+        line.push('\n');
+        line.into_bytes()
+    }
 
     /// The model of the controller, which can be unplugged.
     struct Bus {
@@ -179,24 +225,28 @@ mod tests {
         (d, s, t)
     }
 
-    /// What the panel shows: a view's picture, or nothing if it is off.
-    fn on_panel(s: &Screen<Bus>) -> Option<View> {
+    /// Is the panel on, with the picture of `view` for a request with `path`?
+    fn shows(s: &Screen<Bus>, view: View, path: &str) -> bool {
         let panel = &s.bus().panel;
-        if !panel.registers().display_on {
+        let frame = render(view, path);
+        panel.registers().display_on
+            && (0..SCREEN_HEIGHT).all(|y| (0..SCREEN_WIDTH).all(|x| panel.pixel(x, y) == frame.get(x, y)))
+    }
+
+    /// What the panel shows, of the views without a path: a view's picture,
+    /// or nothing if it is off.
+    fn on_panel(s: &Screen<Bus>) -> Option<View> {
+        if !s.bus().panel.registers().display_on {
             return None;
         }
-        let shows = |view| {
-            let frame = render(view);
-            (0..SCREEN_HEIGHT).all(|y| (0..SCREEN_WIDTH).all(|x| panel.pixel(x, y) == frame.get(x, y)))
-        };
         let mut views = vec![View::Ready];
         for outcome in [Outcome::Signed(0), Outcome::Signed(1), Outcome::Refused, Outcome::TimedOut, Outcome::Cancelled] {
             views.push(View::Result(outcome));
         }
         for profile in 0..PROFILES.len() {
-            views.extend((0..=BAR_STEPS).map(|bar| View::Request { profile, bar }));
+            views.extend((0..=BAR_STEPS).map(|bar| View::Request { profile, bar, shift: 0 }));
         }
-        Some(views.into_iter().find(|&view| shows(view)).expect("the panel shows none of the views"))
+        Some(views.into_iter().find(|&view| shows(s, view, "")).expect("the panel shows none of the views"))
     }
 
     /// Samples the button every 10 ms for `ms`, as the firmware does.
@@ -213,8 +263,8 @@ mod tests {
 
     #[test]
     fn an_unknown_profile_does_not_panic_when_rendered() {
-        let _ = render(View::Request { profile: PROFILES.len(), bar: 0 });
-        let _ = render(View::Result(Outcome::Signed(PROFILES.len())));
+        let _ = render(View::Request { profile: PROFILES.len(), bar: 0, shift: 0 }, "");
+        let _ = render(View::Result(Outcome::Signed(PROFILES.len())), "");
     }
 
     #[test]
@@ -236,11 +286,11 @@ mod tests {
         let mut t = READY_MS + 1000;
         d.receive(SIGN, t);
         assert_eq!(s.update(&mut d, t), None);
-        assert_eq!(on_panel(&s), Some(View::Request { profile: 1, bar: 0 }));
+        assert_eq!(on_panel(&s), Some(View::Request { profile: 1, bar: 0, shift: 0 }));
 
         sample(&mut d, &mut s, &mut t, false, 100);
         sample(&mut d, &mut s, &mut t, true, 1000);
-        let Some(View::Request { profile: 1, bar }) = on_panel(&s) else { panic!("{:?}", on_panel(&s)) };
+        let Some(View::Request { profile: 1, bar, shift: 0 }) = on_panel(&s) else { panic!("{:?}", on_panel(&s)) };
         assert!((BAR_STEPS / 2 - 1..=BAR_STEPS / 2).contains(&bar), "bar at {bar} of {BAR_STEPS} after half the time");
 
         let reply = sample(&mut d, &mut s, &mut t, true, 1100);
@@ -252,6 +302,61 @@ mod tests {
         assert_eq!(on_panel(&s), Some(View::Result(Outcome::Signed(1))));
         assert_eq!(s.update(&mut d, until), None);
         assert_eq!(on_panel(&s), None);
+    }
+
+    #[test]
+    fn a_path_that_fits_the_screen_is_shown_whole_and_stays_put() {
+        let (mut d, mut s) = setup(true);
+        let mut t = 0;
+        d.receive(&sign(SHORT_PATH), t);
+        s.update(&mut d, t);
+        let view = View::Request { profile: 1, bar: 0, shift: 0 };
+        assert!(shows(&s, view, SHORT_PATH));
+        assert!(!shows(&s, view, ""), "the path is not on the panel");
+
+        sample(&mut d, &mut s, &mut t, false, 10_000);
+        assert!(shows(&s, view, SHORT_PATH));
+    }
+
+    #[test]
+    fn a_path_too_long_for_the_screen_runs_through_it_round_after_round() {
+        let at = |shift| View::Request { profile: 1, bar: 0, shift };
+        let (mut d, mut s) = setup(true);
+        let mut t = 0;
+        d.receive(&sign(LONG_PATH), t);
+
+        // its start, for a while
+        sample(&mut d, &mut s, &mut t, false, PATH_HOLD_MS);
+        assert!(shows(&s, at(0), LONG_PATH));
+        assert!(!shows(&s, at(0), ""), "the path is not on the panel");
+
+        // then it moves to the left: a second later, by PATH_PX_PER_S pixels
+        sample(&mut d, &mut s, &mut t, false, 1010);
+        assert_eq!(t, PATH_HOLD_MS + 1010);
+        assert!(shows(&s, at(PATH_PX_PER_S as usize), LONG_PATH));
+
+        // and once all of it and the gap have gone by, it is at its start again
+        let round_ms = ticker_round(1, LONG_PATH) as u64 * 1000 / PATH_PX_PER_S;
+        sample(&mut d, &mut s, &mut t, false, round_ms - 1000);
+        assert_eq!(t, PATH_HOLD_MS + round_ms + 10);
+        assert!(shows(&s, at(0), LONG_PATH));
+    }
+
+    #[test]
+    fn a_request_that_replaces_another_shows_its_own_path() {
+        let (mut d, mut s) = setup(true);
+        d.receive(&sign("/a"), 0);
+        s.update(&mut d, 0);
+        let view = View::Request { profile: 1, bar: 0, shift: 0 };
+        assert!(shows(&s, view, "/a"));
+
+        // The next request arrives right behind the end of this one, and
+        // differs from it in nothing that shows but the path.
+        let mut lines = b"FG2 CANCEL\n".to_vec();
+        lines.extend(sign("/b"));
+        d.receive(&lines, 0);
+        s.update(&mut d, 0);
+        assert!(shows(&s, view, "/b"));
     }
 
     #[test]
@@ -279,7 +384,7 @@ mod tests {
         s.update(&mut d, t);
         d.receive(b"FG2 SIGN personal ff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f\n", t);
         s.update(&mut d, t);
-        assert_eq!(on_panel(&s), Some(View::Request { profile: 0, bar: 0 }));
+        assert_eq!(on_panel(&s), Some(View::Request { profile: 0, bar: 0, shift: 0 }));
     }
 
     #[test]
@@ -299,7 +404,7 @@ mod tests {
         d.receive(SIGN, t);
         s.update(&mut d, t);
         assert!(s.works());
-        assert_eq!(on_panel(&s), Some(View::Request { profile: 1, bar: 0 }));
+        assert_eq!(on_panel(&s), Some(View::Request { profile: 1, bar: 0, shift: 0 }));
     }
 
     #[test]

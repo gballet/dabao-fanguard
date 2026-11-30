@@ -224,8 +224,11 @@ to be developed for, but it is a one-way step.
    start; flashing again keeps them.
 
 All three files are needed the first time, and whenever `XOUS_REV` in
-`dongle/Containerfile` changes; they must come from the same build. If the
-dongle does not show up, the firmware's log is on the board's serial pins
+`dongle/Containerfile` changes; they must come from the same build. Flash
+again after updating fanguard, too: a firmware older than the daemon may not
+know what the daemon sends it (one from before the path was shown on the
+screen refuses every request, which is then denied when its time is up). If
+the dongle does not show up, the firmware's log is on the board's serial pins
 (PB14 sends, PB13 receives; 3.3 V, 1000000 baud). To go back to the stock
 firmware, flash the images from
 <https://ci.betrusted.io/releases/latest/baochip/> the same way.
@@ -242,9 +245,12 @@ on I2C bus 0: its GND to GND (header pin 25), VCC to 3V3 (pin 36), SCL to
 PB11 (pin 27) and SDA to PB12 (pin 26). The board has no pull-ups on PB11 and
 PB12; the module's own hold the bus up. It shows "fanguard ready" for a few
 seconds when the dongle starts. While a request waits, it names the profile
-whose key would sign and what the button does, with a bar that fills while
-the button is held down; then it says how the request ended. Otherwise it is
-off. The dongle simulator shows the same screen in a file (see
+whose key would sign, the path of the file and what the button does, with a
+bar that fills while the button is held down; then it says how the request
+ended. Otherwise it is off. A path longer than the 21 characters that fit
+runs through the screen like a ticker, from its start to its end and round
+again; of a path longer than 200 bytes, only the end is shown, after "...".
+The dongle simulator shows the same screen in a file (see
 `dongle/fanguard-dongle-core/src/bin/fanguard-dongle-sim.rs`).
 
 ### 4. Set up the host
@@ -290,10 +296,14 @@ there is nothing to switch.
 
 ### What the button proves, and what it does not
 
-- The dongle does not show the file. The user learns which file is asked for
-  from the dialog on the host, and a program running as the same user could
-  cover or imitate that dialog. Approving says "someone held the button down
-  for the request that was pending", as with other touch-to-confirm keys.
+- With a screen, the dongle shows the path of the file as the daemon gave
+  it, where no program of the user's can reach: the dongle's device is
+  root's alone. The dongle cannot check that path against the hash it signs,
+  so it is the daemon's word. Without a screen, the user learns which file is
+  asked for from the dialog on the host alone, and a program running as the
+  same user could cover or imitate that dialog. Either way, approving says
+  "someone held the button down for the request that was pending", as with
+  other touch-to-confirm keys.
 - Approving takes a deliberate 2 seconds; a touch by accident, or a press
   let go sooner, denies.
 - The press must start after the request arrived: a button that is already

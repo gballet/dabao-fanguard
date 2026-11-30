@@ -10,20 +10,25 @@
 //! Protocol: ASCII lines ending in '\n' ('\r' is ignored).
 //!
 //! ```text
-//! host -> dongle                 dongle -> host
-//! FG2 PUBKEY <profile>           FG2 PUBKEY <profile> <pubkey>
-//! FG2 SIGN <profile> <digest>    FG2 ARMED <digest>
-//!   ... button held down ...     FG2 SIG <digest> <signature>
-//!   ... or pressed briefly ...   FG2 DENY <digest> button
-//!   ... or not touched in time   FG2 DENY <digest> timeout
-//! FG2 CANCEL                     FG2 DENY <digest> cancelled
-//! anything else                  FG2 ERR <reason>
+//! host -> dongle                        dongle -> host
+//! FG2 PUBKEY <profile>                  FG2 PUBKEY <profile> <pubkey>
+//! FG2 SIGN <profile> <digest> [<path>]  FG2 ARMED <digest>
+//!   ... button held down ...            FG2 SIG <digest> <signature>
+//!   ... or pressed briefly ...          FG2 DENY <digest> button
+//!   ... or not touched in time          FG2 DENY <digest> timeout
+//! FG2 CANCEL                            FG2 DENY <digest> cancelled
+//! anything else                         FG2 ERR <reason>
 //! ```
 //!
 //! `<digest>` is the SHA-256 of the daemon's request (64 hex digits). The
 //! signature is Ed25519 over `CONTEXT || digest`, with the key of the profile
 //! that `SIGN` named; the fixed context means these keys can never sign
 //! anything but a fanguard approval.
+//!
+//! `<path>` is the path of the file that the request is about, as hex, at
+//! most `MAX_PATH` bytes of it. The dongle shows it on its screen while the
+//! request waits, and does nothing else with it: it cannot tell whether the
+//! digest is of a request for that file, and takes the daemon's word for it.
 //!
 //! The button answers one request per press. Holding it down for
 //! `APPROVE_PRESS_MS` approves: the dongle signs. Letting go sooner denies.
@@ -47,13 +52,22 @@ pub const APPROVE_PRESS_MS: u64 = 2000;
 pub const DEBOUNCE_MS: u64 = 30;
 /// A request the host never cancels is dropped after this long.
 pub const ARM_TIMEOUT_MS: u64 = 120_000;
-/// Longest line accepted from the host; the rest of an overlong line is discarded.
-pub const MAX_LINE: usize = 128;
+/// Longest line accepted from the host; the rest of an overlong line is
+/// discarded. Room for a `SIGN` with a path of `MAX_PATH` bytes.
+pub const MAX_LINE: usize = 512;
+/// The most of a path that `SIGN` may carry; must match the daemon
+/// (`FG_DONGLE_PATH_MAX`).
+pub const MAX_PATH: usize = 200;
 
 struct Armed {
+    /// Which request this is, of those the dongle has had: see `Status`.
+    request: u32,
     /// Index of the profile whose key is to sign.
     profile: usize,
     digest: [u8; DIGEST_LEN],
+    /// The path to show, in printable ASCII; empty if the host gave none.
+    path: String,
+    since_ms: u64,
     deadline_ms: u64,
     /// The button is down, bounce filtered out. Taken to be down when the
     /// request arrives, so that it has to be seen up before a press counts.
@@ -66,12 +80,23 @@ struct Armed {
 
 /// What the dongle is doing, for the screen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Status {
+pub enum Status<'a> {
     Idle,
-    /// A request for the key of the profile with this index is waiting for
-    /// the button. `held_ms`: how long the press that will answer it has
-    /// lasted, if one is under way.
-    Waiting { profile: usize, held_ms: Option<u64> },
+    /// A request is waiting for the button.
+    Waiting {
+        /// Differs from one request to the next, so that two requests are
+        /// told apart even if all else about them is the same.
+        request: u32,
+        /// Index of the profile whose key is asked for.
+        profile: usize,
+        /// The path of the file, in printable ASCII; empty if not known.
+        path: &'a str,
+        /// How long the request has been waiting.
+        waited_ms: u64,
+        /// How long the press that will answer it has lasted, if one is
+        /// under way.
+        held_ms: Option<u64>,
+    },
 }
 
 /// How a request ended, for the screen.
@@ -92,6 +117,8 @@ pub struct Dongle {
     /// The current line is too long; drop bytes until the next newline.
     overflow: bool,
     armed: Option<Armed>,
+    /// How many requests have been armed.
+    requests: u32,
     /// How the last request ended, until `take_outcome` fetches it.
     outcome: Option<Outcome>,
 }
@@ -104,6 +131,7 @@ impl Dongle {
             line: Vec::with_capacity(MAX_LINE),
             overflow: false,
             armed: None,
+            requests: 0,
             outcome: None,
         }
     }
@@ -113,11 +141,14 @@ impl Dongle {
     /// A request is waiting for the button; call `tick` regularly.
     pub fn is_armed(&self) -> bool { self.armed.is_some() }
 
-    pub fn status(&self, now_ms: u64) -> Status {
+    pub fn status(&self, now_ms: u64) -> Status<'_> {
         match &self.armed {
             None => Status::Idle,
             Some(a) => Status::Waiting {
+                request: a.request,
                 profile: a.profile,
+                path: &a.path,
+                waited_ms: now_ms.saturating_sub(a.since_ms),
                 held_ms: a.pressed_ms.map(|since| now_ms.saturating_sub(since)),
             },
         }
@@ -208,8 +239,8 @@ impl Dongle {
             return;
         }
         let profile = |name: &str| PROFILES.iter().position(|p| *p == name);
-        match (words.next(), words.next(), words.next(), words.next()) {
-            (Some("PUBKEY"), Some(name), None, None) => match profile(name) {
+        match (words.next(), words.next(), words.next(), words.next(), words.next()) {
+            (Some("PUBKEY"), Some(name), None, None, None) => match profile(name) {
                 Some(p) => {
                     out.push_str("FG2 PUBKEY ");
                     out.push_str(name);
@@ -219,9 +250,13 @@ impl Dongle {
                 }
                 None => out.push_str("FG2 ERR unknown profile\n"),
             },
-            (Some("SIGN"), Some(name), Some(hex), None) => {
+            (Some("SIGN"), Some(name), Some(hex), path, None) => {
                 let (Some(p), Some(digest)) = (profile(name), parse_hex::<DIGEST_LEN>(hex)) else {
                     out.push_str("FG2 ERR bad profile or digest\n");
+                    return;
+                };
+                let Some(path) = path.map_or(Some(String::new()), parse_path) else {
+                    out.push_str("FG2 ERR bad path\n");
                     return;
                 };
                 match &self.armed {
@@ -232,9 +267,13 @@ impl Dongle {
                             deny(out, &old.digest, "replaced");
                         }
                         self.outcome = None;
+                        self.requests = self.requests.wrapping_add(1);
                         self.armed = Some(Armed {
+                            request: self.requests,
                             profile: p,
                             digest,
+                            path,
+                            since_ms: now_ms,
                             deadline_ms: now_ms + ARM_TIMEOUT_MS,
                             down: true,
                             changed_ms: None,
@@ -246,7 +285,7 @@ impl Dongle {
                 push_hex(out, &digest);
                 out.push('\n');
             }
-            (Some("CANCEL"), None, None, None) => match self.armed.take() {
+            (Some("CANCEL"), None, None, None, None) => match self.armed.take() {
                 Some(a) => {
                     deny(out, &a.digest, "cancelled");
                     self.outcome = Some(Outcome::Cancelled);
@@ -267,6 +306,22 @@ pub fn next_wait(dongle: &Dongle, now_ms: u64, wake_ms: Option<u64>, sample: Dur
     } else {
         wake_ms.map(|at_ms| Duration::from_millis(at_ms.saturating_sub(now_ms)))
     }
+}
+
+/// The path that `SIGN` carries as hex, as the screen shows it: bytes other
+/// than printable ASCII become '?'. `None` if it is not hex, or of more than
+/// `MAX_PATH` bytes.
+fn parse_path(hex: &str) -> Option<String> {
+    let hex = hex.as_bytes();
+    if hex.len() % 2 != 0 || hex.len() > 2 * MAX_PATH {
+        return None;
+    }
+    hex.chunks_exact(2)
+        .map(|pair| {
+            let byte = (pair[0] as char).to_digit(16)? << 4 | (pair[1] as char).to_digit(16)?;
+            Some(if (0x20..=0x7e).contains(&byte) { byte as u8 as char } else { '?' })
+        })
+        .collect()
 }
 
 fn deny(out: &mut String, digest: &[u8; DIGEST_LEN], reason: &str) {
@@ -362,6 +417,33 @@ mod tests {
 
         d.receive(format!("FG2 SIGN personal {D1}\n").as_bytes(), 0);
         assert_eq!(next_wait(&d, 40, Some(100), sample), Some(sample));
+    }
+
+    #[test]
+    fn sign_may_carry_the_path_to_show() {
+        // "/a b", then bytes that are not printable ASCII
+        let mut d = Dongle::new(SEEDS);
+        let reply = d.receive(format!("FG2 SIGN work {D1} 2f612062c3a90a\n").as_bytes(), 5);
+        assert_eq!(reply, format!("FG2 ARMED {D1}\n"));
+        let Status::Waiting { profile: 1, path: "/a b???", waited_ms: 15, held_ms: None, .. } = d.status(20) else {
+            panic!("{:?}", d.status(20));
+        };
+
+        // as long as it may be
+        let mut d = Dongle::new(SEEDS);
+        let reply = d.receive(format!("FG2 SIGN work {D1} {}\n", "61".repeat(MAX_PATH)).as_bytes(), 0);
+        assert_eq!(reply, format!("FG2 ARMED {D1}\n"));
+
+        // without one, as older daemons ask
+        let mut d = Dongle::new(SEEDS);
+        d.receive(format!("FG2 SIGN work {D1}\n").as_bytes(), 0);
+        assert!(matches!(d.status(0), Status::Waiting { path: "", .. }));
+
+        for bad in ["2f6", "2fzz", &"61".repeat(MAX_PATH + 1)] {
+            let mut d = Dongle::new(SEEDS);
+            assert_eq!(d.receive(format!("FG2 SIGN work {D1} {bad}\n").as_bytes(), 0), "FG2 ERR bad path\n");
+            assert!(!d.is_armed());
+        }
     }
 
     /// Does `reply` hold a signature for `digest` by the key of this profile?
@@ -532,7 +614,8 @@ mod tests {
         assert_eq!(d.receive(b"FG2 SIGN personal abc\n", 0), "FG2 ERR bad profile or digest\n");
         assert_eq!(d.receive(format!("FG2 SIGN boss {D1}\n").as_bytes(), 0), "FG2 ERR bad profile or digest\n");
         assert_eq!(d.receive(format!("FG2 SIGN {D1}\n").as_bytes(), 0), "FG2 ERR unknown command\n");
-        assert_eq!(d.receive(format!("FG2 SIGN personal {D1} x\n").as_bytes(), 0), "FG2 ERR unknown command\n");
+        assert_eq!(d.receive(format!("FG2 SIGN personal {D1} x\n").as_bytes(), 0), "FG2 ERR bad path\n");
+        assert_eq!(d.receive(format!("FG2 SIGN personal {D1} 2f61 x\n").as_bytes(), 0), "FG2 ERR unknown command\n");
         assert_eq!(
             d.receive(format!("FG2 SIGN personal {}zz\n", &D1[..62]).as_bytes(), 0),
             "FG2 ERR bad profile or digest\n"

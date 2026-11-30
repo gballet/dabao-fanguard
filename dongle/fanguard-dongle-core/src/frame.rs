@@ -11,6 +11,9 @@ pub const PAGES: usize = SCREEN_HEIGHT / 8;
 /// A character is 5 by 7 pixels in a cell of 6 by 8, times the scale.
 pub const CHAR_WIDTH: usize = 6;
 pub const CHAR_HEIGHT: usize = 8;
+/// A ticker leaves this many character cells dark between the end of its
+/// text and the start of the next round.
+const TICKER_GAP: usize = 4;
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct Frame {
@@ -56,17 +59,27 @@ impl Frame {
     }
 
     /// Writes `text` with its top left corner at (`x`, `y`), each font pixel
-    /// `scale` pixels wide and high. Characters other than printable ASCII
-    /// come out as '?'.
-    pub fn text(&mut self, x: usize, y: usize, scale: usize, text: &str) {
+    /// `scale` pixels wide and high. What falls off the screen, on either
+    /// side, is left out. Characters other than printable ASCII come out
+    /// as '?'.
+    pub fn text(&mut self, x: isize, y: usize, scale: usize, text: &str) {
+        let cell = (CHAR_WIDTH * scale) as isize;
         for (i, c) in text.chars().enumerate() {
+            let left = x + cell * i as isize;
+            if left + cell <= 0 || left >= SCREEN_WIDTH as isize {
+                continue;
+            }
             let glyph = &FONT[match c {
                 ' '..='~' => c as usize - ' ' as usize,
                 _ => '?' as usize - ' ' as usize,
             }];
             for (column, bits) in glyph.iter().enumerate() {
                 for row in (0..7).filter(|row| bits >> row & 1 == 1) {
-                    self.fill(x + (CHAR_WIDTH * i + column) * scale, y + row * scale, scale, scale);
+                    for dx in 0..scale {
+                        if let Ok(px) = usize::try_from(left + (column * scale + dx) as isize) {
+                            self.fill(px, y + row * scale, 1, scale);
+                        }
+                    }
                 }
             }
         }
@@ -74,8 +87,24 @@ impl Frame {
 
     /// Writes `text` in the middle of the screen's width, its top at `y`.
     pub fn text_centred(&mut self, y: usize, scale: usize, text: &str) {
-        self.text(SCREEN_WIDTH.saturating_sub(text_width(scale, text)) / 2, y, scale, text);
+        self.text((SCREEN_WIDTH.saturating_sub(text_width(scale, text)) / 2) as isize, y, scale, text);
     }
+
+    /// Writes `text` as a ticker does, for a text wider than the screen: the
+    /// text, a gap, the text again and so on, all of it `shift` pixels to
+    /// the left. With `shift` going up, the text runs through from its
+    /// start to its end, round after round.
+    pub fn ticker(&mut self, y: usize, scale: usize, text: &str, shift: usize) {
+        let round = ticker_round(scale, text);
+        let x = -((shift % round) as isize);
+        self.text(x, y, scale, text);
+        self.text(x + round as isize, y, scale, text);
+    }
+}
+
+/// By how many pixels a ticker moves until it shows the same again.
+pub fn ticker_round(scale: usize, text: &str) -> usize {
+    CHAR_WIDTH * (text.chars().count() + TICKER_GAP) * scale
 }
 
 /// How wide `text` comes out, without the gap after its last character.
@@ -182,3 +211,45 @@ const FONT: [[u8; 5]; 95] = [
     [0x00, 0x41, 0x36, 0x08, 0x00], // }
     [0x08, 0x04, 0x08, 0x10, 0x08], // ~
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The pixels of one character cell: 6 columns from `x`, 8 rows from 16.
+    fn cell(f: &Frame, x: usize) -> Vec<bool> {
+        (16..16 + CHAR_HEIGHT).flat_map(|y| (x..x + CHAR_WIDTH).map(move |xx| f.get(xx, y))).collect()
+    }
+
+    /// The cell of a character written by itself.
+    fn alone(c: &str) -> Vec<bool> {
+        let mut f = Frame::blank();
+        f.text(0, 16, 1, c);
+        cell(&f, 0)
+    }
+
+    #[test]
+    fn a_ticker_runs_through_the_text_and_starts_over_after_a_gap() {
+        let text = "abcdefghijklmnopqrstuvwxyz"; // wider than the screen
+        let at = |shift| {
+            let mut f = Frame::blank();
+            f.ticker(16, 1, text, shift);
+            f
+        };
+        // at first the text starts at the left edge
+        assert_eq!(cell(&at(0), 0), alone("a"));
+        assert_eq!(cell(&at(0), 20 * CHAR_WIDTH), alone("u"));
+        // ten characters on, the eleventh is there
+        assert_eq!(cell(&at(10 * CHAR_WIDTH), 0), alone("k"));
+        // half a character on, the first is cut at the edge and the second whole
+        assert_eq!(cell(&at(3), 3), alone("b"));
+        assert!(at(3) != at(0));
+        // towards the end of the round, the text comes in again behind the gap
+        let round = ticker_round(1, text);
+        let f = at(round - 2 * CHAR_WIDTH);
+        assert_eq!(cell(&f, 0), alone(" "));
+        assert_eq!(cell(&f, 2 * CHAR_WIDTH), alone("a"));
+        // and a round later all is as it was
+        assert!(at(round + 3) == at(3));
+    }
+}
