@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 use fanguard_dongle_core::display::{I2cWrite, SCREEN_HEIGHT};
 use fanguard_dongle_core::screen::Screen;
 use fanguard_dongle_core::sim::ssd1306::{Nack, Ssd1306};
-use fanguard_dongle_core::{parse_hex, push_hex, Dongle, PROFILES};
+use fanguard_dongle_core::{next_wait, parse_hex, push_hex, Dongle, PROFILES};
 
 const SAMPLE: Duration = Duration::from_millis(10);
 
@@ -176,11 +176,8 @@ fn main() -> std::io::Result<()> {
     let start = Instant::now();
     let mut stdout = std::io::stdout();
     loop {
-        let wait = if dongle.is_armed() {
-            Some(SAMPLE)
-        } else {
-            wake_ms.map(|at_ms| Duration::from_millis(at_ms.saturating_sub(start.elapsed().as_millis() as u64)))
-        };
+        let now_ms = start.elapsed().as_millis() as u64;
+        let wait = next_wait(&dongle, now_ms, wake_ms, SAMPLE);
         let received = match wait {
             Some(wait) => match rx.recv_timeout(wait) {
                 Ok(bytes) => Some(bytes),

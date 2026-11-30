@@ -31,6 +31,8 @@
 //! down when `SIGN` comes in means nothing, neither while it stays down nor
 //! when it comes up; it counts once it has been released and pressed again.
 
+use std::time::Duration;
+
 use ed25519_compact::{KeyPair, Seed};
 
 /// Prefix of every signed message.
@@ -256,6 +258,17 @@ impl Dongle {
     }
 }
 
+/// How long a loop may wait before it must call `tick` and the screen's
+/// `update` again: one button sample while a request is waiting, otherwise
+/// until the screen's deadline, or until the host sends something.
+pub fn next_wait(dongle: &Dongle, now_ms: u64, wake_ms: Option<u64>, sample: Duration) -> Option<Duration> {
+    if dongle.is_armed() {
+        Some(sample)
+    } else {
+        wake_ms.map(|at_ms| Duration::from_millis(at_ms.saturating_sub(now_ms)))
+    }
+}
+
 fn deny(out: &mut String, digest: &[u8; DIGEST_LEN], reason: &str) {
     out.push_str("FG2 DENY ");
     push_hex(out, digest);
@@ -339,6 +352,17 @@ mod tests {
 
     /// A short press.
     fn tap(d: &mut Dongle, t: u64) -> String { press(d, t, 200) }
+
+    #[test]
+    fn the_loop_waits_for_the_button_or_the_screen() {
+        let mut d = Dongle::new(SEEDS);
+        let sample = Duration::from_millis(10);
+        assert_eq!(next_wait(&d, 40, Some(100), sample), Some(Duration::from_millis(60)));
+        assert_eq!(next_wait(&d, 40, None, sample), None);
+
+        d.receive(format!("FG2 SIGN personal {D1}\n").as_bytes(), 0);
+        assert_eq!(next_wait(&d, 40, Some(100), sample), Some(sample));
+    }
 
     /// Does `reply` hold a signature for `digest` by the key of this profile?
     fn verify(d: &Dongle, profile: usize, digest: &str, reply: &str, context: &[u8]) -> bool {

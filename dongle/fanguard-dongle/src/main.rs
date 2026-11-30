@@ -18,7 +18,7 @@ use bao1x_api::iox::IoxHal;
 use bao1x_api::{I2cApi, I2cResult, IoGpio, IoSetup, IoxDir, IoxEnable, IoxFunction, IoxPort, IoxValue};
 use fanguard_dongle_core::display::I2cWrite;
 use fanguard_dongle_core::screen::Screen;
-use fanguard_dongle_core::{Dongle, PROFILES};
+use fanguard_dongle_core::{next_wait, Dongle, PROFILES};
 use usb_bao1x::UsbHid;
 
 const BUTTON_PORT: IoxPort = IoxPort::PB;
@@ -71,10 +71,16 @@ impl I2cWrite for I2cBus {
     type Error = ();
 
     fn write(&mut self, addr: u8, bytes: &[u8]) -> Result<(), ()> {
-        // i2c_write takes the first byte after the address apart from the rest.
+        // A control byte alone has nothing to carry, and i2c_write takes the
+        // first byte after the address apart from the rest.
         let Some((&first, rest)) = bytes.split_first() else { return Ok(()) };
+        if rest.is_empty() {
+            return Ok(());
+        }
         match self.0.i2c_write(addr, first, rest) {
-            Ok(I2cResult::Ack(_)) => Ok(()),
+            // A short write would leave the panel with a mixed picture; the
+            // driver resends only what differs from the last whole frame.
+            Ok(I2cResult::Ack(n)) if n == rest.len() => Ok(()),
             _ => Err(()),
         }
     }
@@ -124,14 +130,8 @@ fn main() -> ! {
         log::warn!("no display answers on I2C bus 0; going on without one");
     }
     loop {
-        let wait = if dongle.is_armed() {
-            Some(SAMPLE)
-        } else {
-            wake_ms.map(|at_ms| {
-                let now_ms = start.elapsed().as_millis() as u64;
-                Duration::from_millis(at_ms.saturating_sub(now_ms))
-            })
-        };
+        let now_ms = start.elapsed().as_millis() as u64;
+        let wait = next_wait(&dongle, now_ms, wake_ms, SAMPLE);
         let received = match wait {
             Some(wait) => match rx.recv_timeout(wait) {
                 Ok(text) => Some(text),

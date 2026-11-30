@@ -56,8 +56,9 @@ pub const SSD1306_ADDR: u8 = 0x3C;
 /// I2C bus the display is on.
 pub const SSD1306_BUS: u8 = 0;
 
-/// Panel size in pixels. Change the height to 32 for a 128x32 panel (same
-/// address); the simulator follows.
+/// Panel size in pixels. The driver handles a 128x32 panel too (same
+/// address), but the layout in `screen` is for 64 rows: changing the height
+/// also means reworking that layout and the screen test.
 pub const SCREEN_WIDTH: usize = 128;
 pub const SCREEN_HEIGHT: usize = 64;
 
