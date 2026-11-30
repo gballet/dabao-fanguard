@@ -47,43 +47,69 @@ index c0af1dee..7a49d746 100644
    "services/swaptest2",
    "apps-dabao/bio-stream",
 diff --git a/libs/bao1x-hal/src/udma/i2c.rs b/libs/bao1x-hal/src/udma/i2c.rs
-index 8ab0fa83..ed3b88fd 100644
+index 8ab0fa83..1de5a771 100644
 --- a/libs/bao1x-hal/src/udma/i2c.rs
 +++ b/libs/bao1x-hal/src/udma/i2c.rs
-@@ -373,6 +373,32 @@ impl<'a> I2cDriver<'a> {
+@@ -5,10 +5,15 @@ use crate::ifram::IframRange;
+ use crate::udma::*;
+ use crate::udma::{Bank, Udma};
+ 
++// (fanguard) A yield takes about 16 us here: upstream's 1,000,000 let a block that had
++// stopped hold up its caller for 16 seconds. This is a third of a second.
+ #[cfg(not(feature = "hdl-test"))]
+-const TIMEOUT_ITERS: usize = 1_000_000;
++const TIMEOUT_ITERS: usize = 20_000;
+ #[cfg(feature = "hdl-test")]
+ const TIMEOUT_ITERS: usize = 5000;
++/// (fanguard) How long the busy-waits below go on: about 0.1 s. The longest transaction
++/// allowed, 255 bytes, takes some 30,000 turns at 400 kHz and 120,000 at 100 kHz.
++const WAIT_SPINS: usize = 500_000;
+ 
+ // MPW had this register:
+ //        pub const REG_SETUP: crate::Register = crate::Register::new(13, 0x1);
+@@ -228,9 +233,15 @@ impl<'a> I2cDriver<'a> {
+         unsafe {
+             self.udma_enqueue(Bank::Custom, &self.cmd_buf_phys[..cmds.len()], CFG_EN);
+         }
+-        while self.udma_busy(Bank::Custom) {}
++        // (fanguard) Not for ever: this also sets up a block that was just reset because
++        // it had stopped.
++        let mut spins = 0;
++        while self.udma_busy(Bank::Custom) && spins < WAIT_SPINS {
++            spins += 1;
++        }
+     }
+ 
++
+     fn push_cmd(&mut self, cmd: I2cCmd) {
+         self.cmd_buf[self.seq_len] = cmd.into();
+         self.seq_len += 1;
+@@ -373,6 +384,24 @@ impl<'a> I2cDriver<'a> {
          self.pending.take();
      }
  
-+    /// (fanguard) Upstream waited here, with no way out, to see the block busy with its
-+    /// command list empty: the tail of a transaction. A thread that loses the CPU until the
-+    /// transaction is over finds the block idle, and idle it stays: that wait never ended.
-+    /// Idle with nothing queued, for longer than commands take to reach the block, means
-+    /// that the transaction is over; i2c_await() then finds it done.
++    /// (fanguard) Waits, as upstream does, to see the block busy with its command list
++    /// empty: the tail of a transaction. Upstream waits for that for ever, and it may never
++    /// come: the block can stop in the middle of a transaction, busy with commands still
++    /// queued, when the bus is disturbed (seen with a paperclip on the pins next to SCL); and a
++    /// thread that loses the CPU until the transaction is over finds the block idle for good.
++    /// So this gives up after several times the longest transaction. i2c_await() then finds
++    /// the transaction done, or resets a block that is still busy and reports the failure.
 +    #[cfg(not(feature = "mpw"))]
 +    fn await_cmds(&self) {
-+        const IDLE_SPINS: usize = 10_000;
-+        let mut idle = 0;
-+        loop {
-+            let busy = self.csr.rf(utra::udma_i2c_0::REG_STATUS_R_BUSY) != 0;
-+            let queued = self.csr.rf(utra::udma_i2c_0::REG_CMD_SIZE_R_CMD_SIZE) != 0;
-+            if busy && !queued {
-+                return;
-+            }
-+            if busy || queued {
-+                idle = 0;
-+            } else {
-+                idle += 1;
-+                if idle > IDLE_SPINS {
-+                    return;
-+                }
-+            }
++        let mut spins = 0;
++        while (self.csr.rf(utra::udma_i2c_0::REG_STATUS_R_BUSY) == 0
++            || self.csr.rf(utra::udma_i2c_0::REG_CMD_SIZE_R_CMD_SIZE) != 0)
++            && spins < WAIT_SPINS
++        {
++            spins += 1;
 +        }
 +    }
 +
      fn busy(&self) -> bool {
          self.csr.rf(utra::udma_i2c_0::REG_STATUS_R_BUSY) != 0
              || self.udma_busy(Bank::Custom)
-@@ -431,9 +457,7 @@ impl<'a> I2cDriver<'a> {
+@@ -431,9 +460,7 @@ impl<'a> I2cDriver<'a> {
          }
          // wait for the commands to propagate before returning
          #[cfg(not(feature = "mpw"))]
@@ -94,7 +120,7 @@ index 8ab0fa83..ed3b88fd 100644
          #[cfg(feature = "mpw")]
          while self.csr.rf(utra::udma_i2c_0::REG_STATUS_R_BUSY) == 0 {}
          self.pending = I2cPending::Write(data.len());
-@@ -496,9 +520,7 @@ impl<'a> I2cDriver<'a> {
+@@ -496,9 +523,7 @@ impl<'a> I2cDriver<'a> {
          }
          // wait for the commands to propagate before returning
          #[cfg(not(feature = "mpw"))]

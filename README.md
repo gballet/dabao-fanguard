@@ -191,8 +191,11 @@ kernel with its services, and the dongle app), their checksums, and the
 dongle simulator used by the tests to `dongle/out/`.
 
 xous-core is built as pinned but for `dongle/xous-core.patch`: it adds the
-dongle's two crates to the workspace, and fixes a wait in the I2C driver
-that could go on for ever, so that the dongle hung while drawing its screen.
+dongle's two crates to the workspace, and bounds the waits of the I2C driver.
+As pinned, these never end if the display's bus is disturbed in the middle
+of a transfer (touching its pins does it), and the dongle hung for good.
+With the patch the transfer fails after half a second at most, and the
+dongle sets the display up again a second later.
 
 ### 2. Flash the board
 
