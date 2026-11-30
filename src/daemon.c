@@ -67,6 +67,7 @@
 #define CACHE_SLOTS 256
 #define REQ_MAX 32768 /* must stay below the pipe capacity (64 KiB) */
 #define DONGLE_RESEND_MS 500 /* repeat a command the dongle has not confirmed */
+#define DONGLE_CHECK_MS 1000 /* wait for each key when checking a dongle */
 #define MAX_FS 16
 #define SCAN_BUDGET 256 /* folder entries scanned per event-loop turn */
 
@@ -519,6 +520,7 @@ static void serve_profiles(const struct pollfd *fds)
  */
 
 static int dongle_fd = -1;
+static bool dongle_is_enrolled(void);
 
 struct dongle_reply {
 	bool armed;         /* the dongle has the request, waiting for the button */
@@ -578,6 +580,10 @@ static bool dongle_ready(void)
 	}
 	fg_dongle_reset();
 	dongle_fd = fd;
+	if (!dongle_is_enrolled()) {
+		dongle_close();
+		return false;
+	}
 	return true;
 }
 
@@ -626,8 +632,9 @@ static bool dongle_answered(const struct dongle_reply *r)
 }
 
 /* Sends cmd, again every DONGLE_RESEND_MS until the dongle confirms it, and
- * waits for an answer. Used before the marks exist, so nothing else needs
- * serving meanwhile. False if no answer came in time. */
+ * waits for an answer. Nothing else is served meanwhile: it is used before
+ * the marks exist, or for the short check of a dongle just opened. False if
+ * no answer came in time. */
 static bool dongle_ask(const char *cmd, size_t len, const struct fg_dongle_expect *expect,
 		       uint8_t *pubkey_out, int64_t timeout_ms, struct dongle_reply *r)
 {
@@ -649,6 +656,35 @@ static bool dongle_ask(const char *cmd, size_t len, const struct fg_dongle_expec
 			return true;
 	}
 	return false;
+}
+
+/* Is the dongle just opened the enrolled one? It is asked for its key of
+ * each profile, which must be the key enrolled for that profile. Another
+ * dongle could not approve anything anyway (its signatures do not verify),
+ * but it is refused here, as soon as it is plugged in, rather than at the
+ * first press. Each answer takes milliseconds; only a device that does not
+ * answer makes the event loop wait, DONGLE_CHECK_MS per profile. */
+static bool dongle_is_enrolled(void)
+{
+	for (size_t i = 0; i < n_profiles; i++) {
+		const struct profile *p = &profiles[i];
+		char cmd[FG_DONGLE_CMD_MAX];
+		uint8_t key[FG_PUBKEY_LEN];
+		struct dongle_reply r;
+		struct fg_dongle_expect expect = { .profile = cstr(p->name) };
+		size_t len = fg_dongle_pubkey_cmd(cstr(p->name), cmd, sizeof cmd);
+		if (!dongle_ask(cmd, len, &expect, key, DONGLE_CHECK_MS, &r) || !r.pubkey) {
+			logmsg("refusing dongle %s: it reports no key for profile \"%s\"",
+			       esc(cfg.dongle), p->name);
+			return false;
+		}
+		if (memcmp(key, p->pubkey, sizeof key) != 0) {
+			logmsg("refusing dongle %s: its key for profile \"%s\" is not the enrolled "
+			       "one, so this is not the enrolled dongle", esc(cfg.dongle), p->name);
+			return false;
+		}
+	}
+	return true;
 }
 
 /* --enroll: stores the public key that the dongle on cfg.dongle has for a
