@@ -56,9 +56,9 @@ impl<I: I2cWrite> Display<I> {
     /// it shows is sent. If not (at first, after `sleep`, after an error),
     /// the controller is set up again, takes the whole picture and is
     /// turned on: so a display that lost power in between comes back.
-    pub fn show(&mut self, frame: &Frame) -> Result<(), I::Error> {
-        let result = self.send(frame);
-        self.shown = result.is_ok().then(|| frame.clone());
+    pub fn show(&mut self, frame: Frame) -> Result<(), I::Error> {
+        let result = self.send(&frame);
+        self.shown = result.is_ok().then_some(frame);
         result
     }
 
@@ -152,7 +152,7 @@ mod tests {
     fn the_first_picture_sets_the_controller_up() {
         let mut d = display();
         let frame = picture("first");
-        d.show(&frame).unwrap();
+        d.show(frame.clone()).unwrap();
         assert!(shows(&mut d, &frame));
         assert_eq!(d.bus.panel.registers().contrast, CONTRAST);
     }
@@ -161,51 +161,51 @@ mod tests {
     fn the_next_picture_sends_only_what_differs() {
         let mut d = display();
         let frame = picture("first");
-        d.show(&frame).unwrap();
+        d.show(frame.clone()).unwrap();
         let whole = d.bus.bytes;
 
         // the same again: nothing to send
-        d.show(&frame).unwrap();
+        d.show(frame.clone()).unwrap();
         assert_eq!(d.bus.bytes, whole);
 
         // a few pixels in one page
         let mut dotted = frame.clone();
         dotted.fill(100, 58, 4, 3);
-        d.show(&dotted).unwrap();
+        d.show(dotted.clone()).unwrap();
         assert!(d.bus.bytes - whole < 16, "{} bytes for a dot", d.bus.bytes - whole);
         assert!(shows(&mut d, &dotted));
 
         // another picture altogether, pixels that go dark included
         let other = picture("second");
-        d.show(&other).unwrap();
+        d.show(other.clone()).unwrap();
         assert!(shows(&mut d, &other));
     }
 
     #[test]
     fn sleep_turns_the_panel_off_and_the_next_picture_turns_it_on() {
         let mut d = display();
-        d.show(&picture("first")).unwrap();
+        d.show(picture("first")).unwrap();
         d.sleep().unwrap();
         assert!(!d.bus.panel.registers().display_on);
 
         // The display lost power meanwhile: it comes back set up and whole.
         d.bus.panel = Ssd1306::new(SCREEN_HEIGHT);
         let frame = picture("again");
-        d.show(&frame).unwrap();
+        d.show(frame.clone()).unwrap();
         assert!(shows(&mut d, &frame));
     }
 
     #[test]
     fn a_display_that_stops_answering_is_set_up_again_when_it_is_back() {
         let mut d = display();
-        d.show(&picture("first")).unwrap();
+        d.show(picture("first")).unwrap();
         d.bus.dead = true;
-        assert!(d.show(&picture("lost")).is_err());
+        assert!(d.show(picture("lost")).is_err());
 
         d.bus.dead = false;
         d.bus.panel = Ssd1306::new(SCREEN_HEIGHT);
         let frame = picture("back");
-        d.show(&frame).unwrap();
+        d.show(frame.clone()).unwrap();
         assert!(shows(&mut d, &frame));
     }
 }

@@ -12,7 +12,7 @@
 //! display that is missing or stops answering is tried again later; the
 //! dongle works without it.
 
-use crate::display::{I2cWrite, SCREEN_WIDTH};
+use crate::display::{I2cWrite, SCREEN_HEIGHT, SCREEN_WIDTH};
 use crate::frame::Frame;
 use crate::ssd1306::Display;
 use crate::{Dongle, Outcome, Status, APPROVE_PRESS_MS, PROFILES};
@@ -27,8 +27,10 @@ const RETRY_MS: u64 = 1_000;
 const BAR_STEP: usize = 4;
 const BAR_STEPS: u64 = ((SCREEN_WIDTH - 4) / BAR_STEP) as u64;
 
-// The request screen says "Hold 2 s".
+// The request screen says "Hold 2 s", and the layout below is for a 64-row
+// panel: on a 32-row one, the lower lines and the bar would be clipped.
 const _: () = assert!(APPROVE_PRESS_MS == 2000);
+const _: () = assert!(SCREEN_HEIGHT == 64);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum View {
@@ -97,7 +99,7 @@ impl<I: I2cWrite> Screen<I> {
     /// Brings the display in line with the dongle. Call it after every
     /// `receive` and `tick`. Returns when to call it again at the latest
     /// though the dongle has had nothing to do, if at all: when what is
-    /// shown runs out.
+    /// shown runs out, or when a write that failed may be tried again.
     pub fn update(&mut self, dongle: &mut Dongle, now_ms: u64) -> Option<u64> {
         if let Some(outcome) = dongle.take_outcome() {
             self.note = Some((View::Result(outcome), now_ms + RESULT_MS));
@@ -115,14 +117,22 @@ impl<I: I2cWrite> Screen<I> {
         if self.shown != Some(view) && now_ms >= self.retry_ms {
             let sent = match view {
                 View::Off => self.display.sleep(),
-                _ => self.display.show(&render(view)),
+                _ => self.display.show(render(view)),
             };
             self.shown = sent.is_ok().then_some(view);
             if sent.is_err() {
                 self.retry_ms = now_ms + RETRY_MS;
             }
         }
-        self.note.map(|(_, until)| until)
+        // Wake for whichever comes first: the note ending, or another
+        // attempt at a picture that did not reach the panel.
+        let pending = self.shown != Some(view);
+        match (self.note, pending) {
+            (Some((_, until)), true) => Some(until.min(self.retry_ms)),
+            (Some((_, until)), false) => Some(until),
+            (None, true) => Some(self.retry_ms),
+            (None, false) => None,
+        }
     }
 }
 
@@ -280,5 +290,50 @@ mod tests {
         s.update(&mut d, t);
         assert!(s.works());
         assert_eq!(on_panel(&s), Some(View::Request { profile: 1, bar: 0 }));
+    }
+
+    #[test]
+    fn a_failed_draw_is_retried_before_the_note_ends() {
+        let (mut d, mut s) = setup(false);
+        assert_eq!(s.update(&mut d, 0), Some(RETRY_MS));
+        assert!(!s.works());
+
+        s.bus().plugged.set(true);
+        assert_eq!(s.update(&mut d, RETRY_MS - 1), Some(RETRY_MS));
+        assert!(!s.works());
+        assert_eq!(s.update(&mut d, RETRY_MS), Some(READY_MS));
+        assert!(s.works());
+        assert_eq!(on_panel(&s), Some(View::Ready));
+    }
+
+    #[test]
+    fn a_failed_result_draw_is_retried_before_the_result_ends() {
+        let (mut d, mut s) = setup(true);
+        s.update(&mut d, 0);
+        d.receive(SIGN, 100);
+        s.update(&mut d, 100);
+        d.receive(b"FG2 CANCEL\n", 200);
+
+        s.bus().plugged.set(false);
+        assert_eq!(s.update(&mut d, 200), Some(200 + RETRY_MS));
+        assert!(!s.works());
+
+        s.bus().plugged.set(true);
+        assert_eq!(s.update(&mut d, 200 + RETRY_MS), Some(200 + RESULT_MS));
+        assert!(s.works());
+        assert_eq!(on_panel(&s), Some(View::Result(Outcome::Cancelled)));
+    }
+
+    #[test]
+    fn a_failed_sleep_is_retried_while_idle() {
+        let (mut d, mut s) = setup(true);
+        assert_eq!(s.update(&mut d, 0), Some(READY_MS));
+
+        s.bus().plugged.set(false);
+        assert_eq!(s.update(&mut d, READY_MS), Some(READY_MS + RETRY_MS));
+
+        s.bus().plugged.set(true);
+        assert_eq!(s.update(&mut d, READY_MS + RETRY_MS), None);
+        assert_eq!(on_panel(&s), None);
     }
 }

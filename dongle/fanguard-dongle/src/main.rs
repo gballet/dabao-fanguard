@@ -124,13 +124,21 @@ fn main() -> ! {
         log::warn!("no display answers on I2C bus 0; going on without one");
     }
     loop {
-        let received = if dongle.is_armed() {
-            rx.recv_timeout(SAMPLE).ok()
-        } else if let Some(at_ms) = wake_ms {
-            let now_ms = start.elapsed().as_millis() as u64;
-            rx.recv_timeout(Duration::from_millis(at_ms.saturating_sub(now_ms))).ok()
+        let wait = if dongle.is_armed() {
+            Some(SAMPLE)
         } else {
-            Some(rx.recv().expect("serial thread died"))
+            wake_ms.map(|at_ms| {
+                let now_ms = start.elapsed().as_millis() as u64;
+                Duration::from_millis(at_ms.saturating_sub(now_ms))
+            })
+        };
+        let received = match wait {
+            Some(wait) => match rx.recv_timeout(wait) {
+                Ok(text) => Some(text),
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
+                Err(mpsc::RecvTimeoutError::Disconnected) => panic!("serial thread died"),
+            },
+            None => Some(rx.recv().expect("serial thread died")),
         };
         let now_ms = start.elapsed().as_millis() as u64;
         let mut reply = String::new();

@@ -423,18 +423,19 @@ fi
 
 # ---- the screen: the simulator draws the display to a file. Right after
 # starting, the display is on, with the "fanguard ready" screen.
-screen_shown() { # file, first line, line count
+screen_shown() { # file, first line, line count, content pattern
 	[ "$(head -n 1 "$1" 2>/dev/null)" = "$2" ] && [ "$(wc -l <"$1")" -eq "$3" ] &&
-		grep -qx '.*ssd1306 128x64: display on, contrast 0x8f' "$1"
+		grep -qx '.*ssd1306 128x64: display on, contrast 0x8f' "$1" &&
+		grep -qE "$4" "$1"
 }
 "$DONGLE_SIM" "$W/s.seed" "$W/s.button" "$W/screen" </dev/null 2>"$W/screen.log"
-if screen_shown "$W/screen" "┌$(printf '─%.0s' $(seq 128))┐" 35; then
+if screen_shown "$W/screen" "┌$(printf '─%.0s' $(seq 128))┐" 35 '▀|▄|█'; then
 	ok "the simulator shows the screen in a file"
 else
 	fail "the simulator does not show the screen: $(cat "$W/screen.log")"
 fi
 FANGUARD_DONGLE_SCREEN=$W/screen.pbm "$DONGLE_SIM" "$W/s.seed" "$W/s.button" </dev/null 2>"$W/screen.log"
-if screen_shown "$W/screen.pbm" P1 131; then
+if screen_shown "$W/screen.pbm" P1 131 '^[01]*0[01]*$'; then
 	ok "... or as an image"
 else
 	fail "the simulator does not show the screen as an image: $(cat "$W/screen.log")"
