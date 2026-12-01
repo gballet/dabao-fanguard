@@ -13,7 +13,7 @@ of this repository). It reproduces the credential-collection stage of a
 DPRK-style npm supply-chain intrusion so
 that the defence can be exercised end to end: when `dabao-fanguard` watches
 `~/.ssh`, `~/.aws` or `~/.npmrc`, the hook's reads are denied and the demo
-prints `<blocked: EACCES>` instead of a hash.
+prints `<blocked: EPERM>` instead of a hash.
 
 The tradecraft modelled here is the kind publicly documented in campaigns
 such as **Contagious Interview** ("DeceptiveDevelopment"): a fake recruiter or
@@ -101,8 +101,9 @@ different mechanism and is not simulated here.
    never buffers them beyond the hash. The digest is printed for the bundled
    fixture; for any other scan root it is withheld unless
    `DABAO_DEMO_RAW_HASH=1`.
-5. Prints `sha256`, size and path. If a read is refused with `EACCES`, it
-   prints `<blocked: EACCES>` and keeps going — that is the defence working.
+5. Prints `sha256`, size and path. If a read is refused, it prints
+   `<blocked: EPERM>` (a denial by `dabao-fanguard`) or `<blocked: EACCES>`
+   (the file's own permissions) and keeps going — that is the defence working.
 
 The `prepare` hook passes `--home fixtures/fake-home`, so install-time runs are
 always pinned to the fixture. `DABAO_DEMO_HOME`, `DABAO_DEMO_ALLOW_REAL_HOME`
@@ -144,7 +145,7 @@ read (its SHA-256 stays withheld for a real home); deny it (or let the dongle
 timeout) and the row becomes:
 
 ```
-<blocked: EACCES>                                                    100  ~/.ssh/id_ed25519
+<blocked: EPERM>                                                     100  ~/.ssh/id_ed25519
 ```
 
 The hook does not retry, so one denial is enough to keep that file out of the
