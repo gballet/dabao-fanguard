@@ -131,7 +131,12 @@ size_t fg_build_request(const struct fg_request *req, char *out, size_t cap);
 /* The most of a path that the dongle takes, to show on its screen; must
  * match MAX_PATH in the firmware. */
 #define FG_DONGLE_PATH_MAX 200
-#define FG_DONGLE_CMD_MAX 512 /* room for any command */
+/* Room for any command. The firmware drops a line longer than its MAX_LINE
+ * (dongle/fanguard-dongle-core/src/lib.rs), and the request in it is never
+ * answered: this must not be more than that. The firmware on the dongle has
+ * to be as new as the daemon for the same reason, and because it does not
+ * take a command it does not know; see "Flash the board" in README.md. */
+#define FG_DONGLE_CMD_MAX 512
 
 /* SHA-256 of data into out[FG_DIGEST_LEN]. */
 void fg_sha256(struct fg_str data, uint8_t *out);
@@ -161,6 +166,7 @@ enum fg_dongle_event {
 	FG_DONGLE_DENIED,        /* the dongle gave up on the request */
 	FG_DONGLE_BAD_SIGNATURE, /* signed, but not by the enrolled key */
 	FG_DONGLE_PUBKEY,        /* the profile's public key was reported */
+	FG_DONGLE_ERROR,         /* the dongle did not take a command */
 };
 
 /* What the daemon is waiting to hear; lines about anything else are ignored. */
@@ -176,9 +182,11 @@ void fg_dongle_reset(void);
 /* Reads what the dongle sent. Consumes *bytes up to the first line that means
  * something given *expect, and returns what it means; call again until it
  * returns FG_DONGLE_NONE. A reported public key is stored in
- * pubkey_out[FG_PUBKEY_LEN]; without one (NULL), such a line means nothing. */
+ * pubkey_out[FG_PUBKEY_LEN]; without one (NULL), such a line means nothing.
+ * For FG_DONGLE_ERROR, *error_out is the reason that the dongle gives, to be
+ * used before the next call. */
 enum fg_dongle_event fg_dongle_feed(struct fg_str *bytes, const struct fg_dongle_expect *expect,
-				    uint8_t *pubkey_out);
+				    uint8_t *pubkey_out, struct fg_str *error_out);
 
 /* Reads a public key file (the key in hex) into out[FG_PUBKEY_LEN]. */
 bool fg_parse_pubkey(struct fg_str text, uint8_t *out);

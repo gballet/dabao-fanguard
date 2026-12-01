@@ -44,6 +44,8 @@ pub const Event = enum(c_uint) {
     bad_signature = c.FG_DONGLE_BAD_SIGNATURE,
     /// The dongle reported the public key of the expected profile.
     pubkey = c.FG_DONGLE_PUBKEY,
+    /// The dongle did not take a command.
+    err = c.FG_DONGLE_ERROR,
 };
 
 /// What the daemon is waiting to hear about.
@@ -62,10 +64,23 @@ fn parseHex(comptime n: usize, hex: []const u8) ?[n]u8 {
     return out;
 }
 
+/// The reason that the dongle gives for not taking a command, if that is
+/// what the line says. Its answer to a CANCEL while no request waits is left
+/// out: the daemon cancels every request it does not allow, also those that
+/// the dongle has answered itself.
+pub fn errorReason(line: []const u8) ?[]const u8 {
+    const prefix = magic ++ " ERR ";
+    if (!std.mem.startsWith(u8, line, prefix)) return null;
+    const reason = std.mem.trim(u8, line[prefix.len..], " \r");
+    if (reason.len == 0 or std.mem.eql(u8, reason, "nothing to cancel")) return null;
+    return reason;
+}
+
 /// What one line from the dongle means, given what is expected. Lines that
 /// are not well-formed, or that are about something else, mean nothing. A
 /// reported public key is stored in `pubkey_out`.
 pub fn classify(line: []const u8, expect: Expect, pubkey_out: ?*[pubkey_len]u8) Event {
+    if (errorReason(line) != null) return .err;
     var words = std.mem.tokenizeAny(u8, line, " \r");
     if (!std.mem.eql(u8, words.next() orelse return .none, magic)) return .none;
     const verb = words.next() orelse return .none;
@@ -212,6 +227,7 @@ export fn fg_dongle_feed(
     bytes: [*c]c.struct_fg_str,
     expect: [*c]const c.struct_fg_dongle_expect,
     pubkey_out: [*c]u8,
+    error_out: [*c]c.struct_fg_str,
 ) c.enum_fg_dongle_event {
     var in = slice(bytes.*);
     defer bytes.* = .{ .ptr = in.ptr, .len = in.len };
@@ -222,6 +238,11 @@ export fn fg_dongle_feed(
     };
     while (lines.next(&in)) |line| {
         const what = classify(line, e, if (pubkey_out != null) pubkey_out[0..pubkey_len] else null);
+        if (what == .err) {
+            // `line` is in `lines`, and stays as it is until the next call.
+            const reason = errorReason(line).?;
+            error_out.* = .{ .ptr = reason.ptr, .len = reason.len };
+        }
         if (what != .none) return @intFromEnum(what);
     }
     return c.FG_DONGLE_NONE;
@@ -325,11 +346,20 @@ test "malformed lines mean nothing" {
         "FG2 PUBKEY work " ++ kat_pubkey_hex ++ " extra",
         "FG2 PUBKEY " ++ kat_pubkey_hex,
         "FG2 PROFILE work",
-        "FG2 ERR unknown command",
+        "FG2 ERR",
+        "FG2 ERR nothing to cancel",
         "[INFO] some log line",
     }) |line| {
         try testing.expectEqual(Event.none, event(line, .{ .digest = &kat_digest, .pubkey = &kat_pubkey, .profile = "work" }));
     }
+}
+
+test "a command that the dongle did not take" {
+    // what a firmware from before SIGN carried a path answers to one that does
+    try testing.expectEqual(Event.err, event("FG2 ERR unknown command", signing));
+    try testing.expectEqual(Event.err, event("FG2 ERR line too long\r", .{ .profile = "work" }));
+    try testing.expectEqualStrings("line too long", errorReason("FG2 ERR line too long\r").?);
+    try testing.expectEqual(@as(?[]const u8, null), errorReason("FG2 ARMED " ++ kat_digest_hex));
 }
 
 test "lines are reassembled from pieces and overlong ones dropped" {
@@ -359,12 +389,18 @@ test "fg_dongle_feed stops at the first event and keeps the rest" {
         .profile = .{ .ptr = "work", .len = 4 },
     };
     var key: [pubkey_len]u8 = undefined;
-    try testing.expectEqual(@as(c_uint, c.FG_DONGLE_ARMED), fg_dongle_feed(&bytes, &expect, &key));
-    try testing.expectEqual(@as(c_uint, c.FG_DONGLE_APPROVED), fg_dongle_feed(&bytes, &expect, &key));
-    try testing.expectEqual(@as(c_uint, c.FG_DONGLE_PUBKEY), fg_dongle_feed(&bytes, &expect, &key));
+    var reason: c.struct_fg_str = undefined;
+    try testing.expectEqual(@as(c_uint, c.FG_DONGLE_ARMED), fg_dongle_feed(&bytes, &expect, &key, &reason));
+    try testing.expectEqual(@as(c_uint, c.FG_DONGLE_APPROVED), fg_dongle_feed(&bytes, &expect, &key, &reason));
+    try testing.expectEqual(@as(c_uint, c.FG_DONGLE_PUBKEY), fg_dongle_feed(&bytes, &expect, &key, &reason));
     try testing.expectEqualSlices(u8, &kat_pubkey, &key);
-    try testing.expectEqual(@as(c_uint, c.FG_DONGLE_NONE), fg_dongle_feed(&bytes, &expect, &key));
+    try testing.expectEqual(@as(c_uint, c.FG_DONGLE_NONE), fg_dongle_feed(&bytes, &expect, &key, &reason));
     try testing.expectEqual(@as(usize, 0), bytes.len);
+
+    const refusal = "FG2 ERR nothing to cancel\nFG2 ERR unknown command\n";
+    bytes = .{ .ptr = refusal.ptr, .len = refusal.len };
+    try testing.expectEqual(@as(c_uint, c.FG_DONGLE_ERROR), fg_dongle_feed(&bytes, &expect, &key, &reason));
+    try testing.expectEqualStrings("unknown command", slice(reason));
 }
 
 test "commands and the key file" {

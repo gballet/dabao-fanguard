@@ -529,6 +529,7 @@ struct dongle_reply {
 	bool denied;        /* the dongle gave up on the request */
 	bool bad_signature; /* signed by a key other than the expected one */
 	bool pubkey;        /* the dongle reported the key of the profile asked about */
+	bool error;         /* the dongle did not take a command */
 };
 
 static void dongle_close(void)
@@ -612,9 +613,9 @@ static void dongle_read(const struct fg_dongle_expect *expect, uint8_t *pubkey_o
 		dongle_close();
 		return;
 	}
-	struct fg_str bytes = { buf, (size_t)n };
+	struct fg_str bytes = { buf, (size_t)n }, reason;
 	for (;;) {
-		switch (fg_dongle_feed(&bytes, expect, pubkey_out)) {
+		switch (fg_dongle_feed(&bytes, expect, pubkey_out, &reason)) {
 		case FG_DONGLE_NONE: return;
 		case FG_DONGLE_ARMED: r->armed = true; break;
 		case FG_DONGLE_APPROVED: r->approved = true; break;
@@ -622,6 +623,14 @@ static void dongle_read(const struct fg_dongle_expect *expect, uint8_t *pubkey_o
 		case FG_DONGLE_DENIED: r->denied = true; break;
 		case FG_DONGLE_BAD_SIGNATURE: r->bad_signature = true; break;
 		case FG_DONGLE_PUBKEY: r->pubkey = true; break;
+		case FG_DONGLE_ERROR:
+			/* Said once: the command is repeated until it is taken. */
+			if (!r->error)
+				logmsg("dongle: it did not take a command (%s); if that goes on, its "
+				       "firmware is older than this fanguard: flash it again (see "
+				       "README.md)", esc_str(reason));
+			r->error = true;
+			break;
 		}
 	}
 }
@@ -892,7 +901,8 @@ static bool decide(const struct profile *p, struct fg_str path, const char *req,
 		if (stop)
 			why = "interrupted";
 		else if (left <= 0)
-			why = "the button was not touched in time";
+			why = dongle.error && !dongle.armed ? "the dongle did not take the request" :
+							      "the button was not touched in time";
 		else if (dongle_fd < 0)
 			why = "dongle not connected";
 		if (why)
