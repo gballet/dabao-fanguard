@@ -233,8 +233,9 @@ to be developed for, but it is a one-way step.
 All three files are needed the first time, and whenever `XOUS_REV` in
 `dongle/Containerfile` changes; they must come from the same build. Flash
 again after updating fanguard, too: a firmware older than the daemon may not
-know what the daemon sends it (one from before the path was shown on the
-screen refuses every request, which is then denied when its time is up). If
+know what the daemon sends it. One from before the path was shown on the
+screen takes no request: each is denied when its time is up, and fanguard's
+log says that the dongle did not take a command. If
 the dongle does not show up, the firmware's log is on the board's serial pins
 (PB14 sends, PB13 receives; 3.3 V, 1000000 baud). To go back to the stock
 firmware, flash the images from

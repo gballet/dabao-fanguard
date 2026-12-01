@@ -43,6 +43,7 @@ echo SECRET-vault >"$D/secret"
 echo SECRET-refused >"$D/refused"
 echo SECRET-snoop >"$D/snoop"
 echo SECRET-late >"$D/late"
+echo SECRET-short >"$D/id" # a path that fits the dongle's screen
 cp /bin/echo "$D/say"
 printf '#!/bin/sh\necho script-ran\n' >"$D/run.sh"
 chmod 755 "$D/run.sh"
@@ -113,6 +114,23 @@ button() { # name, then pairs of seconds: wait, hold down
 }
 hold() { button "$1" "$2" 2.4; } # name, seconds from now: long enough to approve
 tap() { button "$1" "$2" 0.3; }  # name, seconds from now: a short press
+# The picture of a dongle that is asked, as the daemon asks, to sign with the
+# key for "personal" and to show this path (none if empty): $W/ref.screen.
+ref_screen() {
+	echo 0 >"$W/ref.button"
+	(printf 'FG2 SIGN personal %064d %s\n' 0 "$(printf %s "$1" | od -An -v -tx1 | tr -d ' \n')"
+		sleep 0.5) | "$DONGLE_SIM" "$W/ref.seed" "$W/ref.button" "$W/ref.screen" |
+		grep -q '^FG2 ARMED '
+}
+path_row() { sed -n '18,21p' "$1"; } # of a picture: y 32 to 39, where the path is written
+lit() { grep -qE '▀|▄|█'; }          # stdin: rows of a picture, with a pixel that is on
+shows_ref() { # name: that dongle's screen comes to show the picture in $W/ref.screen
+	for _ in $(seq 25); do
+		cmp -s "$W/$1.screen" "$W/ref.screen" && return
+		sleep 0.2
+	done
+	return 1
+}
 start() { # log name, dongle name, key directory
 	log=$W/$1.log
 	"$FANGUARD" -a $APPROVER -t 6 --dongle "$W/$2.tty" --key-dir "$W/$3" \
@@ -167,8 +185,18 @@ fi
 stop_sim
 
 start_sim a
-tap a 0.5
-if enroll 5 personal tap || [ -e "$W/keys/personal.pub" ]; then
+# Enrolling asks for a signature without a path: the dongle shows the request,
+# with the row of the path dark.
+ref_screen ""
+enroll 5 personal tap &
+ENROLL_PID=$!
+if shows_ref a && ! path_row "$W/a.screen" | lit; then
+	ok "a request without a path leaves its row of the screen dark"
+else
+	fail "a request without a path: the screen does not show it with a dark row"
+fi
+tap a 0
+if wait $ENROLL_PID || [ -e "$W/keys/personal.pub" ]; then
 	fail "enrolling with a short press: a key was stored"
 else
 	ok "enrolling with a short press stores nothing"
@@ -199,20 +227,23 @@ hold a 0.5
 allowed "holding the button down allows" SECRET-vault as_user cat "$D/secret"
 wait $PRESS_PID
 
-# While a request waits, the dongle's screen shows the path of the file: the
-# row it is written in (y 32 to 39, lines 18 to 21 of the picture) is lit,
-# which it is not for a request without a path.
-as_user cat "$D/secret" >/dev/null 2>&1 &
-ASK_PID=$!
-sleep 1
-if sed -n '18,21p' "$W/a.screen" 2>/dev/null | grep -qE '▀|▄|█'; then
-	ok "the dongle's screen shows the path of the file"
+# While a request waits, the dongle's screen shows the path of the file in a
+# row of its own: the picture is that of a dongle asked to show this path,
+# and no other. The path of "id" is short enough to stand still.
+if ref_screen "$D/id" && path_row "$W/ref.screen" | lit; then
+	as_user cat "$D/id" >/dev/null 2>&1 &
+	ASK_PID=$!
+	if shows_ref a; then
+		ok "the dongle's screen shows the path of the file"
+	else
+		fail "the dongle's screen does not show the path of the file"
+	fi
+	hold a 0 # answer it, rather than wait for its time to be up
+	wait $ASK_PID
+	wait $PRESS_PID
 else
-	fail "the dongle's screen does not show the path of the file"
+	fail "the simulator does not draw the path it is given"
 fi
-tap a 0 # answer it, rather than wait for its time to be up
-wait $ASK_PID
-wait $PRESS_PID
 tap a 0.5
 denied_at_once "a short press denies" as_user cat "$D/secret"
 wait $PRESS_PID
@@ -402,7 +433,7 @@ cp -p "$W/keys/personal.pub" "$W/keys/work.pub" "$H/keys/" # root's files, in th
 start_sim a
 refused "keys in a folder another user can write are refused" "dongle key $H/keys/[a-z]*.pub $NP" \
 	keydir --dongle "$W/a.tty" --key-dir "$H/keys" --config "$W/protected.json"
-press a 1
+hold a 1
 refused "enrolling into a folder another user can write is refused" \
 	"dongle key $H/keys-new/personal.pub $NP" enroll-userdir --dongle "$W/a.tty" \
 	--key-dir "$H/keys-new" --enroll personal
@@ -423,7 +454,7 @@ start_sim a
 start replug a keys
 stop_sim
 start_sim a open
-press a 1
+hold a 1
 denied "a dongle that comes back writable by others is not used" as_user cat "$D/secret"
 wait $PRESS_PID
 stop_fanguard
