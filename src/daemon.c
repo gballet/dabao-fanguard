@@ -720,7 +720,7 @@ static int enroll(const char *name)
 	}
 	if (getrandom(challenge, sizeof challenge, 0) != (ssize_t)sizeof challenge)
 		return 1;
-	len = fg_dongle_sign_cmd(profile, challenge, cmd, sizeof cmd);
+	len = fg_dongle_sign_cmd(profile, challenge, (struct fg_str){ "", 0 }, cmd, sizeof cmd);
 	expect = (struct fg_dongle_expect){ .digest = challenge, .pubkey = pubkey };
 	fprintf(stderr, "Hold the dongle's button down for 2 seconds to confirm "
 			"(within %d seconds)...\n", cfg.timeout_s);
@@ -845,8 +845,9 @@ static void exec_approver(int in_fd, const char *mode, const char *profile)
 
 /* May the file of profile p that req describes be accessed? Only the dongle
  * can say yes: with its button held down, it signs with p's key. A short
- * press denies, and so can the approver, which shows the request. */
-static bool decide(const struct profile *p, const char *req, size_t reqlen)
+ * press denies, and so can the approver, which shows the request. The dongle
+ * gets the file's path as well, for its own screen. */
+static bool decide(const struct profile *p, struct fg_str path, const char *req, size_t reqlen)
 {
 	if (!dongle_ready()) {
 		logmsg("  -> DENIED (dongle not connected)");
@@ -855,7 +856,7 @@ static bool decide(const struct profile *p, const char *req, size_t reqlen)
 	uint8_t digest[FG_DIGEST_LEN];
 	char sign_cmd[FG_DONGLE_CMD_MAX];
 	fg_sha256((struct fg_str){ req, reqlen }, digest);
-	size_t sign_len = fg_dongle_sign_cmd(cstr(p->name), digest, sign_cmd, sizeof sign_cmd);
+	size_t sign_len = fg_dongle_sign_cmd(cstr(p->name), digest, path, sign_cmd, sizeof sign_cmd);
 	struct fg_dongle_expect expect = { .digest = digest, .pubkey = p->pubkey };
 
 	int in[2];
@@ -1105,7 +1106,7 @@ static void handle_event(const struct pending *ev)
 	fg_escape(path_s, e_path, sizeof e_path);
 	fg_escape(exe_s, e_exe, sizeof e_exe);
 	logmsg("request: %s %s (profile %s) by pid %d (%s)", op, e_path, p->name, ev->pid, e_exe);
-	bool allow = decide(p, req, n);
+	bool allow = decide(p, path_s, req, n);
 	respond(p, ev->fd, allow);
 
 	if (!allow)

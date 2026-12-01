@@ -83,7 +83,9 @@ FPID=
 start_sim() { # name [open]: the dongle with keys $W/NAME.seed appears as $W/NAME.tty
 	echo 0 >"$W/$1.button"
 	rm -f "$W/$1.tty"
-	socat "PTY,link=$W/$1.tty,raw,echo=0" "EXEC:$DONGLE_SIM $W/$1.seed $W/$1.button" &
+	# Its screen is drawn to $W/NAME.screen.
+	FANGUARD_DONGLE_SCREEN="$W/$1.screen" \
+		socat "PTY,link=$W/$1.tty,raw,echo=0" "EXEC:$DONGLE_SIM $W/$1.seed $W/$1.button" &
 	SIM_PID=$!
 	for _ in $(seq 25); do
 		if [ -e "$W/$1.tty" ]; then
@@ -195,6 +197,21 @@ start_sim a
 start approve a keys
 hold a 0.5
 allowed "holding the button down allows" SECRET-vault as_user cat "$D/secret"
+wait $PRESS_PID
+
+# While a request waits, the dongle's screen shows the path of the file: the
+# row it is written in (y 32 to 39, lines 18 to 21 of the picture) is lit,
+# which it is not for a request without a path.
+as_user cat "$D/secret" >/dev/null 2>&1 &
+ASK_PID=$!
+sleep 1
+if sed -n '18,21p' "$W/a.screen" 2>/dev/null | grep -qE '▀|▄|█'; then
+	ok "the dongle's screen shows the path of the file"
+else
+	fail "the dongle's screen does not show the path of the file"
+fi
+tap a 0 # answer it, rather than wait for its time to be up
+wait $ASK_PID
 wait $PRESS_PID
 tap a 0.5
 denied_at_once "a short press denies" as_user cat "$D/secret"

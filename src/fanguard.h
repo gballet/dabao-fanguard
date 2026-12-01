@@ -128,7 +128,10 @@ size_t fg_build_request(const struct fg_request *req, char *out, size_t cap);
 
 /* The command without arguments; see dongle/fanguard-dongle-core. */
 #define FG_DONGLE_CANCEL "FG2 CANCEL\n"
-#define FG_DONGLE_CMD_MAX 128 /* room for any command */
+/* The most of a path that the dongle takes, to show on its screen; must
+ * match MAX_PATH in the firmware. */
+#define FG_DONGLE_PATH_MAX 200
+#define FG_DONGLE_CMD_MAX 512 /* room for any command */
 
 /* SHA-256 of data into out[FG_DIGEST_LEN]. */
 void fg_sha256(struct fg_str data, uint8_t *out);
@@ -142,9 +145,12 @@ size_t fg_hex(struct fg_str bytes, char *out, size_t cap);
 size_t fg_key_path(struct fg_str dir, struct fg_str profile, char *out, size_t cap);
 
 /* Each writes a command for the dongle into out and returns its length, or 0
- * if it does not fit: sign digest[FG_DIGEST_LEN] with the profile's key;
- * report the profile's public key. */
-size_t fg_dongle_sign_cmd(struct fg_str profile, const uint8_t *digest, char *out, size_t cap);
+ * if it does not fit: sign digest[FG_DIGEST_LEN] with the profile's key,
+ * showing path meanwhile (the end of it after "..." if it is longer than
+ * FG_DONGLE_PATH_MAX; nothing if it is empty); report the profile's public
+ * key. */
+size_t fg_dongle_sign_cmd(struct fg_str profile, const uint8_t *digest, struct fg_str path, char *out,
+			  size_t cap);
 size_t fg_dongle_pubkey_cmd(struct fg_str profile, char *out, size_t cap);
 
 enum fg_dongle_event {

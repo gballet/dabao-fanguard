@@ -162,11 +162,41 @@ export fn fg_key_path(dir: c.struct_fg_str, profile: c.struct_fg_str, out: [*c]u
     return path.len;
 }
 
-export fn fg_dongle_sign_cmd(profile: c.struct_fg_str, digest: [*c]const u8, out: [*c]u8, cap: usize) usize {
-    const cmd = std.fmt.bufPrint(out[0..cap], magic ++ " SIGN {s} {x}\n", .{
-        slice(profile), digest[0..digest_len],
-    }) catch return 0;
+export fn fg_dongle_sign_cmd(
+    profile: c.struct_fg_str,
+    digest: [*c]const u8,
+    path: c.struct_fg_str,
+    out: [*c]u8,
+    cap: usize,
+) usize {
+    var buf: [path_max]u8 = undefined;
+    const shown = shortenPath(slice(path), &buf);
+    const cmd = (if (shown.len == 0)
+        std.fmt.bufPrint(out[0..cap], magic ++ " SIGN {s} {x}\n", .{ slice(profile), digest[0..digest_len] })
+    else
+        std.fmt.bufPrint(out[0..cap], magic ++ " SIGN {s} {x} {x}\n", .{
+            slice(profile), digest[0..digest_len], shown,
+        })) catch return 0;
     return cmd.len;
+}
+
+/// The most of a path that the dongle takes; must match the firmware.
+const path_max = c.FG_DONGLE_PATH_MAX;
+
+comptime {
+    // "FG2 SIGN <profile> <digest> <path>\n", each byte of digest and path as two hex digits
+    std.debug.assert(c.FG_DONGLE_CMD_MAX >= magic.len + " SIGN ".len + c.FG_PROFILE_MAX + 1 +
+        2 * digest_len + 1 + 2 * path_max + 1);
+}
+
+/// A path as the dongle's screen gets it: whole if it is short enough, or
+/// else its end, where the file's name is, after "...".
+fn shortenPath(path: []const u8, buf: *[path_max]u8) []const u8 {
+    if (path.len <= path_max) return path;
+    const mark = "...";
+    buf[0..mark.len].* = mark.*;
+    @memcpy(buf[mark.len..], path[path.len - (path_max - mark.len) ..]);
+    return buf;
 }
 
 export fn fg_dongle_pubkey_cmd(profile: c.struct_fg_str, out: [*c]u8, cap: usize) usize {
@@ -340,9 +370,24 @@ test "fg_dongle_feed stops at the first event and keeps the rest" {
 test "commands and the key file" {
     var buf: [c.FG_DONGLE_CMD_MAX]u8 = undefined;
     const work: c.struct_fg_str = .{ .ptr = "work", .len = 4 };
-    var n = fg_dongle_sign_cmd(work, &kat_digest, &buf, buf.len);
+    const none: c.struct_fg_str = .{ .ptr = "", .len = 0 };
+    var n = fg_dongle_sign_cmd(work, &kat_digest, none, &buf, buf.len);
     try testing.expectEqualStrings("FG2 SIGN work " ++ kat_digest_hex ++ "\n", buf[0..n]);
-    try testing.expectEqual(@as(usize, 0), fg_dongle_sign_cmd(work, &kat_digest, &buf, 20));
+    try testing.expectEqual(@as(usize, 0), fg_dongle_sign_cmd(work, &kat_digest, none, &buf, 20));
+
+    // the path of the file goes along, as hex: it may hold any byte
+    n = fg_dongle_sign_cmd(work, &kat_digest, .{ .ptr = "/a b\n", .len = 5 }, &buf, buf.len);
+    try testing.expectEqualStrings("FG2 SIGN work " ++ kat_digest_hex ++ " 2f6120620a\n", buf[0..n]);
+
+    // of a path that is too long, its end: "..." and the last 197 bytes
+    const long = "/" ++ "d" ** 250 ++ "/name";
+    n = fg_dongle_sign_cmd(work, &kat_digest, .{ .ptr = long, .len = long.len }, &buf, buf.len);
+    const start = "FG2 SIGN work " ++ kat_digest_hex ++ " ";
+    try testing.expectEqual(start.len + 2 * path_max + 1, n);
+    var shown: [path_max]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&shown, buf[start.len .. n - 1]);
+    try testing.expectEqualStrings("..." ++ "d" ** 192 ++ "/name", &shown);
+
     n = fg_dongle_pubkey_cmd(work, &buf, buf.len);
     try testing.expectEqualStrings("FG2 PUBKEY work\n", buf[0..n]);
     n = fg_key_path(.{ .ptr = "/etc/fanguard", .len = 13 }, work, &buf, buf.len);
