@@ -298,7 +298,7 @@ function hashFile(file, rawHashes) {
     stream.on('data', (chunk) => {
       if (!hash) {
         // Withholding the digest: one chunk is enough to prove the read
-        // succeeded (or to surface EACCES), so do not drain the whole file.
+        // succeeded (or to surface a refusal), so do not drain the whole file.
         stream.destroy();
         settle({ status: 'hashed', size, sha256: null });
         return;
@@ -321,7 +321,7 @@ function hashFile(file, rawHashes) {
     stream.on('error', (error) => {
       const code = error && error.code;
       if (code === 'EACCES' || code === 'EPERM') {
-        settle({ status: 'blocked', size });
+        settle({ status: 'blocked', size, code });
       } else if (code === 'ENOENT') {
         settle({ status: 'vanished', size: null });
       } else {
@@ -348,7 +348,7 @@ function formatRow(result, home) {
     return `${digest.padEnd(DIGEST_WIDTH)}  ${String(result.size).padStart(SIZE_WIDTH)}  ${shown}`;
   }
   if (result.status === 'blocked') {
-    return `${'<blocked: EACCES>'.padEnd(DIGEST_WIDTH)}  ${String(result.size ?? '?').padStart(SIZE_WIDTH)}  ${shown}`;
+    return `${`<blocked: ${result.code}>`.padEnd(DIGEST_WIDTH)}  ${String(result.size ?? '?').padStart(SIZE_WIDTH)}  ${shown}`;
   }
   if (result.status === 'too-large') {
     return `${'<not hashed: over size cap>'.padEnd(DIGEST_WIDTH)}  ${String(result.size).padStart(SIZE_WIDTH)}  ${shown}`;
@@ -542,8 +542,9 @@ async function main() {
   console.log(rule);
 
   if (summary.blocked > 0) {
-    console.log(' A "blocked" row means the read was refused (EACCES). If dabao-fanguard');
-    console.log(' is watching that path, this is the defence working as intended.');
+    console.log(' A "blocked" row means the read was refused. EPERM is what a denial by');
+    console.log(' dabao-fanguard gives: the defence working as intended. EACCES is the');
+    console.log(" file's own permissions.");
   }
 }
 

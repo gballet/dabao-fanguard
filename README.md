@@ -367,7 +367,7 @@ harvester, used to exercise the daemon rather than to ship anything. Its
 of credential-shaped files, and contains no network code: nothing leaves the
 machine. The real `$HOME` is opt-in. Run the safe demo, or watch `~/.ssh` and
 opt in to the real home to see the daemon raise requests and the hook report
-`<blocked: EACCES>` for every denial:
+`<blocked: EPERM>` for every denial:
 
 ```sh
 cd demo/npm-credential-hook
