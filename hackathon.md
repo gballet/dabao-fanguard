@@ -9,6 +9,10 @@ held by the kernel until the board's button is held down for 2 seconds. The
 board shows which file is asked for on its own screen, and signs the approval
 with a key that never leaves the chip.
 
+## Demo
+
+A video of the demo can be found [here](https://drive.google.com/file/d/164i9Q0zszeqQkf5JvcjpVmRutGBDGJiO/view?usp=sharing)
+
 ## The problem
 
 Any program you run can read your keys: `~/.ssh/id_ed25519`,
