@@ -150,10 +150,10 @@ size_t fg_hex(struct fg_str bytes, char *out, size_t cap);
 size_t fg_key_path(struct fg_str dir, struct fg_str profile, char *out, size_t cap);
 
 /* Each writes a command for the dongle into out and returns its length, or 0
- * if it does not fit: sign digest[FG_DIGEST_LEN] with the profile's key,
- * showing path meanwhile (the end of it after "..." if it is longer than
- * FG_DONGLE_PATH_MAX; nothing if it is empty); report the profile's public
- * key. */
+ * if it does not fit: sign digest[FG_DIGEST_LEN] and path with the profile's
+ * key, showing path meanwhile (the end of it after "..." if it is longer
+ * than FG_DONGLE_PATH_MAX; nothing if it is empty); report the profile's
+ * public key. */
 size_t fg_dongle_sign_cmd(struct fg_str profile, const uint8_t *digest, struct fg_str path, char *out,
 			  size_t cap);
 size_t fg_dongle_pubkey_cmd(struct fg_str profile, char *out, size_t cap);
@@ -173,6 +173,8 @@ enum fg_dongle_event {
 struct fg_dongle_expect {
 	const uint8_t *digest;  /* the request to sign, [FG_DIGEST_LEN]; or NULL */
 	const uint8_t *pubkey;  /* its signature must verify under this key */
+	struct fg_str path;     /* and cover this path: the one that
+				 * fg_dongle_sign_cmd() was given with digest */
 	struct fg_str profile;  /* for PUBKEY: the profile asked about */
 };
 
