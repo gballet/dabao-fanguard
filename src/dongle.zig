@@ -4,10 +4,11 @@
 //! the `fg_*` exports declared in fanguard.h.
 //!
 //! The dongle has a key for each profile and signs `context ++
-//! SHA-256(request)` with the Ed25519 key of the profile that the command
-//! names. An answer only counts if it names the digest of the request being
-//! decided and its signature verifies under the public key enrolled for the
-//! request's profile.
+//! SHA-256(request) ++ path` with the Ed25519 key of the profile that the
+//! command names; `path` is the path it was given to show. An answer only
+//! counts if it names the digest of the request being decided and its
+//! signature verifies, over that digest and the path sent with it, under the
+//! public key enrolled for the request's profile.
 
 const std = @import("std");
 const c = @import("fanguard_h");
@@ -53,6 +54,9 @@ pub const Expect = struct {
     /// The request to sign, and the key its signature must verify under.
     digest: ?*const [digest_len]u8 = null,
     pubkey: ?*const [pubkey_len]u8 = null,
+    /// The path that the signature must cover: what SIGN carried, which is
+    /// what the dongle showed.
+    path: []const u8 = "",
     /// The profile a PUBKEY line must name.
     profile: []const u8 = "",
 };
@@ -106,17 +110,26 @@ pub fn classify(line: []const u8, expect: Expect, pubkey_out: ?*[pubkey_len]u8) 
     if (std.mem.eql(u8, verb, "SIG")) {
         const sig = parseHex(sig_len, words.next() orelse return .none) orelse return .none;
         if (words.next() != null) return .none;
-        return if (verify(want, &sig, expect.pubkey orelse return .bad_signature)) .approved else .bad_signature;
+        const key = expect.pubkey orelse return .bad_signature;
+        return if (verify(want, expect.path, &sig, key)) .approved else .bad_signature;
     }
     return .none;
 }
 
-fn verify(digest: *const [digest_len]u8, sig: *const [sig_len]u8, pubkey: *const [pubkey_len]u8) bool {
+fn verify(
+    digest: *const [digest_len]u8,
+    path: []const u8,
+    sig: *const [sig_len]u8,
+    pubkey: *const [pubkey_len]u8,
+) bool {
+    if (path.len > path_max) return false;
     const key = Ed25519.PublicKey.fromBytes(pubkey.*) catch return false;
-    var msg: [context.len + digest_len]u8 = undefined;
-    msg[0..context.len].* = context.*;
-    msg[context.len..].* = digest.*;
-    Ed25519.Signature.fromBytes(sig.*).verify(&msg, key) catch return false;
+    var buf: [context.len + digest_len + path_max]u8 = undefined;
+    buf[0..context.len].* = context.*;
+    buf[context.len..][0..digest_len].* = digest.*;
+    @memcpy(buf[context.len + digest_len ..][0..path.len], path);
+    const msg = buf[0 .. context.len + digest_len + path.len];
+    Ed25519.Signature.fromBytes(sig.*).verify(msg, key) catch return false;
     return true;
 }
 
@@ -231,9 +244,11 @@ export fn fg_dongle_feed(
 ) c.enum_fg_dongle_event {
     var in = slice(bytes.*);
     defer bytes.* = .{ .ptr = in.ptr, .len = in.len };
+    var shown: [path_max]u8 = undefined;
     const e: Expect = .{
         .digest = if (expect.*.digest != null) expect.*.digest[0..digest_len] else null,
         .pubkey = if (expect.*.pubkey != null) expect.*.pubkey[0..pubkey_len] else null,
+        .path = shortenPath(slice(expect.*.path), &shown),
         .profile = slice(expect.*.profile),
     };
     while (lines.next(&in)) |line| {
@@ -292,6 +307,26 @@ fn event(line: []const u8, expect: Expect) Event {
 test "a signature from the firmware verifies" {
     try testing.expectEqual(Event.approved, event(kat_line, signing));
     try testing.expectEqual(Event.approved, event(kat_line ++ "\r", signing));
+}
+
+// The same vector as known_answer in the firmware's tests, for the path
+// /home/me/.ssh/id_ed25519.
+const kat_path = "/home/me/.ssh/id_ed25519";
+const kat_path_line = "FG2 SIG " ++ kat_digest_hex ++
+    " a95c1fd405f8db78773a0c902ca4b392cb23979c42ed35dfef9cd16cdf169e6e" ++
+    "dd09d96e900dbb9d1bc6240b0a704f108cc0756073db4f599c993511df281b05";
+
+test "the signature covers the path that the dongle was given" {
+    const for_path: Expect = .{ .digest = &kat_digest, .pubkey = &kat_pubkey, .path = kat_path };
+    try testing.expectEqual(Event.approved, event(kat_path_line, for_path));
+    // a signature for no path, or for another, does not allow this one
+    try testing.expectEqual(Event.bad_signature, event(kat_line, for_path));
+    try testing.expectEqual(Event.bad_signature, event(kat_path_line, signing));
+    try testing.expectEqual(Event.bad_signature, event(kat_path_line, .{
+        .digest = &kat_digest,
+        .pubkey = &kat_pubkey,
+        .path = "/home/me/.ssh/id_ed25518",
+    }));
 }
 
 test "a signature is refused under another key, or when altered" {
@@ -386,6 +421,7 @@ test "fg_dongle_feed stops at the first event and keeps the rest" {
     const expect: c.struct_fg_dongle_expect = .{
         .digest = &kat_digest,
         .pubkey = &kat_pubkey,
+        .path = .{ .ptr = "", .len = 0 },
         .profile = .{ .ptr = "work", .len = 4 },
     };
     var key: [pubkey_len]u8 = undefined;
@@ -401,6 +437,21 @@ test "fg_dongle_feed stops at the first event and keeps the rest" {
     bytes = .{ .ptr = refusal.ptr, .len = refusal.len };
     try testing.expectEqual(@as(c_uint, c.FG_DONGLE_ERROR), fg_dongle_feed(&bytes, &expect, &key, &reason));
     try testing.expectEqualStrings("unknown command", slice(reason));
+
+    // Of a path too long for the dongle, the signature covers what the dongle
+    // was given: "..." and the end, as in "commands and the key file" below.
+    const long = "/" ++ "d" ** 250 ++ "/name";
+    const signed = "FG2 SIG " ++ kat_digest_hex ++
+        " 9a4bad2e6122fcbe2ad12b25ecf0459a4f4b8c4e35cbb5bc8a98ff8fd0a8c569" ++
+        "8b829287b0fe42e206124bb3c6fee2b1327197875d8c586b4cea13318fc3df0d\n";
+    const for_long: c.struct_fg_dongle_expect = .{
+        .digest = &kat_digest,
+        .pubkey = &kat_pubkey,
+        .path = .{ .ptr = long, .len = long.len },
+        .profile = .{ .ptr = "", .len = 0 },
+    };
+    bytes = .{ .ptr = signed.ptr, .len = signed.len };
+    try testing.expectEqual(@as(c_uint, c.FG_DONGLE_APPROVED), fg_dongle_feed(&bytes, &for_long, &key, &reason));
 }
 
 test "commands and the key file" {

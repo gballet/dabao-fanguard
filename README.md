@@ -154,11 +154,11 @@ its own on the dongle; see [Profiles](#profiles).
 
 The dongle is a [Dabao](https://baochip.com/) board running a small
 [Xous](https://github.com/betrusted-io/xous-core/) app (`dongle/`). For every
-request the daemon sends it the SHA-256 of the request and the name of the
-file's profile. The button answers:
+request the daemon sends it the SHA-256 of the request, the path of the file
+and the name of the file's profile. The button answers:
 
-- **held down for 2 seconds, it approves**: the dongle signs that hash with
-  the Ed25519 key it holds for that profile;
+- **held down for 2 seconds, it approves**: the dongle signs that hash and
+  that path with the Ed25519 key it holds for that profile;
 - **pressed briefly, it denies**, at once.
 
 The dongle generated its keys itself. The daemon allows the access only if
@@ -235,7 +235,8 @@ All three files are needed the first time, and whenever `XOUS_REV` in
 again after updating fanguard, too: a firmware older than the daemon may not
 know what the daemon sends it. One from before the path was shown on the
 screen takes no request: each is denied when its time is up, and fanguard's
-log says that the dongle did not take a command. If
+log says that the dongle did not take a command. One from before the path
+was signed answers, but its signatures are refused. If
 the dongle does not show up, the firmware's log is on the board's serial pins
 (PB14 sends, PB13 receives; 3.3 V, 1000000 baud). To go back to the stock
 firmware, flash the images from
@@ -306,8 +307,10 @@ there is nothing to switch.
 
 - With a screen, the dongle shows the path of the file as the daemon gave
   it, where no program of the user's can reach: the dongle's device is
-  root's alone. The dongle cannot check that path against the hash it signs,
-  so it is the daemon's word. Without a screen, the user learns which file is
+  root's alone. Its signature covers that path, so it allows the file that
+  was on the screen and no other. That this is the file being opened is
+  still the daemon's word: the dongle sees a path and a hash, not the
+  access. Without a screen, the user learns which file is
   asked for from the dialog on the host alone, and a program running as the
   same user could cover or imitate that dialog. Either way, approving says
   "someone held the button down for the request that was pending", as with

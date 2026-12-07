@@ -866,7 +866,7 @@ static bool decide(const struct profile *p, struct fg_str path, const char *req,
 	char sign_cmd[FG_DONGLE_CMD_MAX];
 	fg_sha256((struct fg_str){ req, reqlen }, digest);
 	size_t sign_len = fg_dongle_sign_cmd(cstr(p->name), digest, path, sign_cmd, sizeof sign_cmd);
-	struct fg_dongle_expect expect = { .digest = digest, .pubkey = p->pubkey };
+	struct fg_dongle_expect expect = { .digest = digest, .pubkey = p->pubkey, .path = path };
 
 	int in[2];
 	pid_t pid = -1;
@@ -948,7 +948,8 @@ static bool decide(const struct profile *p, struct fg_str path, const char *req,
 			} else if (dongle.refused) {
 				why = "denied with the button";
 			} else if (dongle.bad_signature) {
-				why = "signed by a key that is not the enrolled one";
+				why = "the dongle's signature does not verify: not the enrolled key, "
+				      "or a firmware older than this fanguard";
 			} else if (dongle.denied) {
 				why = "the dongle gave up";
 			}

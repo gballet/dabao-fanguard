@@ -20,15 +20,18 @@
 //! anything else                         FG2 ERR <reason>
 //! ```
 //!
-//! `<digest>` is the SHA-256 of the daemon's request (64 hex digits). The
-//! signature is Ed25519 over `CONTEXT || digest`, with the key of the profile
-//! that `SIGN` named; the fixed context means these keys can never sign
-//! anything but a fanguard approval.
-//!
+//! `<digest>` is the SHA-256 of the daemon's request (64 hex digits).
 //! `<path>` is the path of the file that the request is about, as hex, at
-//! most `MAX_PATH` bytes of it. The dongle shows it on its screen while the
-//! request waits, and does nothing else with it: it cannot tell whether the
-//! digest is of a request for that file, and takes the daemon's word for it.
+//! most `MAX_PATH` bytes of it; a `SIGN` without one has the empty path. The
+//! dongle shows the path on its screen while the request waits.
+//!
+//! The signature is Ed25519 over `CONTEXT || digest || path`, with the key of
+//! the profile that `SIGN` named. The fixed context means these keys can
+//! never sign anything but a fanguard approval. The path means that a
+//! signature approves the file that the screen showed and no other: the
+//! daemon checks it against the path it sent. What the dongle cannot tell is
+//! whether the digest is of a request for that file, or whether that file is
+//! the one being opened: for both it takes the daemon's word.
 //!
 //! The button answers one request per press. Holding it down for
 //! `APPROVE_PRESS_MS` approves: the dongle signs. Letting go sooner denies.
@@ -70,8 +73,11 @@ struct Armed {
     /// Index of the profile whose key is to sign.
     profile: usize,
     digest: [u8; DIGEST_LEN],
-    /// The path to show, in printable ASCII; empty if the host gave none.
-    path: String,
+    /// The path as `SIGN` gave it, which the signature covers; empty if it
+    /// gave none.
+    path: Vec<u8>,
+    /// The path as the screen shows it, in printable ASCII.
+    shown: String,
     since_ms: u64,
     deadline_ms: u64,
     /// The button is down, bounce filtered out. Taken to be down when the
@@ -152,7 +158,7 @@ impl Dongle {
             Some(a) => Status::Waiting {
                 request: a.request,
                 profile: a.profile,
-                path: &a.path,
+                path: &a.shown,
                 waited_ms: now_ms.saturating_sub(a.since_ms),
                 held_ms: a.pressed_ms.map(|since| now_ms.saturating_sub(since)),
             },
@@ -218,9 +224,10 @@ impl Dongle {
         // `pressed`, too: time during which the button may already be coming
         // up does not count towards an approval.
         if pressed && armed.pressed_ms.is_some_and(|since| now_ms - since >= APPROVE_PRESS_MS) {
-            let mut msg = [0u8; CONTEXT.len() + DIGEST_LEN];
-            msg[..CONTEXT.len()].copy_from_slice(CONTEXT);
-            msg[CONTEXT.len()..].copy_from_slice(&armed.digest);
+            let mut msg = Vec::with_capacity(CONTEXT.len() + DIGEST_LEN + armed.path.len());
+            msg.extend_from_slice(CONTEXT);
+            msg.extend_from_slice(&armed.digest);
+            msg.extend_from_slice(&armed.path);
             let sig = self.keys[armed.profile].sk.sign(msg, None);
             out.push_str("FG2 SIG ");
             push_hex(&mut out, &armed.digest);
@@ -260,13 +267,15 @@ impl Dongle {
                     out.push_str("FG2 ERR bad profile or digest\n");
                     return;
                 };
-                let Some(path) = path.map_or(Some(String::new()), parse_path) else {
+                let Some(path) = path.map_or(Some(Vec::new()), parse_path) else {
                     out.push_str("FG2 ERR bad path\n");
                     return;
                 };
                 match &self.armed {
                     // The host repeats SIGN until it sees ARMED; keep the state.
-                    Some(a) if a.profile == p && a.digest == digest => {}
+                    // With another path it is another request: that path is
+                    // what would be shown and signed.
+                    Some(a) if a.profile == p && a.digest == digest && a.path == path => {}
                     other => {
                         if let Some(old) = other {
                             deny(out, &old.digest, "replaced");
@@ -277,6 +286,7 @@ impl Dongle {
                             request: self.requests,
                             profile: p,
                             digest,
+                            shown: printable(&path),
                             path,
                             since_ms: now_ms,
                             deadline_ms: now_ms + ARM_TIMEOUT_MS,
@@ -313,20 +323,21 @@ pub fn next_wait(dongle: &Dongle, now_ms: u64, wake_ms: Option<u64>, sample: Dur
     }
 }
 
-/// The path that `SIGN` carries as hex, as the screen shows it: bytes other
-/// than printable ASCII become '?'. `None` if it is not hex, or of more than
-/// `MAX_PATH` bytes.
-fn parse_path(hex: &str) -> Option<String> {
+/// The path that `SIGN` carries as hex. `None` if it is not hex, or of more
+/// than `MAX_PATH` bytes.
+fn parse_path(hex: &str) -> Option<Vec<u8>> {
     let hex = hex.as_bytes();
     if hex.len() % 2 != 0 || hex.len() > 2 * MAX_PATH {
         return None;
     }
     hex.chunks_exact(2)
-        .map(|pair| {
-            let byte = (pair[0] as char).to_digit(16)? << 4 | (pair[1] as char).to_digit(16)?;
-            Some(if (0x20..=0x7e).contains(&byte) { byte as u8 as char } else { '?' })
-        })
+        .map(|pair| Some(((pair[0] as char).to_digit(16)? << 4 | (pair[1] as char).to_digit(16)?) as u8))
         .collect()
+}
+
+/// A path as the screen shows it: bytes other than printable ASCII become '?'.
+fn printable(path: &[u8]) -> String {
+    path.iter().map(|&b| if (0x20..=0x7e).contains(&b) { b as char } else { '?' }).collect()
 }
 
 fn deny(out: &mut String, digest: &[u8; DIGEST_LEN], reason: &str) {
@@ -451,13 +462,33 @@ mod tests {
         }
     }
 
-    /// Does `reply` hold a signature for `digest` by the key of this profile?
-    fn verify(d: &Dongle, profile: usize, digest: &str, reply: &str, context: &[u8]) -> bool {
+    /// Does `reply` hold a signature for `digest` and `path` by the key of
+    /// this profile?
+    fn verify_path(d: &Dongle, profile: usize, digest: &str, path: &[u8], reply: &str, context: &[u8]) -> bool {
         let sig_hex = reply.strip_prefix(&format!("FG2 SIG {digest} ")).unwrap().trim_end();
         let sig = Signature::from_slice(&parse_hex::<64>(sig_hex).unwrap()).unwrap();
         let mut msg = context.to_vec();
         msg.extend_from_slice(&parse_hex::<32>(digest).unwrap());
+        msg.extend_from_slice(path);
         PublicKey::new(d.public_key(profile)).verify(&msg, &sig).is_ok()
+    }
+
+    /// The same, for a request without a path.
+    fn verify(d: &Dongle, profile: usize, digest: &str, reply: &str, context: &[u8]) -> bool {
+        verify_path(d, profile, digest, b"", reply, context)
+    }
+
+    #[test]
+    fn the_signature_covers_the_path() {
+        // "/a b", then a byte that the screen shows as '?': the bytes are signed
+        let mut d = Dongle::new(SEEDS);
+        d.receive(format!("FG2 SIGN personal {D1} 2f612062ff\n").as_bytes(), 0);
+        let reply = hold(&mut d, 10);
+        assert!(verify_path(&d, 0, D1, b"/a b\xff", &reply, CONTEXT));
+        // not what is shown, another path, or none
+        for other in [&b"/a b?"[..], b"/a c\xff", b""] {
+            assert!(!verify_path(&d, 0, D1, other, &reply, CONTEXT));
+        }
     }
 
     #[test]
@@ -489,10 +520,18 @@ mod tests {
         let mut d = armed("personal", D1);
         assert_eq!(d.receive(b"FG2 PUBKEY personal\n", 0), format!("FG2 PUBKEY personal {KAT_PUBKEY}\n"));
         assert_eq!(hold(&mut d, 10), format!("FG2 SIG {D1} {KAT_SIG}\n"));
+
+        // with the path /home/me/.ssh/id_ed25519
+        let mut d = Dongle::new(SEEDS);
+        d.receive(format!("FG2 SIGN personal {D1} {KAT_PATH}\n").as_bytes(), 0);
+        assert_eq!(hold(&mut d, 10), format!("FG2 SIG {D1} {KAT_PATH_SIG}\n"));
     }
     const KAT_PUBKEY: &str = "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c";
     const KAT_SIG: &str = "843b3715f13635e98a63d138ea64968dd356481b341503fb8dea12fff57cace8\
                            0f95021d84650e6df386d760e1fe885ee99134d705a15e4716bd740df9ea230f";
+    const KAT_PATH: &str = "2f686f6d652f6d652f2e7373682f69645f65643235353139";
+    const KAT_PATH_SIG: &str = "a95c1fd405f8db78773a0c902ca4b392cb23979c42ed35dfef9cd16cdf169e6e\
+                                dd09d96e900dbb9d1bc6240b0a704f108cc0756073db4f599c993511df281b05";
 
     #[test]
     fn a_short_press_denies() {
@@ -586,6 +625,15 @@ mod tests {
         assert_eq!(reply, format!("FG2 DENY {D1} replaced\nFG2 ARMED {D1}\n"));
         let reply = hold(&mut d, 10);
         assert!(verify(&d, 1, D1, &reply, CONTEXT));
+
+        // the same request with another path: that path is shown and signed
+        let mut d = Dongle::new(SEEDS);
+        d.receive(format!("FG2 SIGN personal {D1} 2f61\n").as_bytes(), 0);
+        let reply = d.receive(format!("FG2 SIGN personal {D1} 2f62\n").as_bytes(), 5);
+        assert_eq!(reply, format!("FG2 DENY {D1} replaced\nFG2 ARMED {D1}\n"));
+        assert!(matches!(d.status(5), Status::Waiting { path: "/b", .. }));
+        let reply = hold(&mut d, 10);
+        assert!(verify_path(&d, 0, D1, b"/b", &reply, CONTEXT));
     }
 
     #[test]
