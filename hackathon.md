@@ -29,8 +29,16 @@ from Binance's incident report). The same playbook, a malicious package in
 an interview task that collects credential files, is documented across North
 Korean campaigns.
 
-The malware has to read those files before it can use them. That read is
-where Fanguard stands.
+Malware is not the only program that reads too much. An AI coding agent runs
+with its user's permissions, and whatever it reads goes to its provider as
+part of the conversation. An agent that opens `~/.aws/credentials` while
+looking around a project has sent it off the computer, with no attacker
+involved. Fanguard handles both the same way: the open waits for the button,
+whichever program asks. Our demo follows the first case, the
+credential-stealing attack.
+
+Either program has to read those files before anything can leave the
+computer. That read is where Fanguard stands.
 
 ## What it does
 
@@ -95,6 +103,26 @@ Hardware:
 - **A button** (PB1 to GND): the only way to allow.
 - **A screen** (SSD1306 OLED on I2C): shows the file and the key.
 
+## Why fanotify
+
+We looked at four other ways to guard a file: TOMOYO, AppArmor, Landlock and
+BPF LSM. All four are Linux security modules and all four are better than
+fanotify: they decide inside the kernel, they see more than opens, and they
+do not depend on a daemon in user space that must stay alive to answer. Each
+had something that ruled it out for a hackathon demo:
+
+| Option | Why it is better | Why we did not pick it |
+| :--- | :--- | :--- |
+| TOMOYO | Access control by path, in the kernel, with a policy per program and the chain of programs that started it. It can hold a request its policy does not allow and ask a supervisor in user space to decide (`tomoyo-queryd`): the kernel half of Fanguard, already written. | Many distribution kernels are built without it. Using it means recompiling the kernel and changing the boot parameters. |
+| AppArmor | A profile per program, enforced in the kernel, covering files, network and capabilities. On by default in Ubuntu, Debian and SUSE. | Profiles are fixed allow and deny rules: upstream has no way to hold an open and ask. Absent from the distributions that use SELinux instead, such as Fedora and RHEL. |
+| Landlock | A process restricts itself and everything it starts, without root, and cannot undo it. The natural way to box in one known program, an AI agent for instance, down to the TCP ports it may connect to. | The program's launcher has to opt in: it does nothing against a program started outside the sandbox, which is what malware is. Rules are fixed when the sandbox is made; it cannot ask either. |
+| BPF LSM | A program of our own on any security hook: it checks the kernel's own view of the process and the file, where fanguard reads the process back from `/proc`, and it checks more than opens. | Needs a kernel built with `CONFIG_BPF_LSM` and `bpf` in the `lsm=` boot parameter, which not every distribution sets. A BPF program cannot wait 2 seconds for a button: the open would have to fail and be tried again after the approval. |
+
+Fanotify is weaker but it is there: its permission events are in the kernel
+of every Linux distribution, with nothing to recompile and no boot parameter
+to change, so the demo runs on any Linux laptop. That makes it the right
+choice for a prototype. A commercial product would be built on TOMOYO.
+
 ## What is in the package
 
 - The daemon, its installer, and a udev rule that makes the dongle root's
@@ -143,6 +171,7 @@ Ed25519 runs in software.
 
 ## What comes next
 
+- Enforcement in the kernel: TOMOYO in place of fanotify.
 - Any file stored encrypted on the computer, opened only with the dongle.
 - macOS, through Apple's Endpoint Security framework; then other systems.
 - A recovery system for when the dongle is lost or broken.
