@@ -189,7 +189,12 @@ simulator and nobody pressing the button.
 - Every open takes a press, and one `ssh` or `git push` can open several
   files.
 - On older kernels (Linux 6.1 tested), a user can read a watched file
-  through an overlay mount without a press. Linux 6.12 is not affected.
+  through an overlay mount without a press. Linux 6.12 is not affected. On
+  an older kernel, the owner can turn off user namespaces for users other
+  than root (`sysctl kernel.unprivileged_userns_clone=0` on Debian and
+  Ubuntu, `user.max_user_namespaces=0` elsewhere). Both stopped the read in
+  our test on 6.1, but they also break rootless containers and some browser
+  sandboxes.
 - A flood of opens locks the owner out until it is over. Stopping fanguard
   lets the waiting opens through.
 - Linux only.
