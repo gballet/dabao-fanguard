@@ -105,23 +105,19 @@ Hardware:
 
 ## Why fanotify
 
-We looked at four other ways to guard a file: TOMOYO, AppArmor, Landlock and
-BPF LSM. All four are Linux security modules and all four are better than
-fanotify: they decide inside the kernel, they see more than opens, and they
-do not depend on a daemon in user space that must stay alive to answer. Each
-had something that ruled it out for a hackathon demo:
+A Linux security module would be stronger: it decides inside the kernel, sees
+more than opens, and needs no daemon that must stay alive to answer. Each one
+we looked at had something that ruled it out for now:
 
-| Option | Why it is better | Why we did not pick it |
-| :--- | :--- | :--- |
-| TOMOYO | Access control by path, in the kernel, with a policy per program and the chain of programs that started it. It can hold a request its policy does not allow and ask a supervisor in user space to decide (`tomoyo-queryd`): the kernel half of Fanguard, already written. | Many distribution kernels are built without it. Using it means recompiling the kernel and changing the boot parameters. |
-| AppArmor | A profile per program, enforced in the kernel, covering files, network and capabilities. On by default in Ubuntu, Debian and SUSE. | Profiles are fixed allow and deny rules: upstream has no way to hold an open and ask. Absent from the distributions that use SELinux instead, such as Fedora and RHEL. |
-| Landlock | A process restricts itself and everything it starts, without root, and cannot undo it. The natural way to box in one known program, an AI agent for instance, down to the TCP ports it may connect to. | The program's launcher has to opt in: it does nothing against a program started outside the sandbox, which is what malware is. Rules are fixed when the sandbox is made; it cannot ask either. |
-| BPF LSM | A program of our own on any security hook: it checks the kernel's own view of the process and the file, where fanguard reads the process back from `/proc`, and it checks more than opens. | Needs a kernel built with `CONFIG_BPF_LSM` and `bpf` in the `lsm=` boot parameter, which not every distribution sets. A BPF program cannot wait 2 seconds for a button: the open would have to fail and be tried again after the approval. |
+| Option | Why not |
+| :--- | :--- |
+| TOMOYO | Many distribution kernels are built without it. It can hold a request and ask a program in user space, so a product would be built on it. |
+| AppArmor | Not on every distribution, and it cannot hold an open to ask. |
+| Landlock | Only boxes in programs started inside it, and malware is not. |
+| BPF LSM | Not turned on in every distribution's kernel, and it cannot wait for a button. |
 
-Fanotify is weaker but it is there: its permission events are in the kernel
-of every Linux distribution, with nothing to recompile and no boot parameter
-to change, so the demo runs on any Linux laptop. That makes it the right
-choice for a prototype. A commercial product would be built on TOMOYO.
+Fanotify permission events are in the kernel of every Linux distribution, so
+the demo runs on any Linux laptop with nothing to recompile.
 
 ## What is in the package
 
@@ -158,6 +154,31 @@ can inspect:** keys made and held on open RTL, with a display that says what
 is being signed. It does not use the BIO or the crypto accelerators yet:
 Ed25519 runs in software.
 
+## Questions from the judges
+
+We tried each one in a VM against the current code, with the dongle
+simulator and nobody pressing the button.
+
+- **Can a flood of opens fill the kernel's queue (16384 events), so that
+  later opens are let through?** Not while fanguard runs. It asks the kernel
+  for an unlimited queue, so no open is dropped: with fanguard running or
+  stuck, none of 20000 opens read the file. A listener with the normal
+  queue let the opens past the limit through. A flood does lock the owner
+  out until it is over. If fanguard is stopped or killed, the opens still
+  waiting are let through, and only root can do that.
+- **Do overlayfs, FUSE or tmpfs get around fanotify?** FUSE and tmpfs do
+  not: a FUSE program has to open the real file itself, which asks the
+  dongle, and our tests run on tmpfs. Overlayfs does on older kernels: on
+  Linux 6.1 (Debian 12), any user can mount an overlay over a watched folder
+  in a user namespace and read through it without a press. On Linux 6.12
+  (Debian 13) the same read asks the dongle. Bind mounts ask on both.
+- **Rename, then read?** A rename is not an open, so it goes through, but the
+  watch stays on the file: reading it at its new path asks the dongle, and
+  so does reading it through a hard link. Deleting a watched file cannot be
+  refused.
+- **Encrypted files, opened only after approval?** Yes: it is our next step,
+  below.
+
 ## Limits today
 
 - It protects the files it is told to watch, and nothing else.
@@ -167,15 +188,37 @@ Ed25519 runs in software.
   against root.
 - Every open takes a press, and one `ssh` or `git push` can open several
   files.
+- On older kernels (Linux 6.1 tested), a user can read a watched file
+  through an overlay mount without a press. Linux 6.12 is not affected.
+- A flood of opens locks the owner out until it is over. Stopping fanguard
+  lets the waiting opens through.
 - Linux only.
 
 ## What comes next
 
 - Enforcement in the kernel: TOMOYO in place of fanotify.
-- Any file stored encrypted on the computer, opened only with the dongle.
+- Any file stored encrypted on the computer, opened only with the dongle
+  (design below).
 - macOS, through Apple's Endpoint Security framework; then other systems.
 - A recovery system for when the dongle is lost or broken.
 - Fewer presses: one approval for the opens that belong together.
 - Profiles defined by the user; today two are built into the firmware.
 - Post-quantum signatures.
 - Upstream the screen driver, the simulator and the I2C fix in Xous.
+
+### Encryption at rest
+
+Fanguard decides who may open a file, but the file itself sits in the clear,
+for a backup, a stolen disk or a kernel that skips fanotify. The next step
+keeps it encrypted, with the key on the dongle:
+
+- Each protected file is stored encrypted under a key of its own. That key is
+  stored in the file's header, encrypted to a key the dongle holds for the
+  profile, so only the dongle can unwrap it.
+- A small FUSE file system shows the files at their usual paths. A read asks
+  the dongle, with the path on its screen, as today.
+- A held press unwraps the file's key for that one read. The key stays in
+  memory only while the read lasts, and is never written to disk.
+- A write encrypts the file again, under a new key.
+- A second copy of each file key, encrypted to a recovery key kept offline,
+  covers a lost or broken dongle.
