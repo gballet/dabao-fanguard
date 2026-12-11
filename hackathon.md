@@ -190,10 +190,9 @@ simulator and nobody pressing the button.
   (`/tmp` and `/dev/shm` on Debian 13), which no kill can free. The kernel's
   out-of-memory killer picks the largest process, and the user's processes
   can be made smaller than fanguard: it picked fanguard, and all 300 opens
-  that were waiting read the file. The
-  setting `OOMScoreAdjust=-1000` stops this
-  (https://github.com/gballet/dabao-fanguard/pull/41): the kernel then
-  never picks fanguard. With it, the kernel killed the user's processes
+  that were waiting read the file. The setting `OOMScoreAdjust=-1000`
+  stops this (https://github.com/gballet/dabao-fanguard/pull/41): the
+  kernel then never picks fanguard. With it, the kernel killed the user's processes
   instead and none of the opens read the file, also when fanguard's memory
   was capped. A user who never stops filling memory can still hang the
   machine, as on any Linux system where users can write to tmpfs.
