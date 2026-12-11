@@ -550,6 +550,9 @@ done
 	echo "ExecStart=$BIN --user $user --dongle $DONGLE"
 	echo "Restart=on-failure"
 	echo "RestartSec=2"
+	# Never chosen by the out-of-memory killer: if it were killed, every open
+	# it holds would go through, and nothing would be watched until it restarts.
+	echo "OOMScoreAdjust=-1000"
 	echo
 	echo "[Install]"
 	echo "WantedBy=multi-user.target"
