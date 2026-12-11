@@ -154,30 +154,38 @@ can inspect:** keys made and held on open RTL, with a display that says what
 is being signed. It does not use the BIO or the crypto accelerators yet:
 Ed25519 runs in software.
 
-## Questions from the judges
+## How fanguard protects against attacks
 
-We tried each one in a VM against the current code, with the dongle
+Each attack below was run in a VM against the current code, with the dongle
 simulator and nobody pressing the button.
 
-- **Can a flood of opens fill the kernel's queue (16384 events), so that
-  later opens are let through?** Not while fanguard runs. It asks the kernel
-  for an unlimited queue, so no open is dropped: with fanguard running or
-  stuck, none of 20000 opens read the file. A listener with the normal
-  queue let the opens past the limit through. A flood does lock the owner
-  out until it is over. If fanguard is stopped or killed, the opens still
-  waiting are let through, and only root can do that.
-- **Do overlayfs, FUSE or tmpfs get around fanotify?** FUSE and tmpfs do
-  not: a FUSE program has to open the real file itself, which asks the
-  dongle, and our tests run on tmpfs. Overlayfs does on older kernels: on
-  Linux 6.1 (Debian 12), any user can mount an overlay over a watched folder
-  in a user namespace and read through it without a press. On Linux 6.12
-  (Debian 13) the same read asks the dongle. Bind mounts ask on both.
-- **Rename, then read?** A rename is not an open, so it goes through, but the
-  watch stays on the file: reading it at its new path asks the dongle, and
-  so does reading it through a hard link. Deleting a watched file cannot be
-  refused.
-- **Encrypted files, opened only after approval?** We have options to use
-  encrypted files.
+- **Flooding the kernel's queue.** The kernel lets a permission event through
+  once its queue holds 16384 events. Fanguard asks for a queue with no limit,
+  so no open is let through: with fanguard running or frozen, none of 20000
+  opens read the file. A listener with the normal queue let the 3616 opens
+  past the limit through. When the kernel cannot pass an open to fanguard, it
+  refuses it. A flood does lock the owner out until it is over.
+- **Renaming the file, or linking to it.** The watch is on the file, not on
+  its name. A rename is not an open and goes through, but reading the file at
+  its new path asks the dongle, and so does reading it through a hard link or
+  copying it.
+- **Deleting the file.** Fanguard cannot refuse a delete: fanotify does not
+  hold one. Deleting destroys the file but does not reveal it.
+- **Bind mounts.** A bind mount opens the same file, so a read through it asks
+  the dongle, whether root mounts it or a user mounts it in a user namespace.
+- **FUSE and tmpfs.** A FUSE program has to open the real file itself, which
+  asks the dongle (tested with bindfs). Files on tmpfs are watched like any
+  other; our tests run on it.
+- **Overlayfs.** On Linux 6.12 (Debian 13), a read through an overlay asks the
+  dongle. On Linux 6.1 (Debian 12), any user can mount an overlay over a
+  watched folder in a user namespace and read through it without a press.
+  The owner can close this by turning off user namespaces for users other
+  than root: `sysctl kernel.unprivileged_userns_clone=0` on Debian and
+  Ubuntu, `user.max_user_namespaces=0` elsewhere. Both stopped the read on
+  6.1, but they also break rootless containers and some browser sandboxes.
+- **Stopping or killing fanguard.** Only root can. When fanguard stops, the
+  kernel lets the opens still waiting go through. Fanguard does not defend
+  against root.
 
 ## Limits today
 
@@ -188,15 +196,9 @@ simulator and nobody pressing the button.
   against root.
 - Every open takes a press, and one `ssh` or `git push` can open several
   files.
-- On older kernels (Linux 6.1 tested), a user can read a watched file
-  through an overlay mount without a press. Linux 6.12 is not affected. On
-  an older kernel, the owner can turn off user namespaces for users other
-  than root (`sysctl kernel.unprivileged_userns_clone=0` on Debian and
-  Ubuntu, `user.max_user_namespaces=0` elsewhere). Both stopped the read in
-  our test on 6.1, but they also break rootless containers and some browser
-  sandboxes.
-- A flood of opens locks the owner out until it is over. Stopping fanguard
-  lets the waiting opens through.
+- On older kernels (Linux 6.1 tested), an overlay in a user namespace gets
+  around it unless user namespaces are turned off (above).
+- A flood of opens locks the owner out until it is over.
 - Linux only.
 
 ## What comes next
