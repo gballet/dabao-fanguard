@@ -183,9 +183,20 @@ simulator and nobody pressing the button.
   than root: `sysctl kernel.unprivileged_userns_clone=0` on Debian and
   Ubuntu, `user.max_user_namespaces=0` elsewhere. Both stopped the read on
   6.1, but they also break rootless containers and some browser sandboxes.
-- **Stopping or killing fanguard.** Only root can. When fanguard stops, the
-  kernel lets the opens still waiting go through. Fanguard does not defend
-  against root.
+- **Stopping or killing fanguard.** A user cannot signal it; only root can
+  stop it. When fanguard stops, for any reason, the kernel lets the opens
+  still waiting go through. Fanguard does not defend against root.
+- **Running the machine out of memory.** A user can fill memory through tmpfs
+  (`/tmp` and `/dev/shm` on Debian 13), which no kill can free. The kernel's
+  out-of-memory killer picks the largest process, and the user's processes
+  can be made smaller than fanguard: it picked fanguard, and all 300 opens
+  that were waiting read the file. The
+  setting `OOMScoreAdjust=-1000` stops this
+  (https://github.com/gballet/dabao-fanguard/pull/41): the kernel then
+  never picks fanguard. With it, the kernel killed the user's processes
+  instead and none of the opens read the file, also when fanguard's memory
+  was capped. A user who never stops filling memory can still hang the
+  machine, as on any Linux system where users can write to tmpfs.
 
 ## Limits today
 
@@ -198,7 +209,8 @@ simulator and nobody pressing the button.
   files.
 - On older kernels (Linux 6.1 tested), an overlay in a user namespace gets
   around it unless user namespaces are turned off (above).
-- A flood of opens locks the owner out until it is over.
+- A flood of opens locks the owner out until it is over, and a user who
+  fills memory can hang the machine.
 - Linux only.
 
 ## What comes next
