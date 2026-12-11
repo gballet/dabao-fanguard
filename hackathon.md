@@ -111,7 +111,7 @@ we looked at had something that ruled it out for now:
 
 | Option | Why not |
 | :--- | :--- |
-| TOMOYO | Many distribution kernels are built without it. It can hold a request and ask a program in user space, so a product would be built on it. |
+| TOMOYO | Many distribution kernels are built without it, though it can hold a request and ask a program in user space. |
 | AppArmor | Not on every distribution, and it cannot hold an open to ask. |
 | Landlock | Only boxes in programs started inside it, and malware is not. |
 | BPF LSM | Not turned on in every distribution's kernel, and it cannot wait for a button. |
@@ -176,8 +176,8 @@ simulator and nobody pressing the button.
   watch stays on the file: reading it at its new path asks the dongle, and
   so does reading it through a hard link. Deleting a watched file cannot be
   refused.
-- **Encrypted files, opened only after approval?** Yes: it is our next step,
-  below.
+- **Encrypted files, opened only after approval?** We have options to use
+  encrypted files.
 
 ## Limits today
 
@@ -202,28 +202,10 @@ simulator and nobody pressing the button.
 ## What comes next
 
 - Enforcement in the kernel: TOMOYO in place of fanotify.
-- Any file stored encrypted on the computer, opened only with the dongle
-  (design below).
+- Options to use encrypted files.
 - macOS, through Apple's Endpoint Security framework; then other systems.
 - A recovery system for when the dongle is lost or broken.
 - Fewer presses: one approval for the opens that belong together.
 - Profiles defined by the user; today two are built into the firmware.
 - Post-quantum signatures.
 - Upstream the screen driver, the simulator and the I2C fix in Xous.
-
-### Encryption at rest
-
-Fanguard decides who may open a file, but the file itself sits in the clear,
-for a backup, a stolen disk or a kernel that skips fanotify. The next step
-keeps it encrypted, with the key on the dongle:
-
-- Each protected file is stored encrypted under a key of its own. That key is
-  stored in the file's header, encrypted to a key the dongle holds for the
-  profile, so only the dongle can unwrap it.
-- A small FUSE file system shows the files at their usual paths. A read asks
-  the dongle, with the path on its screen, as today.
-- A held press unwraps the file's key for that one read. The key stays in
-  memory only while the read lasts, and is never written to disk.
-- A write encrypts the file again, under a new key.
-- A second copy of each file key, encrypted to a recovery key kept offline,
-  covers a lost or broken dongle.
