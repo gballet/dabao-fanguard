@@ -105,23 +105,19 @@ Hardware:
 
 ## Why fanotify
 
-We looked at four other ways to guard a file: TOMOYO, AppArmor, Landlock and
-BPF LSM. All four are Linux security modules and all four are better than
-fanotify: they decide inside the kernel, they see more than opens, and they
-do not depend on a daemon in user space that must stay alive to answer. Each
-had something that ruled it out for a hackathon demo:
+A Linux security module would be stronger: it decides inside the kernel, sees
+more than opens, and needs no daemon that must stay alive to answer. Each one
+we looked at had something that ruled it out for now:
 
-| Option | Why it is better | Why we did not pick it |
-| :--- | :--- | :--- |
-| TOMOYO | Access control by path, in the kernel, with a policy per program and the chain of programs that started it. It can hold a request its policy does not allow and ask a supervisor in user space to decide (`tomoyo-queryd`): the kernel half of Fanguard, already written. | Many distribution kernels are built without it. Using it means recompiling the kernel and changing the boot parameters. |
-| AppArmor | A profile per program, enforced in the kernel, covering files, network and capabilities. On by default in Ubuntu, Debian and SUSE. | Profiles are fixed allow and deny rules: upstream has no way to hold an open and ask. Absent from the distributions that use SELinux instead, such as Fedora and RHEL. |
-| Landlock | A process restricts itself and everything it starts, without root, and cannot undo it. The natural way to box in one known program, an AI agent for instance, down to the TCP ports it may connect to. | The program's launcher has to opt in: it does nothing against a program started outside the sandbox, which is what malware is. Rules are fixed when the sandbox is made; it cannot ask either. |
-| BPF LSM | A program of our own on any security hook: it checks the kernel's own view of the process and the file, where fanguard reads the process back from `/proc`, and it checks more than opens. | Needs a kernel built with `CONFIG_BPF_LSM` and `bpf` in the `lsm=` boot parameter, which not every distribution sets. A BPF program cannot wait 2 seconds for a button: the open would have to fail and be tried again after the approval. |
+| Option | Why not |
+| :--- | :--- |
+| TOMOYO | Many distribution kernels are built without it, though it can hold a request and ask a program in user space. |
+| AppArmor | Not on every distribution, and it cannot hold an open to ask. |
+| Landlock | Only boxes in programs started inside it, and malware is not. |
+| BPF LSM | Not turned on in every distribution's kernel, and it cannot wait for a button. |
 
-Fanotify is weaker but it is there: its permission events are in the kernel
-of every Linux distribution, with nothing to recompile and no boot parameter
-to change, so the demo runs on any Linux laptop. That makes it the right
-choice for a prototype. A commercial product would be built on TOMOYO.
+Fanotify permission events are in the kernel of every Linux distribution, so
+the demo runs on any Linux laptop with nothing to recompile.
 
 ## What is in the package
 
@@ -158,6 +154,49 @@ can inspect:** keys made and held on open RTL, with a display that says what
 is being signed. It does not use the BIO or the crypto accelerators yet:
 Ed25519 runs in software.
 
+## How fanguard protects against attacks
+
+Each attack below was run in a VM against the current code, with the dongle
+simulator and nobody pressing the button.
+
+- **Flooding the kernel's queue.** The kernel lets a permission event through
+  once its queue holds 16384 events. Fanguard asks for a queue with no limit,
+  so no open is let through: with fanguard running or frozen, none of 20000
+  opens read the file. A listener with the normal queue let the 3616 opens
+  past the limit through. When the kernel cannot pass an open to fanguard, it
+  refuses it. A flood does lock the owner out until it is over.
+- **Renaming the file, or linking to it.** The watch is on the file, not on
+  its name. A rename is not an open and goes through, but reading the file at
+  its new path asks the dongle, and so does reading it through a hard link or
+  copying it.
+- **Deleting the file.** Fanguard cannot refuse a delete: fanotify does not
+  hold one. Deleting destroys the file but does not reveal it.
+- **Bind mounts.** A bind mount opens the same file, so a read through it asks
+  the dongle, whether root mounts it or a user mounts it in a user namespace.
+- **FUSE and tmpfs.** A FUSE program has to open the real file itself, which
+  asks the dongle (tested with bindfs). Files on tmpfs are watched like any
+  other; our tests run on it.
+- **Overlayfs.** On Linux 6.12 (Debian 13), a read through an overlay asks the
+  dongle. On Linux 6.1 (Debian 12), any user can mount an overlay over a
+  watched folder in a user namespace and read through it without a press.
+  The owner can close this by turning off user namespaces for users other
+  than root: `sysctl kernel.unprivileged_userns_clone=0` on Debian and
+  Ubuntu, `user.max_user_namespaces=0` elsewhere. Both stopped the read on
+  6.1, but they also break rootless containers and some browser sandboxes.
+- **Stopping or killing fanguard.** A user cannot signal it; only root can
+  stop it. When fanguard stops, for any reason, the kernel lets the opens
+  still waiting go through. Fanguard does not defend against root.
+- **Running the machine out of memory.** A user can fill memory through tmpfs
+  (`/tmp` and `/dev/shm` on Debian 13), which no kill can free. The kernel's
+  out-of-memory killer picks the largest process, and the user's processes
+  can be made smaller than fanguard: it picked fanguard, and all 300 opens
+  that were waiting read the file. The setting `OOMScoreAdjust=-1000`
+  stops this (https://github.com/gballet/dabao-fanguard/pull/41): the
+  kernel then never picks fanguard. With it, the kernel killed the user's processes
+  instead and none of the opens read the file, also when fanguard's memory
+  was capped. A user who never stops filling memory can still hang the
+  machine, as on any Linux system where users can write to tmpfs.
+
 ## Limits today
 
 - It protects the files it is told to watch, and nothing else.
@@ -167,12 +206,16 @@ Ed25519 runs in software.
   against root.
 - Every open takes a press, and one `ssh` or `git push` can open several
   files.
+- On older kernels (Linux 6.1 tested), an overlay in a user namespace gets
+  around it unless user namespaces are turned off (above).
+- A flood of opens locks the owner out until it is over, and a user who
+  fills memory can hang the machine.
 - Linux only.
 
 ## What comes next
 
 - Enforcement in the kernel: TOMOYO in place of fanotify.
-- Any file stored encrypted on the computer, opened only with the dongle.
+- Options to use encrypted files.
 - macOS, through Apple's Endpoint Security framework; then other systems.
 - A recovery system for when the dongle is lost or broken.
 - Fewer presses: one approval for the opens that belong together.
