@@ -1,6 +1,6 @@
 #!/bin/sh
-# Installs dabao-fanguard as a systemd service that starts at boot, before
-# anyone can log in:
+# Installs dabao-fanguard as a service that starts at boot, before anyone can
+# log in: a systemd service on Linux, a launchd daemon on macOS.
 #
 #   sudo ./install.sh ~/.ssh/id_ed25519
 #
@@ -8,10 +8,12 @@
 # user who owns the checkout rather than as root. FANGUARD_BIN=FILE installs
 # FILE instead, without building.
 #
-# It installs the daemon in /usr/local/sbin, the dialog approver in
-# /usr/local/lib/fanguard and the service in /etc/systemd/system. The paths
-# given are written to /etc/fanguard/protected.json, unless that file is
-# already there: then it is kept as it is, and no path may be given.
+# On Linux it installs the daemon in /usr/local/sbin, the dialog approver in
+# /usr/local/lib/fanguard and the service in /etc/systemd/system; on macOS,
+# the daemon and the approver in /Library/Fanguard and the service in
+# /Library/LaunchDaemons. The paths given are written to
+# /etc/fanguard/protected.json, unless that file is already there: then it is
+# kept as it is, and no path may be given.
 #
 # --user defaults to the user who ran sudo. With no path, no configuration
 # yet and a terminal, it asks whose desktop shows the requests (that same
@@ -19,10 +21,14 @@
 # (SSH and GnuPG private keys, tokens, wallets) and lets you tick the ones to
 # protect.
 #
-# It also installs the dongle's udev rule, has the service use
-# /dev/fanguard-dongle (only the dongle can approve), and enrols every
-# profile of the configuration that has no key yet (the button held down for
-# 2 seconds each).
+# On Linux it also installs the dongle's udev rule and has the service use
+# /dev/fanguard-dongle (only the dongle can approve). On macOS the dongle is
+# the USB serial device that is plugged in, /dev/cu.usbmodem*, or the one
+# given with --dongle; and the daemon is signed, ad hoc, with the entitlement
+# of an Endpoint Security client, which macOS accepts with System Integrity
+# Protection off (see "macOS" in README.md). Either way, it enrols
+# every profile of the configuration that has no key yet (the button held down
+# for 2 seconds each).
 #
 #   sudo ./install.sh --uninstall
 #
@@ -32,25 +38,39 @@
 set -eu
 
 NAME=dabao-fanguard
-BIN=/usr/local/sbin/$NAME
-LIBDIR=/usr/local/lib/fanguard
-APPROVER=$LIBDIR/approve-dialog.sh
+OS=$(uname -s)
 ETC=/etc/fanguard
 CONFIG=$ETC/protected.json
-UNIT=/etc/systemd/system/$NAME.service
-RULES=/etc/udev/rules.d/70-fanguard-dongle.rules
-DONGLE=/dev/fanguard-dongle
+if [ "$OS" = Darwin ]; then
+	# Not under /usr/local, which on a Mac is often the user's to write:
+	# fanguard does not run from where others can change it.
+	LIBDIR=/Library/Fanguard
+	BIN=$LIBDIR/$NAME
+	LABEL=com.github.gballet.$NAME
+	UNIT=/Library/LaunchDaemons/$LABEL.plist
+	LOG=/var/log/$NAME.log
+	DONGLE= # the USB serial device plugged in, or --dongle: see macos_dongle
+else
+	BIN=/usr/local/sbin/$NAME
+	LIBDIR=/usr/local/lib/fanguard
+	UNIT=/etc/systemd/system/$NAME.service
+	RULES=/etc/udev/rules.d/70-fanguard-dongle.rules
+	DONGLE=/dev/fanguard-dongle
+fi
+APPROVER=$LIBDIR/approve-dialog.sh
 SRC=$(cd "$(dirname "$0")" && pwd)
 TAB=$(printf '\t')
 BUILT=${FANGUARD_BIN:-$SRC/zig-out/bin/$NAME}
 
 usage() {
 	cat <<EOF
-usage: sudo $0 [--user USER] [PATH...]
+usage: sudo $0 [--user USER] [--dongle DEV] [PATH...]
        sudo $0 --uninstall
 
   --user USER   the user who sees the requests, on their desktop
                 (default: the user who ran sudo); the dongle approves
+  --dongle DEV  macOS: the dongle's serial device, when it is not the only
+                /dev/cu.usbmodem* plugged in
   PATH          a file or folder to protect, written to $CONFIG
                 (only when that file does not exist yet); with none, the
                 installer looks for secrets in USER's home and asks
@@ -60,6 +80,38 @@ EOF
 die() {
 	echo "install.sh: $*" >&2
 	exit 1
+}
+
+# ------------------------------------------------- Linux or macOS
+
+# The user who owns FILE.
+owner_of() { # FILE
+	if [ "$OS" = Darwin ]; then
+		stat -f %Su "$1"
+	else
+		stat -c %U "$1"
+	fi
+}
+
+# USER's home folder; nothing if there is none on record.
+home_of() { # USER
+	if [ "$OS" = Darwin ]; then
+		dscl . -read "/Users/$1" NFSHomeDirectory 2>/dev/null | sed -n 's/^NFSHomeDirectory: //p'
+	else
+		h=$(getent passwd "$1" 2>/dev/null | cut -d: -f6) || h=
+		[ -n "$h" ] || h=$(awk -F: -v u="$1" '$1 == u { print $6 }' /etc/passwd)
+		printf '%s\n' "$h"
+	fi
+}
+
+# Copies FILE to DEST with MODE, as root's, making the folder for it.
+put() { # MODE FILE DEST
+	if [ "$OS" = Darwin ]; then
+		install -d -o 0 -g 0 -m 755 "$(dirname "$3")"
+		install -o 0 -g 0 -m "$1" "$2" "$3"
+	else
+		install -D -o root -g root -m "$1" "$2" "$3"
+	fi
 }
 
 # ------------------------------------------------- find secrets to protect
@@ -125,10 +177,13 @@ scan() { # HOME
 	if holds '^[[:space:]]*password[[:space:]]*[:=]' "$h/.pypirc"; then
 		found on "$h/.pypirc" "PyPI password"
 	fi
-	for f in "$h"/.ethereum/keystore/* "$h"/.ethereum/*/keystore/* "$h"/.foundry/keystores/*; do
+	for f in "$h"/.ethereum/keystore/* "$h"/.ethereum/*/keystore/* "$h"/.foundry/keystores/* \
+		"$h"/Library/Ethereum/keystore/* "$h"/Library/Ethereum/*/keystore/*; do
 		found on "$f" "Ethereum keystore"
 	done
-	for f in "$h"/.bitcoin/wallet.dat "$h"/.bitcoin/wallets/*/wallet.dat "$h"/.bitcoin/*/wallets/*/wallet.dat; do
+	for f in "$h"/.bitcoin/wallet.dat "$h"/.bitcoin/wallets/*/wallet.dat "$h"/.bitcoin/*/wallets/*/wallet.dat \
+		"$h/Library/Application Support/Bitcoin"/wallet.dat \
+		"$h/Library/Application Support/Bitcoin"/wallets/*/wallet.dat; do
 		found on "$f" "Bitcoin wallet"
 	done
 	for f in "$h"/.electrum/wallets/*; do
@@ -291,12 +346,16 @@ find_zig() { # OWNER
 		return 0
 	fi
 	if [ "$1" != root ]; then
-		runuser -l "$1" -c 'command -v zig' 2>/dev/null </dev/null | tail -n 1
+		if [ "$OS" = Darwin ]; then
+			su -l "$1" -c 'command -v zig' 2>/dev/null </dev/null | tail -n 1
+		else
+			runuser -l "$1" -c 'command -v zig' 2>/dev/null </dev/null | tail -n 1
+		fi
 	fi
 }
 
 build() {
-	owner=$(stat -c %U "$SRC/build.zig") || die "$SRC/build.zig not found: run the install.sh of a fanguard checkout"
+	owner=$(owner_of "$SRC/build.zig") || die "$SRC/build.zig not found: run the install.sh of a fanguard checkout"
 	zig=$(find_zig "$owner")
 	case "$zig" in
 	/*) [ -x "$zig" ] || zig= ;;
@@ -310,8 +369,10 @@ build() {
 	echo "Building fanguard as $owner: zig build -Drelease"
 	if [ "$owner" = root ]; then
 		# zig keeps its cache in HOME, which a service, for one, has not set.
-		home=${HOME:-$(getent passwd root | cut -d: -f6)}
+		home=${HOME:-$(home_of root)}
 		(cd "$SRC" && HOME=$home "$zig" build -Drelease) || die "the build failed"
+	elif [ "$OS" = Darwin ]; then
+		(cd "$SRC" && sudo -H -u "$owner" "$zig" build -Drelease) || die "the build failed"
 	else
 		# runuser sets HOME to the owner's, where zig keeps its cache.
 		(cd "$SRC" && runuser -u "$owner" -- "$zig" build -Drelease) || die "the build failed"
@@ -320,10 +381,17 @@ build() {
 }
 
 # Prints "NAME<TAB>HOME" for each account that looks like a person's: uid
-# 1000 or more, a login shell and a home folder.
+# 1000 or more (501 on macOS), a login shell and a home folder.
 accounts() {
-	{ getent passwd 2>/dev/null || cat /etc/passwd; } |
-		awk -F: '$3 >= 1000 && $3 < 65534 && $7 !~ /(nologin|false)$/ { print $1 "\t" $6 }' |
+	if [ "$OS" = Darwin ]; then
+		dscl . -list /Users UniqueID | awk '$2 >= 501 && $2 < 65534 { print $1 }' |
+			while read -r name; do
+				printf '%s\t%s\n' "$name" "$(home_of "$name")"
+			done
+	else
+		{ getent passwd 2>/dev/null || cat /etc/passwd; } |
+			awk -F: '$3 >= 1000 && $3 < 65534 && $7 !~ /(nologin|false)$/ { print $1 "\t" $6 }'
+	fi |
 		while IFS="$TAB" read -r name dir; do
 			if [ -d "$dir" ] && [ -z "$(user_problem "$name")" ]; then
 				printf '%s\t%s\n' "$name" "$dir"
@@ -407,8 +475,7 @@ interact() { # DEFAULT-USER
 		fi
 	fi
 	ask_user "$tool" "$1"
-	home=$(getent passwd "$user" 2>/dev/null | cut -d: -f6) || home=
-	[ -n "$home" ] || home=$(awk -F: -v u="$user" '$1 == u { print $6 }' /etc/passwd)
+	home=$(home_of "$user")
 	if [ -z "$home" ] || [ ! -d "$home" ]; then
 		die "$user has no home folder to look in; give the files or folders to protect"
 	fi
@@ -423,11 +490,120 @@ interact() { # DEFAULT-USER
 	confirm "$tool" "$work/chosen" "$home" "$user"
 }
 
-user='' uninstall=false
+# ------------------------------------------------------------------ macOS
+
+# Sets DONGLE: the device given with --dongle, or the USB serial device that
+# is plugged in. macOS names those after their serial number, or after the
+# port they are in.
+macos_dongle() { # DEV
+	if [ -n "$1" ]; then
+		case "$1" in
+		/dev/*[!A-Za-z0-9._/-]*) die "--dongle: not a device name fanguard can use: $1" ;;
+		/dev/?*) ;;
+		*) die "--dongle: not a device in /dev: $1" ;;
+		esac
+		DONGLE=$1
+		return 0
+	fi
+	set -- /dev/cu.usbmodem*
+	if [ $# -gt 1 ]; then
+		die "several USB serial devices are plugged in ($*): say which one is the dongle with --dongle DEV"
+	fi
+	[ -e "$1" ] || die "the dongle is not plugged in: plug it in, or name its device with --dongle DEV, then run this again"
+	DONGLE=$1
+}
+
+# The daemon is an Endpoint Security client, and macOS runs one only if its
+# signature carries the entitlement for it. Apple grants that to a developer,
+# for an app bundle with a provisioning profile. Signed without (ad hoc), as
+# here, macOS accepts it only with System Integrity Protection off, and
+# otherwise kills the daemon as it starts: so nothing is installed then.
+macos_can_sign() {
+	case "$(csrutil status 2>/dev/null)" in
+	*disabled*) ;;
+	*) die "System Integrity Protection is on: macOS does not run fanguard as this installer signs it. Turn it off first (csrutil disable, from Recovery); see \"macOS\" in README.md" ;;
+	esac
+}
+
+macos_sign() {
+	codesign --force --sign - --entitlements "$SRC/macos/fanguard.entitlements" "$BIN" ||
+		die "cannot sign $BIN"
+}
+
+# Writes the launchd daemon, and starts it unless a profile has no key yet.
+macos_service() { # MISSING-PROFILES
+	{
+		printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' \
+			'<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
+			'<plist version="1.0">' \
+			'<dict>' \
+			'	<key>Label</key>' \
+			"	<string>$LABEL</string>" \
+			'	<key>ProgramArguments</key>' \
+			'	<array>' \
+			"		<string>$BIN</string>" \
+			'		<string>--user</string>' \
+			"		<string>$user</string>" \
+			'		<string>--dongle</string>' \
+			"		<string>$DONGLE</string>" \
+			'	</array>' \
+			'	<!-- Protection starts before anyone can log in. -->' \
+			'	<key>RunAtLoad</key>' \
+			'	<true/>' \
+			'	<!-- Started again if it stops for any reason but being told to:' \
+			'	     while it is down, nothing is watched. -->' \
+			'	<key>KeepAlive</key>' \
+			'	<dict>' \
+			'		<key>SuccessfulExit</key>' \
+			'		<false/>' \
+			'	</dict>' \
+			'	<!-- Every open of a protected file waits for this daemon. -->' \
+			'	<key>ProcessType</key>' \
+			'	<string>Interactive</string>' \
+			'	<key>StandardErrorPath</key>' \
+			"	<string>$LOG</string>" \
+			'</dict>' \
+			'</plist>'
+	} >"$UNIT"
+	chmod 644 "$UNIT"
+	launchctl bootout "system/$LABEL" 2>/dev/null || true
+
+	if [ -n "$1" ]; then
+		echo
+		echo "Not started yet: these profiles have no dongle key:$1"
+		echo "Plug the dongle in, then for each:"
+		for p in $1; do
+			echo "  sudo $BIN --dongle $DONGLE --enroll $p"
+		done
+		echo "and: sudo launchctl bootstrap system $UNIT"
+		return 0
+	fi
+
+	launchctl bootstrap system "$UNIT" || die "launchd does not take $UNIT"
+	sleep 3
+	echo
+	if launchctl print "system/$LABEL" 2>/dev/null | grep -q 'state = running'; then
+		echo "fanguard is running, and starts at every boot. It protects the paths in $CONFIG."
+		echo "Log: $LOG"
+		echo "After editing $CONFIG: sudo launchctl kickstart -k system/$LABEL"
+		return 0
+	fi
+	echo "fanguard is not running; its log:" >&2
+	tail -n 20 "$LOG" >&2 || true
+	if tail -n 20 "$LOG" 2>/dev/null | grep -q 'Full Disk Access'; then
+		echo >&2
+		echo "macOS asks you to let it watch files: in System Settings, Privacy & Security, Full Disk Access, add $BIN (press Cmd-Shift-G in the file dialog to type the path). launchd keeps starting fanguard, so it runs as soon as that is done." >&2
+	fi
+	return 1
+}
+
+user='' dongle='' uninstall=false
 while [ $# -gt 0 ]; do
 	case "$1" in
 	--user) [ $# -ge 2 ] || die "--user needs a value"; user=$2; shift 2 ;;
 	--user=*) user=${1#--user=}; shift ;;
+	--dongle) [ $# -ge 2 ] || die "--dongle needs a value"; dongle=$2; shift 2 ;;
+	--dongle=*) dongle=${1#--dongle=}; shift ;;
 	--uninstall) uninstall=true; shift ;;
 	-h | --help) usage; exit 0 ;;
 	--) shift; break ;;
@@ -437,19 +613,34 @@ while [ $# -gt 0 ]; do
 done
 
 [ "$(id -u)" -eq 0 ] || die "run as root: sudo $0 ..."
-[ "$(uname -s)" = Linux ] || die "fanguard runs on Linux only"
-[ -d /run/systemd/system ] || die "this system does not run systemd; start $NAME some other way (see README.md)"
+case "$OS" in
+Linux)
+	[ -d /run/systemd/system ] || die "this system does not run systemd; start $NAME some other way (see README.md)"
+	[ -z "$dongle" ] || die "--dongle is for macOS: on Linux the dongle is $DONGLE, named by its udev rule"
+	;;
+Darwin)
+	v=$(sw_vers -productVersion)
+	[ "${v%%.*}" -ge 13 ] || die "fanguard needs macOS 13 or later; this is macOS $v"
+	;;
+*) die "fanguard runs on Linux and on macOS" ;;
+esac
 
 if $uninstall; then
-	if [ -n "$user" ] || [ $# -gt 0 ]; then
+	if [ -n "$user" ] || [ -n "$dongle" ] || [ $# -gt 0 ]; then
 		die "--uninstall takes no other option or PATH"
 	fi
-	systemctl disable --now "$NAME.service" 2>/dev/null || true
-	rm -f "$UNIT" "$BIN" "$APPROVER" "$RULES"
-	rmdir "$LIBDIR" 2>/dev/null || true
-	systemctl daemon-reload
-	if command -v udevadm >/dev/null 2>&1; then
-		udevadm control --reload || true
+	if [ "$OS" = Darwin ]; then
+		launchctl bootout "system/$LABEL" 2>/dev/null || true
+		rm -f "$UNIT" "$BIN" "$APPROVER"
+		rmdir "$LIBDIR" 2>/dev/null || true
+	else
+		systemctl disable --now "$NAME.service" 2>/dev/null || true
+		rm -f "$UNIT" "$BIN" "$APPROVER" "$RULES"
+		rmdir "$LIBDIR" 2>/dev/null || true
+		systemctl daemon-reload
+		if command -v udevadm >/dev/null 2>&1; then
+			udevadm control --reload || true
+		fi
 	fi
 	echo "fanguard is uninstalled: nothing is protected any more."
 	echo "$ETC (the configuration and the dongle's public keys) is still there; remove it by hand if you no longer need it."
@@ -470,6 +661,10 @@ if ! $ui; then
 	problem=$(user_problem "$user")
 	[ -z "$problem" ] || die "$problem"
 fi
+if [ "$OS" = Darwin ]; then
+	macos_can_sign
+	macos_dongle "$dongle"
+fi
 
 if [ -n "${FANGUARD_BIN:-}" ]; then
 	[ -x "$BUILT" ] || die "FANGUARD_BIN: $BUILT is not an executable"
@@ -481,7 +676,7 @@ if [ -e "$CONFIG" ]; then
 	[ $# -eq 0 ] || die "$CONFIG already exists: add the paths to it by hand, then run this again without PATH"
 else
 	if [ $# -eq 0 ]; then
-		$ui || die "give the files or folders to protect, e.g. sudo $0 --user $user /home/$user/.ssh/id_ed25519"
+		$ui || die "give the files or folders to protect, e.g. sudo $0 --user $user $(home_of "$user")/.ssh/id_ed25519"
 		interact "${user:-$(sudo_user)}"
 		while IFS= read -r p; do
 			set -- "$@" "$p"
@@ -500,9 +695,14 @@ else
 	done
 fi
 
-install -D -o root -g root -m 755 "$BUILT" "$BIN"
-install -D -o root -g root -m 755 "$SRC/approver.sh" "$APPROVER"
-install -d -o root -g root -m 755 "$ETC"
+put 755 "$BUILT" "$BIN"
+if [ "$OS" = Darwin ]; then
+	macos_sign
+	put 755 "$SRC/macos/approver.sh" "$APPROVER"
+else
+	put 755 "$SRC/approver.sh" "$APPROVER"
+fi
+install -d -o 0 -g 0 -m 755 "$ETC"
 
 if [ ! -e "$CONFIG" ]; then
 	tmp=$(mktemp "$ETC/.protected.json.XXXXXX")
@@ -525,10 +725,12 @@ fi
 profiles=$("$BIN" --list-profiles) || die "fix $CONFIG, then run this again"
 
 missing=
-install -D -o root -g root -m 644 "$SRC/dongle/70-fanguard-dongle.rules" "$RULES"
-udevadm control --reload
-udevadm trigger --subsystem-match=tty --action=add
-udevadm settle || true
+if [ "$OS" != Darwin ]; then
+	put 644 "$SRC/dongle/70-fanguard-dongle.rules" "$RULES"
+	udevadm control --reload
+	udevadm trigger --subsystem-match=tty --action=add
+	udevadm settle || true
+fi
 for p in $profiles; do
 	[ -e "$ETC/$p.pub" ] && continue
 	if [ -e "$DONGLE" ]; then
@@ -538,6 +740,11 @@ for p in $profiles; do
 		missing="$missing $p"
 	fi
 done
+
+if [ "$OS" = Darwin ]; then
+	macos_service "$missing"
+	exit
+fi
 
 {
 	echo "[Unit]"
