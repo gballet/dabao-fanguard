@@ -17,7 +17,7 @@ jobs:
     name: Zig build and unit tests
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.16.0
@@ -29,7 +29,7 @@ jobs:
         run: zig build -Drelease -Dtarget=aarch64-linux-gnu.2.36 --prefix out-aarch64
       - name: Build (x86_64)
         run: zig build -Drelease -Dtarget=x86_64-linux-gnu.2.36
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: fanguard-x86_64
           path: zig-out/bin/
@@ -42,13 +42,13 @@ jobs:
       run:
         working-directory: dongle/fanguard-dongle-core
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - name: Tests
         run: cargo test --release --features sim
       - name: Simulator
         run: cargo build --release --features sim --bin fanguard-dongle-sim
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: fanguard-dongle-sim
           path: dongle/fanguard-dongle-core/target/release/fanguard-dongle-sim
@@ -64,8 +64,8 @@ jobs:
       matrix:
         test: [gate-test, dongle-test]
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           path: artifacts
       - name: Install dependencies
