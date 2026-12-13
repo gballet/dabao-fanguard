@@ -1,0 +1,13 @@
+# The tools that make the dongle's face model: PyTorch (for the CPU), and a C
+# compiler for the code that finds and cuts out a face (src/facecrop.c), which
+# prepares the training pictures as it prepares the camera's. Use
+# ./make-model.sh.
+#
+# The image and the packages are pinned, as far as pip pins: the versions
+# named, and whatever those need.
+FROM docker.io/library/python:3.12-slim-bookworm@sha256:1475c4f5b6bcb7d35e57661d6f5d7429ec4041275633c15f2b49350ac898276d
+RUN apt-get update -qq \
+    && apt-get install -y -qq --no-install-recommends gcc libc6-dev \
+    && rm -rf /var/lib/apt/lists/*
+RUN pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch==2.15.0 \
+    && pip install --no-cache-dir numpy==2.5.5 pillow==13.0.0 pyarrow==26.0.1

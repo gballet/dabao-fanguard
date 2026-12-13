@@ -7,9 +7,10 @@
 //! SDA on PB12 (pin 26), 3V3 (pin 36) and GND (pin 25). The dongle works
 //! without it.
 //!
-//! The protocol, the button logic, the signature and the screen's driver are
-//! in fanguard-dongle-core; this file connects them to USB serial, the pin,
-//! the I2C bus, the key slots and the random number generator.
+//! The protocol, the button logic, the signature, the face check and the
+//! screen's driver are in fanguard-dongle-core; this file connects them to
+//! USB serial, the pin, the I2C bus, the key slots and the random number
+//! generator, and gives the face check a thread of its own.
 
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -17,8 +18,9 @@ use std::time::{Duration, Instant};
 use bao1x_api::iox::IoxHal;
 use bao1x_api::{I2cApi, I2cResult, IoGpio, IoSetup, IoxDir, IoxEnable, IoxFunction, IoxPort, IoxValue};
 use fanguard_dongle_core::display::I2cWrite;
+use fanguard_dongle_core::face::{self, Embedding};
 use fanguard_dongle_core::screen::Screen;
-use fanguard_dongle_core::{next_wait, Dongle, PROFILES};
+use fanguard_dongle_core::{next_wait, Dongle, FaceJob, PROFILES};
 use usb_bao1x::UsbHid;
 
 const BUTTON_PORT: IoxPort = IoxPort::PB;
@@ -50,6 +52,48 @@ fn load_or_create_seed(xns: &xous_names::XousNames, profile: usize) -> [u8; 32] 
     assert!(stored == seed, "key seed did not read back as written");
     keys.write_app_key(mark_slot, MARK).expect("cannot store the key marker");
     seed
+}
+
+/// Where the enrolled face is kept: a marker that says it is there, then
+/// its numbers, a byte each, in the slots that follow.
+const FACE_SLOT: usize = 80;
+const FACE_MARK: &[u8; 32] = b"fanguard-dongle face v1 written\0";
+const _: () = assert!(face::EMBEDDING_LEN % 32 == 0);
+
+fn load_template(keys: &keystore::Keystore) -> Option<Embedding> {
+    if !matches!(keys.read_app_key(FACE_SLOT), Ok(mark) if &mark == FACE_MARK) {
+        return None;
+    }
+    let mut template = [0i8; face::EMBEDDING_LEN];
+    for (i, numbers) in template.chunks_exact_mut(32).enumerate() {
+        let slot = keys.read_app_key(FACE_SLOT + 1 + i).ok()?;
+        for (number, byte) in numbers.iter_mut().zip(slot) {
+            *number = byte as i8;
+        }
+    }
+    Some(template)
+}
+
+/// Keeps the enrolled face, or with `None` forgets it. The marker goes
+/// first and comes back last: a face that was not written whole is no face,
+/// and the dongle then signs with the button alone until one is enrolled
+/// again.
+fn store_template(keys: &keystore::Keystore, template: Option<&Embedding>) -> Result<(), xous::Error> {
+    keys.write_app_key(FACE_SLOT, &[0; 32])?;
+    let Some(template) = template else { return Ok(()) };
+    for (i, numbers) in template.chunks_exact(32).enumerate() {
+        let slot: [u8; 32] = core::array::from_fn(|j| numbers[j] as u8);
+        keys.write_app_key(FACE_SLOT + 1 + i, &slot)?;
+    }
+    keys.write_app_key(FACE_SLOT, FACE_MARK)
+}
+
+/// What the main loop waits for, besides the time of the next button sample.
+enum Event {
+    /// From the host.
+    Line(String),
+    /// The face thread has looked at the picture sent for this request.
+    Looked { request: u32, seen: Embedding, took: Duration },
 }
 
 fn send(usb: &UsbHid, reply: &str) {
@@ -113,15 +157,31 @@ fn main() -> ! {
         None,
     );
 
-    let mut dongle = Dongle::new(core::array::from_fn(|profile| load_or_create_seed(&xns, profile)));
+    let keys = keystore::Keystore::new(&xns);
+    let template = load_template(&keys);
+    log::info!("a face is {}", if template.is_some() { "enrolled" } else { "not enrolled: the button alone approves" });
+    let mut dongle = Dongle::new(core::array::from_fn(|profile| load_or_create_seed(&xns, profile)), template);
 
     // USB serial is read on its own thread, so the button can be sampled
     // while waiting for the host.
-    let (tx, rx) = mpsc::channel::<String>();
+    let (tx, rx) = mpsc::channel::<Event>();
+    let looked = tx.clone();
     std::thread::spawn(move || {
         let usb = UsbHid::new();
         loop {
-            if tx.send(usb.serial_wait_ascii(Some('\n'))).is_err() {
+            if tx.send(Event::Line(usb.serial_wait_ascii(Some('\n')))).is_err() {
+                return;
+            }
+        }
+    });
+    // Looking at a picture is millions of multiplications. On a thread of
+    // its own it does not keep the loop below from the button.
+    let (jobs, todo) = mpsc::channel::<FaceJob>();
+    std::thread::spawn(move || {
+        for job in todo {
+            let start = Instant::now();
+            let seen = face::embed(&job.picture);
+            if looked.send(Event::Looked { request: job.request, seen, took: start.elapsed() }).is_err() {
                 return;
             }
         }
@@ -140,7 +200,7 @@ fn main() -> ! {
         let wait = next_wait(&dongle, now_ms, wake_ms, SAMPLE);
         let received = match wait {
             Some(wait) => match rx.recv_timeout(wait) {
-                Ok(text) => Some(text),
+                Ok(event) => Some(event),
                 Err(mpsc::RecvTimeoutError::Timeout) => None,
                 Err(mpsc::RecvTimeoutError::Disconnected) => panic!("serial thread died"),
             },
@@ -148,8 +208,21 @@ fn main() -> ! {
         };
         let now_ms = start.elapsed().as_millis() as u64;
         let mut reply = String::new();
-        if let Some(text) = received {
-            reply.push_str(&dongle.receive(text.as_bytes(), now_ms));
+        match received {
+            Some(Event::Line(text)) => reply.push_str(&dongle.receive(text.as_bytes(), now_ms)),
+            Some(Event::Looked { request, seen, took }) => {
+                // On the serial pins only: the host learns whether it
+                // matched, not how nearly.
+                match dongle.similarity_to_enrolled(&seen) {
+                    Some(similarity) => log::info!("face: {} ms, similarity {similarity} of 1000", took.as_millis()),
+                    None => log::info!("face: {} ms", took.as_millis()),
+                }
+                reply.push_str(&dongle.face_done(request, &seen, now_ms));
+            }
+            None => {}
+        }
+        if let Some(job) = dongle.take_face_job() {
+            jobs.send(job).expect("face thread died");
         }
         if dongle.is_armed() {
             let pressed = iox.get_gpio_pin_value(BUTTON_PORT, BUTTON_PIN) == IoxValue::Low;
@@ -157,6 +230,13 @@ fn main() -> ! {
         }
         if !reply.is_empty() {
             send(&usb, &reply);
+        }
+        if let Some(template) = dongle.take_new_template() {
+            // The host has been told. If this fails, the face is the
+            // enrolled one only until the dongle is unplugged.
+            if let Err(e) = store_template(&keys, template.as_ref()) {
+                log::error!("cannot store the enrolled face: {e:?}");
+            }
         }
         // After the reply: the host does not wait for the screen.
         wake_ms = screen.update(&mut dongle, now_ms);

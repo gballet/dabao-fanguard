@@ -8,10 +8,11 @@
 # user who owns the checkout rather than as root. FANGUARD_BIN=FILE installs
 # FILE instead, without building.
 #
-# It installs the daemon in /usr/local/sbin, the dialog approver in
-# /usr/local/lib/fanguard and the service in /etc/systemd/system. The paths
-# given are written to /etc/fanguard/protected.json, unless that file is
-# already there: then it is kept as it is, and no path may be given.
+# It installs the daemon in /usr/local/sbin, the dialog approver and the
+# camera helper in /usr/local/lib/fanguard and the service in
+# /etc/systemd/system. The paths given are written to
+# /etc/fanguard/protected.json, unless that file is already there: then it is
+# kept as it is, and no path may be given.
 #
 # --user defaults to the user who ran sudo. With no path, no configuration
 # yet and a terminal, it asks whose desktop shows the requests (that same
@@ -24,6 +25,10 @@
 # profile of the configuration that has no key yet (the button held down for
 # 2 seconds each).
 #
+# With --camera VIDEO, the service takes pictures with that camera for a
+# dongle that has a face enrolled (see "Face check" in README.md). Enrolling
+# the face is left to you, once the service runs.
+#
 #   sudo ./install.sh --uninstall
 #
 # removes all of it but /etc/fanguard, which holds the configuration and the
@@ -35,6 +40,7 @@ NAME=dabao-fanguard
 BIN=/usr/local/sbin/$NAME
 LIBDIR=/usr/local/lib/fanguard
 APPROVER=$LIBDIR/approve-dialog.sh
+FACECAM=$LIBDIR/fanguard-facecam
 ETC=/etc/fanguard
 CONFIG=$ETC/protected.json
 UNIT=/etc/systemd/system/$NAME.service
@@ -46,11 +52,14 @@ BUILT=${FANGUARD_BIN:-$SRC/zig-out/bin/$NAME}
 
 usage() {
 	cat <<EOF
-usage: sudo $0 [--user USER] [PATH...]
+usage: sudo $0 [--user USER] [--camera VIDEO] [PATH...]
        sudo $0 --uninstall
 
   --user USER   the user who sees the requests, on their desktop
                 (default: the user who ran sudo); the dongle approves
+  --camera VIDEO
+                the camera that sees who is at the desk, e.g. /dev/video0,
+                for a dongle that has a face enrolled
   PATH          a file or folder to protect, written to $CONFIG
                 (only when that file does not exist yet); with none, the
                 installer looks for secrets in USER's home and asks
@@ -423,11 +432,13 @@ interact() { # DEFAULT-USER
 	confirm "$tool" "$work/chosen" "$home" "$user"
 }
 
-user='' uninstall=false
+user='' camera='' uninstall=false
 while [ $# -gt 0 ]; do
 	case "$1" in
 	--user) [ $# -ge 2 ] || die "--user needs a value"; user=$2; shift 2 ;;
 	--user=*) user=${1#--user=}; shift ;;
+	--camera) [ $# -ge 2 ] || die "--camera needs a value"; camera=$2; shift 2 ;;
+	--camera=*) camera=${1#--camera=}; shift ;;
 	--uninstall) uninstall=true; shift ;;
 	-h | --help) usage; exit 0 ;;
 	--) shift; break ;;
@@ -441,11 +452,11 @@ done
 [ -d /run/systemd/system ] || die "this system does not run systemd; start $NAME some other way (see README.md)"
 
 if $uninstall; then
-	if [ -n "$user" ] || [ $# -gt 0 ]; then
+	if [ -n "$user" ] || [ -n "$camera" ] || [ $# -gt 0 ]; then
 		die "--uninstall takes no other option or PATH"
 	fi
 	systemctl disable --now "$NAME.service" 2>/dev/null || true
-	rm -f "$UNIT" "$BIN" "$APPROVER" "$RULES"
+	rm -f "$UNIT" "$BIN" "$APPROVER" "$FACECAM" "$RULES"
 	rmdir "$LIBDIR" 2>/dev/null || true
 	systemctl daemon-reload
 	if command -v udevadm >/dev/null 2>&1; then
@@ -476,6 +487,17 @@ if [ -n "${FANGUARD_BIN:-}" ]; then
 else
 	build
 fi
+# The camera helper is built along with the daemon, and sits next to it.
+BUILT_FACECAM=$(dirname "$BUILT")/fanguard-facecam
+if [ -n "$camera" ]; then
+	# Written into the service file as it is.
+	case "$camera" in
+	/*[!A-Za-z0-9/._-]*) die "--camera: not the path of a video device: $camera" ;;
+	/*) ;;
+	*) die "--camera: not an absolute path: $camera" ;;
+	esac
+	[ -x "$BUILT_FACECAM" ] || die "--camera: there is no camera helper at $BUILT_FACECAM"
+fi
 
 if [ -e "$CONFIG" ]; then
 	[ $# -eq 0 ] || die "$CONFIG already exists: add the paths to it by hand, then run this again without PATH"
@@ -502,6 +524,9 @@ fi
 
 install -D -o root -g root -m 755 "$BUILT" "$BIN"
 install -D -o root -g root -m 755 "$SRC/approver.sh" "$APPROVER"
+if [ -x "$BUILT_FACECAM" ]; then
+	install -D -o root -g root -m 755 "$BUILT_FACECAM" "$FACECAM"
+fi
 install -d -o root -g root -m 755 "$ETC"
 
 if [ ! -e "$CONFIG" ]; then
@@ -533,7 +558,8 @@ for p in $profiles; do
 	[ -e "$ETC/$p.pub" ] && continue
 	if [ -e "$DONGLE" ]; then
 		echo "Enrolling profile \"$p\": hold the dongle's button down for 2 seconds."
-		"$BIN" --dongle "$DONGLE" --enroll "$p" || missing="$missing $p"
+		# The camera, too: a dongle that has a face enrolled asks for it.
+		"$BIN" --dongle "$DONGLE" ${camera:+--camera "$camera"} --enroll "$p" || missing="$missing $p"
 	else
 		missing="$missing $p"
 	fi
@@ -547,7 +573,7 @@ done
 	echo "Before=systemd-user-sessions.service"
 	echo
 	echo "[Service]"
-	echo "ExecStart=$BIN --user $user --dongle $DONGLE"
+	echo "ExecStart=$BIN --user $user --dongle $DONGLE${camera:+ --camera $camera}"
 	echo "Restart=on-failure"
 	echo "RestartSec=2"
 	# Never chosen by the out-of-memory killer: if it were killed, every open

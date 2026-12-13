@@ -18,7 +18,9 @@ zig build -Drelease
 ```
 
 It needs Zig 0.16. `-Drelease` builds in ReleaseSafe mode, which keeps Zig's
-bounds checks. The executable is written to `zig-out/bin/dabao-fanguard`.
+bounds checks. The executable is written to `zig-out/bin/dabao-fanguard`,
+and the camera helper of the [face check](#face-check) to
+`zig-out/bin/fanguard-facecam`.
 
 ## Run
 
@@ -188,7 +190,9 @@ dongle/build.sh
 
 This writes `loader.uf2`, `xous.uf2` and `apps.uf2` (the Xous loader, the
 kernel with its services, and the dongle app), their checksums, and the
-dongle simulator used by the tests to `dongle/out/`.
+dongle simulator used by the tests to `dongle/out/`. The model of the
+[face check](#face-check) is part of the dongle app; it is in the
+repository as it was trained, and `dongle/face-model` is what trained it.
 
 xous-core is built as pinned but for `dongle/xous-core.patch`: it adds the
 dongle's two crates to the workspace, and bounds the waits of the I2C driver.
@@ -338,6 +342,160 @@ there is nothing to switch.
   With a screen, it shows that profile before you press; without one, it has
   no way to say which. Profiles tell you what is being asked; they do not
   limit what the button can allow.
+- A dongle can be made to ask for a face as well as the button: see
+  [Face check](#face-check), and what that does and does not prove.
+
+## Face check
+
+A dongle can ask for more than its button. Once a face is enrolled on it, it
+approves a request only if its button has been held down **and** a picture
+from the computer's camera shows that face. The comparison runs on the
+dongle's chip, and the enrolled face stays there.
+
+This is an experiment. It has run against the dongle simulator and the
+kernel's test camera; the firmware with it builds for the board, but it has
+not been run on a board yet, nor in front of a real camera. Read
+[what it proves](#what-the-face-check-proves-and-what-it-does-not) before
+relying on it for anything.
+
+### How it works
+
+- When a dongle with a face enrolled takes a request, it tells fanguard that
+  it wants to see who is there. Fanguard then starts its camera helper,
+  `fanguard-facecam`, on the camera given with `--camera`. For as long as
+  the request waits, the helper takes pictures, finds the largest face in
+  each and cuts it out as 64 x 64 pixels of grey, and fanguard sends that to
+  the dongle. Without a face in front of the camera, nothing is sent.
+- On the dongle, a small neural network turns the picture into 128 numbers
+  and compares them with those of the enrolled face: 19 layers, 195,000
+  weights of 8 bits each, 7.1 million multiplications a picture, 211 kB of
+  the firmware. It computes in integers alone, as the chip has no floating
+  point, on a thread of its own, so that the button is still sampled
+  meanwhile.
+- The dongle signs once the button has been held down for 2 seconds and a
+  picture has shown the enrolled face, in either order: a picture counts for
+  5 seconds, and a press waits 5 seconds for one. Its screen says "Look at
+  the camera" until a picture has matched. A press that no such picture
+  follows is denied, and fanguard's log says whether the camera saw another
+  face or none. A short press denies, whatever the camera saw.
+- The enrolled face is kept on the dongle, as those 128 numbers, in the
+  chip's key slots; the computer keeps nothing of it. The dongle tells the
+  computer whether a picture matched, not how nearly.
+
+### Set up
+
+Flash the firmware of this version (see [Dongle](#dongle)), and install the
+camera helper where fanguard looks for it:
+
+```sh
+sudo install -D -m 755 zig-out/bin/fanguard-facecam /usr/local/lib/fanguard/fanguard-facecam
+```
+
+`sudo ./install.sh --camera /dev/video0 ...` does that, and has the service
+use that camera. Then enrol your face:
+
+```sh
+sudo dabao-fanguard --dongle /dev/fanguard-dongle --camera /dev/video0 --face-enroll
+```
+
+Look at the camera. The dongle takes 5 pictures, and its screen counts them;
+then hold its button down for 2 seconds. From then on the dongle asks for
+that face, whoever asks it to sign, so fanguard has to run with `--camera`:
+
+```sh
+sudo dabao-fanguard --dongle /dev/fanguard-dongle --camera /dev/video0 --user "$USER" ~/.ssh
+```
+
+Without `--camera`, such a dongle approves nothing. Enrolling again replaces
+the face. `--face-forget` (and the button held down) removes it, and the
+button alone approves again:
+
+```sh
+sudo dabao-fanguard --dongle /dev/fanguard-dongle --face-forget
+```
+
+The camera must give uncompressed pictures (YUYV or the like, which most
+webcams offer at 640 x 480); it is on only while a request waits. If the
+dongle does not see you, look at what it is sent:
+
+```sh
+fanguard-facecam --frame /dev/video0 >shot.pgm   # what the camera sees
+fanguard-facecam --still shot.pgm >face.gray     # the face cut out of it, or "no face found"
+```
+
+and at the firmware's log on the board's serial pins, which says how long
+each picture took and how near it was to the enrolled face.
+
+A template is that of the model that made it: after flashing a firmware
+with another model, enrol the face again.
+
+### The model
+
+The network is a MobileNet-style stack of 3 x 3 convolutions over one
+channel at a time and 1 x 1 convolutions across channels, small enough for
+the chip: the app with it is 513 kB of the 893 kB that a Dabao has for one.
+`dongle/face-model/make-model.sh` trains it, turns it into integers and
+measures it, in a container; `dongle/fanguard-dongle-core/src/face.rs` runs
+it, and the two agree to the bit on the test pictures.
+
+It was trained to tell apart the 10,158 people of
+[CelebA](https://mmlab.ie.cuhk.edu.hk/projects/CelebA.html), on the 184,171
+of its pictures in which fanguard's own face finder (the
+[pico](https://github.com/nenadmarkus/pico) detector, in `src/pico`) finds a
+face, and measured on the 6000 pairs of pictures of
+[LFW](https://vis-www.cs.umass.edu/lfw/), which it was not trained on. In
+5492 of those pairs the finder found a face in both pictures. Of these, as
+the dongle computes:
+
+| Of the pairs of two different people, this share passes as one | Of the pairs of one person, this share passes | Threshold on the cosine |
+| ---: | ---: | ---: |
+| 5 % | 92.0 % | 0.242 |
+| 1 % | 80.9 % | 0.344 |
+| **0.5 %** | **75.5 %** | **0.381** |
+| 0.1 % | 64.3 % | 0.436 |
+
+The threshold built into the firmware is the one in bold. With the best
+threshold for each tenth of the pairs, picked on the other nine tenths, 93.6
+% of the pairs are told rightly (93.7 % before the model was turned into
+integers). That is far from what face recognition can do:
+[MobileFaceNet](https://arxiv.org/abs/1804.07573), the usual small model,
+reports 99.5 % on all 6000 pairs, with five times the weights, pictures of
+112 x 112 pixels in colour and many more of them to learn from. This model
+is what fits the chip and trains in an hour on a desktop computer.
+
+These numbers are for two single pictures from different days, cameras and
+lights. At a desk the dongle compares a picture with the average of five
+taken by the same camera, which is an easier task; how much easier has not
+been measured. Nor has the time that the chip takes for a picture: 7.1
+million multiplications on a 350 MHz core should be a fraction of a second.
+
+### What the face check proves, and what it does not
+
+- **The camera is the computer's.** The dongle cannot tell where a picture
+  comes from. A program that is root on the computer can send it any
+  picture, such as one it took of you earlier. So against such a program the
+  check adds nothing; it still cannot press the button.
+- **Against a program of the user's**, which is what the rest of fanguard is
+  about, it adds nothing either: such a program could not press the button
+  before, and the dongle's device and the camera helper are root's.
+- **What it adds is about people.** Someone else at your desk, with the
+  dongle plugged in and a request pending, cannot approve it with a press.
+- **A photo of you does.** Nothing checks that the face in front of the
+  camera is alive: a picture of you held up to it, on paper or on a phone,
+  passes.
+- **Some strangers pass.** By the table above, about one pair of different
+  people in 200 passes, and the dongle looks at several pictures for one
+  request. People who look alike pass more often than that.
+- **The button guards the face.** Enrolling a face, replacing it and
+  forgetting it take the button, and root on the computer; they do not take
+  the face that is enrolled.
+- A dongle with a face enrolled is of no use on a computer without a camera,
+  or in the dark.
+
+The check will mean more with a camera on the dongle itself, whose pictures
+never pass through the computer. The chip has a port for one, but the Dabao
+board does not bring its pins out: that takes a camera on SPI or another
+board, and is what we want to do next.
 
 ## Self-protection
 
@@ -352,6 +510,7 @@ root and writable only by root:
 - the approver,
 - the configuration file,
 - each profile's dongle key and the dongle's device path,
+- the camera helper, if a camera is given,
 
 and the same goes for every folder and symlink on the way to them (whoever
 can write to a folder can swap the file inside it). A folder with the sticky
@@ -388,9 +547,13 @@ does not run lifecycle scripts; `npm install` does.
 zig build test
 ```
 
-runs the unit tests. `tests/gate-test.sh` and `tests/dongle-test.sh` check the
-daemon end to end; they need root and a throwaway VM, see the comments at
-their top. Both use the dongle simulator, which
-`dongle/build.sh` builds from the same code as the firmware (protocol, button
-logic, signature); only the code that touches the board's hardware is not
-covered by it.
+runs the unit tests. `tests/gate-test.sh`, `tests/dongle-test.sh` and
+`tests/face-test.sh` check the daemon end to end; they need root and a
+throwaway VM, see the comments at their top. They use the dongle simulator,
+which `dongle/build.sh` builds from the same code as the firmware (protocol,
+button logic, signature, face check); only the code that touches the board's
+hardware is not covered by it. `tests/face-test.sh` uses no camera: a script
+stands in for the camera helper. The helper itself is checked by
+`tests/camera-test.sh`, against the kernel's test camera (the `vivid`
+driver), which shows no face; that the helper finds a face in a picture is
+checked where the model is made, on the faces of LFW.

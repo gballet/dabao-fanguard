@@ -63,8 +63,10 @@ fn run(gpa: std.mem.Allocator, o: *const args.Options) error{OutOfMemory}!u8 {
         const default = (try profiles.get(gpa, c.FG_DEFAULT_PROFILE)).?;
         try default.paths.appendSlice(gpa, o.paths.items);
     }
-    // Read here, before fg_run() puts any mark on a file.
-    if (o.enroll == null and (o.config != null or o.paths.items.len == 0)) {
+    // Read here, before fg_run() puts any mark on a file. What is done with
+    // the dongle alone needs no list of files.
+    const dongle_only = o.enroll != null or o.face_enroll or o.face_forget;
+    if (!dongle_only and (o.config != null or o.paths.items.len == 0)) {
         if (!try loadConfig(gpa, o, &profiles)) return 1;
     }
     if (o.list_profiles) {
@@ -88,6 +90,10 @@ fn run(gpa: std.mem.Allocator, o: *const args.Options) error{OutOfMemory}!u8 {
         .dongle = o.dongle.?.ptr, // args.parse requires it
         .key_dir = key_dir.ptr,
         .enroll = if (o.enroll) |e| e.ptr else null,
+        .camera = if (o.camera) |cam| cam.ptr else null,
+        .face_helper = o.face_helper.ptr,
+        .face_enroll = o.face_enroll,
+        .face_forget = o.face_forget,
         .profiles = &list,
         .n_profiles = profiles.len,
     };

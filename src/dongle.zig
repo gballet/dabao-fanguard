@@ -47,6 +47,23 @@ pub const Event = enum(c_uint) {
     pubkey = c.FG_DONGLE_PUBKEY,
     /// The dongle did not take a command.
     err = c.FG_DONGLE_ERROR,
+    /// The dongle has the request and waits for the button, and for
+    /// pictures: it has a face enrolled, or is enrolling one.
+    armed_face = c.FG_DONGLE_ARMED_FACE,
+    /// The button was held down, but no picture showed the enrolled face.
+    no_face = c.FG_DONGLE_NO_FACE,
+    /// The dongle took a piece of a picture, and says where the next goes.
+    face_more = c.FG_DONGLE_FACE_MORE,
+    /// The dongle has looked at a picture: it shows the enrolled face,
+    face_match = c.FG_DONGLE_FACE_MATCH,
+    /// or does not,
+    face_nomatch = c.FG_DONGLE_FACE_NOMATCH,
+    /// or is one more of the face being enrolled; it says how many it has.
+    face_taken = c.FG_DONGLE_FACE_TAKEN,
+    /// The face in the pictures is now the enrolled one.
+    face_enrolled = c.FG_DONGLE_FACE_ENROLLED,
+    /// The dongle has no face enrolled any more.
+    face_forgotten = c.FG_DONGLE_FACE_FORGOTTEN,
 };
 
 /// What the daemon is waiting to hear about.
@@ -69,21 +86,27 @@ fn parseHex(comptime n: usize, hex: []const u8) ?[n]u8 {
 }
 
 /// The reason that the dongle gives for not taking a command, if that is
-/// what the line says. Its answer to a CANCEL while no request waits is left
-/// out: the daemon cancels every request it does not allow, also those that
-/// the dongle has answered itself.
+/// what the line says. Two answers are left out, as they come of the daemon
+/// and the dongle each ending a request without waiting for the other: to a
+/// CANCEL while no request waits (the daemon cancels every request it does
+/// not allow, also those that the dongle has answered itself), and to a
+/// piece of a picture that reaches the dongle after its request is over.
 pub fn errorReason(line: []const u8) ?[]const u8 {
     const prefix = magic ++ " ERR ";
     if (!std.mem.startsWith(u8, line, prefix)) return null;
     const reason = std.mem.trim(u8, line[prefix.len..], " \r");
-    if (reason.len == 0 or std.mem.eql(u8, reason, "nothing to cancel")) return null;
+    if (reason.len == 0) return null;
+    for ([_][]const u8{ "nothing to cancel", "no request that takes a picture" }) |expected| {
+        if (std.mem.eql(u8, reason, expected)) return null;
+    }
     return reason;
 }
 
 /// What one line from the dongle means, given what is expected. Lines that
 /// are not well-formed, or that are about something else, mean nothing. A
-/// reported public key is stored in `pubkey_out`.
-pub fn classify(line: []const u8, expect: Expect, pubkey_out: ?*[pubkey_len]u8) Event {
+/// reported public key is stored in `pubkey_out`; the offset that `face_more`
+/// comes with, or the count of `face_taken`, in `number_out`.
+pub fn classify(line: []const u8, expect: Expect, pubkey_out: ?*[pubkey_len]u8, number_out: ?*u32) Event {
     if (errorReason(line) != null) return .err;
     var words = std.mem.tokenizeAny(u8, line, " \r");
     if (!std.mem.eql(u8, words.next() orelse return .none, magic)) return .none;
@@ -99,13 +122,36 @@ pub fn classify(line: []const u8, expect: Expect, pubkey_out: ?*[pubkey_len]u8) 
     }
 
     const want = expect.digest orelse return .none;
+    // About the picture on its way, which is for the request in progress.
+    if (std.mem.eql(u8, verb, "FACE")) {
+        const what: Event, const counted = if (std.mem.eql(u8, arg, "more"))
+            .{ .face_more, true }
+        else if (std.mem.eql(u8, arg, "taken"))
+            .{ .face_taken, true }
+        else if (std.mem.eql(u8, arg, "match"))
+            .{ .face_match, false }
+        else if (std.mem.eql(u8, arg, "nomatch"))
+            .{ .face_nomatch, false }
+        else
+            return .none;
+        if (counted) {
+            const number = std.fmt.parseInt(u32, words.next() orelse return .none, 10) catch return .none;
+            (number_out orelse return .none).* = number;
+        }
+        return if (words.next() == null) what else .none;
+    }
+
     const got = parseHex(digest_len, arg) orelse return .none;
     if (!std.mem.eql(u8, &got, want)) return .none;
 
-    if (std.mem.eql(u8, verb, "ARMED")) return if (words.next() == null) .armed else .none;
+    if (std.mem.eql(u8, verb, "ARMED")) {
+        const more = words.next() orelse return .armed;
+        return if (std.mem.eql(u8, more, "face") and words.next() == null) .armed_face else .none;
+    }
     if (std.mem.eql(u8, verb, "DENY")) {
         const reason = words.next() orelse return .denied;
-        return if (std.mem.eql(u8, reason, "button")) .refused else .denied;
+        if (std.mem.eql(u8, reason, "button")) return .refused;
+        return if (std.mem.eql(u8, reason, "face")) .no_face else .denied;
     }
     if (std.mem.eql(u8, verb, "SIG")) {
         const sig = parseHex(sig_len, words.next() orelse return .none) orelse return .none;
@@ -113,6 +159,9 @@ pub fn classify(line: []const u8, expect: Expect, pubkey_out: ?*[pubkey_len]u8) 
         const key = expect.pubkey orelse return .bad_signature;
         return if (verify(want, expect.path, &sig, key)) .approved else .bad_signature;
     }
+    if (words.next() != null) return .none;
+    if (std.mem.eql(u8, verb, "FACE-ENROLLED")) return .face_enrolled;
+    if (std.mem.eql(u8, verb, "FACE-FORGOTTEN")) return .face_forgotten;
     return .none;
 }
 
@@ -232,6 +281,26 @@ export fn fg_dongle_pubkey_cmd(profile: c.struct_fg_str, out: [*c]u8, cap: usize
     return cmd.len;
 }
 
+comptime {
+    // "FG2 FACE <offset> <piece>\n", each byte of the piece as two hex digits
+    std.debug.assert(c.FG_DONGLE_CMD_MAX >= magic.len + " FACE ".len + 4 + 1 + 2 * c.FG_DONGLE_FACE_CHUNK + 1);
+}
+
+export fn fg_dongle_face_cmd(offset: usize, piece: c.struct_fg_str, out: [*c]u8, cap: usize) usize {
+    const cmd = std.fmt.bufPrint(out[0..cap], magic ++ " FACE {d} {x}\n", .{ offset, slice(piece) }) catch return 0;
+    return cmd.len;
+}
+
+export fn fg_dongle_face_enroll_cmd(digest: [*c]const u8, out: [*c]u8, cap: usize) usize {
+    const cmd = std.fmt.bufPrint(out[0..cap], magic ++ " FACE-ENROLL {x}\n", .{digest[0..digest_len]}) catch return 0;
+    return cmd.len;
+}
+
+export fn fg_dongle_face_forget_cmd(digest: [*c]const u8, out: [*c]u8, cap: usize) usize {
+    const cmd = std.fmt.bufPrint(out[0..cap], magic ++ " FACE-FORGET {x}\n", .{digest[0..digest_len]}) catch return 0;
+    return cmd.len;
+}
+
 export fn fg_dongle_reset() void {
     lines = .{};
 }
@@ -240,6 +309,7 @@ export fn fg_dongle_feed(
     bytes: [*c]c.struct_fg_str,
     expect: [*c]const c.struct_fg_dongle_expect,
     pubkey_out: [*c]u8,
+    number_out: [*c]u32,
     error_out: [*c]c.struct_fg_str,
 ) c.enum_fg_dongle_event {
     var in = slice(bytes.*);
@@ -252,7 +322,12 @@ export fn fg_dongle_feed(
         .profile = slice(expect.*.profile),
     };
     while (lines.next(&in)) |line| {
-        const what = classify(line, e, if (pubkey_out != null) pubkey_out[0..pubkey_len] else null);
+        const what = classify(
+            line,
+            e,
+            if (pubkey_out != null) pubkey_out[0..pubkey_len] else null,
+            if (number_out != null) &number_out[0] else null,
+        );
         if (what == .err) {
             // `line` is in `lines`, and stays as it is until the next call.
             const reason = errorReason(line).?;
@@ -276,6 +351,9 @@ comptime {
         .{ fg_key_path, c.fg_key_path },
         .{ fg_dongle_sign_cmd, c.fg_dongle_sign_cmd },
         .{ fg_dongle_pubkey_cmd, c.fg_dongle_pubkey_cmd },
+        .{ fg_dongle_face_cmd, c.fg_dongle_face_cmd },
+        .{ fg_dongle_face_enroll_cmd, c.fg_dongle_face_enroll_cmd },
+        .{ fg_dongle_face_forget_cmd, c.fg_dongle_face_forget_cmd },
         .{ fg_dongle_reset, c.fg_dongle_reset },
         .{ fg_dongle_feed, c.fg_dongle_feed },
         .{ fg_parse_pubkey, c.fg_parse_pubkey },
@@ -301,7 +379,7 @@ const kat_line = "FG2 SIG " ++ kat_digest_hex ++ " " ++ kat_sig_hex;
 const signing: Expect = .{ .digest = &kat_digest, .pubkey = &kat_pubkey };
 
 fn event(line: []const u8, expect: Expect) Event {
-    return classify(line, expect, null);
+    return classify(line, expect, null, null);
 }
 
 test "a signature from the firmware verifies" {
@@ -356,14 +434,49 @@ test "armed and deny lines" {
     try testing.expectEqual(Event.none, event("FG2 DENY " ++ kat_digest_hex ++ " button", .{ .digest = &kat_pubkey }));
 }
 
+test "what the dongle says about a face" {
+    const armed = "FG2 ARMED " ++ kat_digest_hex;
+    try testing.expectEqual(Event.armed_face, event(armed ++ " face", signing));
+    try testing.expectEqual(Event.none, event(armed ++ " face extra", signing));
+    try testing.expectEqual(Event.no_face, event("FG2 DENY " ++ kat_digest_hex ++ " face", signing));
+    try testing.expectEqual(Event.face_enrolled, event("FG2 FACE-ENROLLED " ++ kat_digest_hex, signing));
+    try testing.expectEqual(Event.face_forgotten, event("FG2 FACE-FORGOTTEN " ++ kat_digest_hex ++ "\r", signing));
+    // of another request, or with more to it
+    try testing.expectEqual(Event.none, event("FG2 FACE-ENROLLED " ++ kat_pubkey_hex, signing));
+    try testing.expectEqual(Event.none, event("FG2 FACE-ENROLLED " ++ kat_digest_hex ++ " x", signing));
+
+    // about the picture on its way
+    var number: u32 = 0;
+    try testing.expectEqual(Event.face_more, classify("FG2 FACE more 240", signing, null, &number));
+    try testing.expectEqual(@as(u32, 240), number);
+    try testing.expectEqual(Event.face_taken, classify("FG2 FACE taken 3\r", signing, null, &number));
+    try testing.expectEqual(@as(u32, 3), number);
+    try testing.expectEqual(Event.face_match, classify("FG2 FACE match", signing, null, &number));
+    try testing.expectEqual(Event.face_nomatch, classify("FG2 FACE nomatch", signing, null, null));
+    for ([_][]const u8{
+        "FG2 FACE",
+        "FG2 FACE more",
+        "FG2 FACE more x",
+        "FG2 FACE more -1",
+        "FG2 FACE more 240 1",
+        "FG2 FACE match 1",
+        "FG2 FACE seen",
+    }) |line| {
+        try testing.expectEqual(Event.none, classify(line, signing, null, &number));
+    }
+    // with nowhere to put the number, or while no request is in progress
+    try testing.expectEqual(Event.none, classify("FG2 FACE more 240", signing, null, null));
+    try testing.expectEqual(Event.none, classify("FG2 FACE match", .{ .profile = "work" }, null, &number));
+}
+
 test "a public key counts only for the profile asked about" {
     var key: [pubkey_len]u8 = undefined;
     const line = "FG2 PUBKEY work " ++ kat_pubkey_hex;
-    try testing.expectEqual(Event.pubkey, classify(line, .{ .profile = "work" }, &key));
+    try testing.expectEqual(Event.pubkey, classify(line, .{ .profile = "work" }, &key, null));
     try testing.expectEqualSlices(u8, &kat_pubkey, &key);
-    try testing.expectEqual(Event.none, classify(line, .{ .profile = "personal" }, &key));
-    try testing.expectEqual(Event.none, classify(line, .{}, &key));
-    try testing.expectEqual(Event.none, classify(line, .{ .profile = "work" }, null));
+    try testing.expectEqual(Event.none, classify(line, .{ .profile = "personal" }, &key, null));
+    try testing.expectEqual(Event.none, classify(line, .{}, &key, null));
+    try testing.expectEqual(Event.none, classify(line, .{ .profile = "work" }, null, null));
 }
 
 test "malformed lines mean nothing" {
@@ -397,6 +510,12 @@ test "a command that the dongle did not take" {
     try testing.expectEqual(@as(?[]const u8, null), errorReason("FG2 ARMED " ++ kat_digest_hex));
 }
 
+test "an answer that crosses the end of its request is not a command refused" {
+    try testing.expectEqual(@as(?[]const u8, null), errorReason("FG2 ERR nothing to cancel"));
+    try testing.expectEqual(@as(?[]const u8, null), errorReason("FG2 ERR no request that takes a picture\r"));
+    try testing.expectEqualStrings("bad picture", errorReason("FG2 ERR bad picture").?);
+}
+
 test "lines are reassembled from pieces and overlong ones dropped" {
     var l: Lines = .{};
     var in: []const u8 = "FG2 AR";
@@ -426,16 +545,17 @@ test "fg_dongle_feed stops at the first event and keeps the rest" {
     };
     var key: [pubkey_len]u8 = undefined;
     var reason: c.struct_fg_str = undefined;
-    try testing.expectEqual(@as(c_uint, c.FG_DONGLE_ARMED), fg_dongle_feed(&bytes, &expect, &key, &reason));
-    try testing.expectEqual(@as(c_uint, c.FG_DONGLE_APPROVED), fg_dongle_feed(&bytes, &expect, &key, &reason));
-    try testing.expectEqual(@as(c_uint, c.FG_DONGLE_PUBKEY), fg_dongle_feed(&bytes, &expect, &key, &reason));
+    var number: u32 = undefined;
+    try testing.expectEqual(@as(c_uint, c.FG_DONGLE_ARMED), fg_dongle_feed(&bytes, &expect, &key, &number, &reason));
+    try testing.expectEqual(@as(c_uint, c.FG_DONGLE_APPROVED), fg_dongle_feed(&bytes, &expect, &key, &number, &reason));
+    try testing.expectEqual(@as(c_uint, c.FG_DONGLE_PUBKEY), fg_dongle_feed(&bytes, &expect, &key, &number, &reason));
     try testing.expectEqualSlices(u8, &kat_pubkey, &key);
-    try testing.expectEqual(@as(c_uint, c.FG_DONGLE_NONE), fg_dongle_feed(&bytes, &expect, &key, &reason));
+    try testing.expectEqual(@as(c_uint, c.FG_DONGLE_NONE), fg_dongle_feed(&bytes, &expect, &key, &number, &reason));
     try testing.expectEqual(@as(usize, 0), bytes.len);
 
     const refusal = "FG2 ERR nothing to cancel\nFG2 ERR unknown command\n";
     bytes = .{ .ptr = refusal.ptr, .len = refusal.len };
-    try testing.expectEqual(@as(c_uint, c.FG_DONGLE_ERROR), fg_dongle_feed(&bytes, &expect, &key, &reason));
+    try testing.expectEqual(@as(c_uint, c.FG_DONGLE_ERROR), fg_dongle_feed(&bytes, &expect, &key, &number, &reason));
     try testing.expectEqualStrings("unknown command", slice(reason));
 
     // Of a path too long for the dongle, the signature covers what the dongle
@@ -451,7 +571,7 @@ test "fg_dongle_feed stops at the first event and keeps the rest" {
         .profile = .{ .ptr = "", .len = 0 },
     };
     bytes = .{ .ptr = signed.ptr, .len = signed.len };
-    try testing.expectEqual(@as(c_uint, c.FG_DONGLE_APPROVED), fg_dongle_feed(&bytes, &for_long, &key, &reason));
+    try testing.expectEqual(@as(c_uint, c.FG_DONGLE_APPROVED), fg_dongle_feed(&bytes, &for_long, &key, &number, &reason));
 }
 
 test "commands and the key file" {
@@ -477,6 +597,17 @@ test "commands and the key file" {
 
     n = fg_dongle_pubkey_cmd(work, &buf, buf.len);
     try testing.expectEqualStrings("FG2 PUBKEY work\n", buf[0..n]);
+    n = fg_dongle_face_cmd(240, .{ .ptr = "\x00\x7f\xff", .len = 3 }, &buf, buf.len);
+    try testing.expectEqualStrings("FG2 FACE 240 007fff\n", buf[0..n]);
+    // the last piece of a picture, as long as a piece may be, fits a command
+    const piece = [_]u8{0xab} ** c.FG_DONGLE_FACE_CHUNK;
+    n = fg_dongle_face_cmd(c.FG_DONGLE_FACE_BYTES - piece.len, .{ .ptr = &piece, .len = piece.len }, &buf, buf.len);
+    try testing.expectEqual("FG2 FACE 3856 ".len + 2 * piece.len + 1, n);
+    n = fg_dongle_face_enroll_cmd(&kat_digest, &buf, buf.len);
+    try testing.expectEqualStrings("FG2 FACE-ENROLL " ++ kat_digest_hex ++ "\n", buf[0..n]);
+    n = fg_dongle_face_forget_cmd(&kat_digest, &buf, buf.len);
+    try testing.expectEqualStrings("FG2 FACE-FORGET " ++ kat_digest_hex ++ "\n", buf[0..n]);
+    try testing.expectEqual(@as(usize, 0), fg_dongle_face_forget_cmd(&kat_digest, &buf, 20));
     n = fg_key_path(.{ .ptr = "/etc/fanguard", .len = 13 }, work, &buf, buf.len);
     try testing.expectEqualStrings("/etc/fanguard/work.pub", buf[0..n]);
 

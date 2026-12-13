@@ -9,6 +9,8 @@ const config = @import("config.zig");
 pub const usage =
     \\usage: fanguard --dongle DEV [options] [PATH...]
     \\       fanguard --dongle DEV [--key-dir DIR] --enroll PROFILE
+    \\       fanguard --dongle DEV --camera VIDEO --face-enroll
+    \\       fanguard --dongle DEV --face-forget
     \\
     \\Ask for approval whenever a watched file is opened or executed.
     \\A directory PATH covers the files directly inside it, including
@@ -57,6 +59,24 @@ pub const usage =
     \\                       to the key directory and exit
     \\      --list-profiles  read the configuration as when watching, print
     \\                       the name of each profile, one per line, and exit
+    \\
+    \\A dongle on which a face is enrolled approves only if, besides the
+    \\button, it sees that face in a picture. The pictures are this
+    \\computer's: fanguard takes them with the camera named by --camera
+    \\while a request waits. So the check tells who is at the desk only as
+    \\far as this computer can be believed.
+    \\
+    \\      --camera VIDEO   video device that sees who is at the desk, e.g.
+    \\                       /dev/video0
+    \\      --face-helper PROG
+    \\                       the program that takes its pictures (absolute
+    \\                       path); default:
+++ " " ++ c.DEFAULT_FACE_HELPER ++ "\n" ++
+    \\      --face-enroll    have the dongle enrol the face that the camera
+    \\                       sees, in place of any other: look at the camera
+    \\                       and hold the button down; then exit
+    \\      --face-forget    have the dongle forget the enrolled face, with
+    \\                       the button held down, and exit
     \\  -h, --help           show this help
     \\
 ;
@@ -74,6 +94,12 @@ pub const Options = struct {
     enroll: ?[:0]const u8 = null,
     /// Print the profiles' names instead of running the daemon.
     list_profiles: bool = false,
+    camera: ?[:0]const u8 = null,
+    face_helper: [:0]const u8 = c.DEFAULT_FACE_HELPER,
+    /// Enrol the face that the camera sees, or have the dongle forget the
+    /// one it has, instead of running the daemon.
+    face_enroll: bool = false,
+    face_forget: bool = false,
     paths: std.ArrayList([*:0]const u8) = .empty,
 };
 
@@ -95,6 +121,10 @@ const Opt = enum {
     @"key-dir",
     enroll,
     @"list-profiles",
+    camera,
+    @"face-helper",
+    @"face-enroll",
+    @"face-forget",
     help,
 };
 
@@ -115,7 +145,7 @@ fn shortOpt(ch: u8) ?Opt {
 
 fn takesValue(opt: Opt) bool {
     return switch (opt) {
-        .recursive, .@"list-profiles", .help => false,
+        .recursive, .@"list-profiles", .@"face-enroll", .@"face-forget", .help => false,
         else => true,
     };
 }
@@ -126,6 +156,8 @@ fn flag(o: *Options, opt: Opt) bool {
         .help => return true,
         .recursive => o.recursive = true,
         .@"list-profiles" => o.list_profiles = true,
+        .@"face-enroll" => o.face_enroll = true,
+        .@"face-forget" => o.face_forget = true,
         else => unreachable,
     }
     return false;
@@ -193,10 +225,13 @@ pub fn parse(
 
     if (o.approver.len == 0 or o.approver[0] != '/')
         return invalid(msg, "approver path must be absolute: {s}", .{o.approver});
+    if (o.face_helper.len == 0 or o.face_helper[0] != '/')
+        return invalid(msg, "face helper path must be absolute: {s}", .{o.face_helper});
     for ([_]struct { []const u8, ?[:0]const u8 }{
         .{ "configuration file", o.config },
         .{ "dongle device", o.dongle },
         .{ "key directory", o.key_dir },
+        .{ "camera device", o.camera },
     }) |path| {
         const value = path[1] orelse continue;
         if (value.len == 0 or value[0] != '/')
@@ -211,8 +246,24 @@ pub fn parse(
             return invalid(msg, "--enroll takes no PATH and no --config", .{});
         if (!config.validProfile(name)) return invalid(msg, "not a profile name: {s}", .{name});
     }
-    if (o.list_profiles and o.enroll != null)
-        return invalid(msg, "--list-profiles and --enroll do not go together", .{});
+    // What is done instead of watching: one thing at a time, and none of
+    // them with files to watch.
+    const instead = [_]struct { []const u8, bool }{
+        .{ "--enroll", o.enroll != null },
+        .{ "--face-enroll", o.face_enroll },
+        .{ "--face-forget", o.face_forget },
+        .{ "--list-profiles", o.list_profiles },
+    };
+    var chosen: ?[]const u8 = null;
+    for (instead) |one| {
+        if (!one[1]) continue;
+        if (chosen) |other| return invalid(msg, "{s} and {s} do not go together", .{ other, one[0] });
+        chosen = one[0];
+    }
+    if ((o.face_enroll or o.face_forget) and (o.paths.items.len != 0 or o.config != null))
+        return invalid(msg, "{s} takes no PATH and no --config", .{chosen.?});
+    if (o.face_enroll and o.camera == null)
+        return invalid(msg, "--face-enroll needs --camera VIDEO: the camera that sees the face", .{});
     return .run;
 }
 
@@ -228,7 +279,9 @@ fn apply(o: *Options, opt: Opt, value: [:0]const u8, msg: []u8) std.mem.Allocato
         .dongle => o.dongle = value,
         .@"key-dir" => o.key_dir = value,
         .enroll => o.enroll = value,
-        .recursive, .@"list-profiles", .help => unreachable,
+        .camera => o.camera = value,
+        .@"face-helper" => o.face_helper = value,
+        .recursive, .@"list-profiles", .@"face-enroll", .@"face-forget", .help => unreachable,
     }
     return null;
 }
@@ -385,4 +438,43 @@ test "--list-profiles" {
     var both: Options = .{};
     defer both.paths.deinit(testing.allocator);
     try testing.expect(try parseTest(&both, &.{ "--list-profiles", "--enroll", "work", "-d", "/dev/ttyACM0" }) == .invalid);
+}
+
+test "the camera, and the face that the dongle is to know" {
+    var o: Options = .{};
+    defer o.paths.deinit(testing.allocator);
+    try testing.expectEqual(Result.run, try parseTest(&o, &.{ "-d", "/dev/ttyACM0", "--camera", "/dev/video0", "/a" }));
+    try testing.expectEqualStrings("/dev/video0", o.camera.?);
+    try testing.expectEqualStrings(c.DEFAULT_FACE_HELPER, o.face_helper);
+    try testing.expect(!o.face_enroll and !o.face_forget);
+
+    var e: Options = .{};
+    defer e.paths.deinit(testing.allocator);
+    const enrol: []const [*:0]const u8 = &.{ "--face-enroll", "--camera=/dev/video2", "-d", "/dev/ttyACM0", "--face-helper", "/x/cam" };
+    try testing.expectEqual(Result.run, try parseTest(&e, enrol));
+    try testing.expect(e.face_enroll);
+    try testing.expectEqualStrings("/x/cam", e.face_helper);
+
+    // forgetting needs no camera
+    var f: Options = .{};
+    defer f.paths.deinit(testing.allocator);
+    try testing.expectEqual(Result.run, try parseTest(&f, &.{ "--face-forget", "-d", "/dev/ttyACM0" }));
+    try testing.expect(f.face_forget and f.camera == null);
+
+    for ([_][]const [*:0]const u8{
+        &.{ "--face-enroll", "-d", "/dev/ttyACM0" },
+        &.{ "--face-enroll", "--camera", "/dev/video0" },
+        &.{ "--face-enroll", "--camera", "/dev/video0", "-d", "/dev/ttyACM0", "/a" },
+        &.{ "--face-forget", "-d", "/dev/ttyACM0", "-f", "/etc/p.json" },
+        &.{ "--face-enroll", "--face-forget", "--camera", "/dev/video0", "-d", "/dev/ttyACM0" },
+        &.{ "--face-forget", "--enroll", "work", "-d", "/dev/ttyACM0" },
+        &.{ "--face-forget=yes", "-d", "/dev/ttyACM0" },
+        &.{ "-d", "/dev/ttyACM0", "--camera", "video0", "/a" },
+        &.{ "-d", "/dev/ttyACM0", "--camera", "/dev/video0", "--face-helper", "cam", "/a" },
+        &.{ "-d", "/dev/ttyACM0", "/a", "--camera" },
+    }) |args| {
+        var bad: Options = .{};
+        defer bad.paths.deinit(testing.allocator);
+        try testing.expect(try parseTest(&bad, args) == .invalid);
+    }
 }

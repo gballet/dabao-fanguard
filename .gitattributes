@@ -1,3 +1,8 @@
 # Everything here is built and run on Linux (git apply, sh, cargo, zig);
 # keep LF line endings even in a Windows checkout with core.autocrlf.
 * text=auto eol=lf
+# The face model, its test pictures and the face finder's cascade are bytes,
+# whatever they may look like.
+*.bin binary
+*.gray binary
+src/pico/facefinder binary

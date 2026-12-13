@@ -1,5 +1,5 @@
-//! The dongle without the board: runs the same protocol, button and signing
-//! code as the firmware, for testing the daemon.
+//! The dongle without the board: runs the same protocol, button, signing and
+//! face-check code as the firmware, for testing the daemon.
 //!
 //!   fanguard-dongle-sim SEED_FILE BUTTON_FILE [SCREEN_FILE]
 //!
@@ -8,7 +8,8 @@
 //! SEED_FILE holds the 32-byte key seed of each profile, one per line, as 64
 //! hex digits; it is created from the system's random number generator if
 //! missing. BUTTON_FILE stands in for the button pin: the button is down
-//! while the file starts with '1' (`echo 1 > button`).
+//! while the file starts with '1' (`echo 1 > button`). The enrolled face, if
+//! there is one, is kept next to the seeds, in SEED_FILE.face.
 //!
 //! SCREEN_FILE (or, without it, $FANGUARD_DONGLE_SCREEN) receives what the
 //! display shows, after every I2C write that changes it: as text, or as a PBM
@@ -25,6 +26,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use fanguard_dongle_core::display::{I2cWrite, SCREEN_HEIGHT};
+use fanguard_dongle_core::face::{self, Embedding};
 use fanguard_dongle_core::screen::Screen;
 use fanguard_dongle_core::sim::ssd1306::{Nack, Ssd1306};
 use fanguard_dongle_core::{next_wait, parse_hex, push_hex, Dongle, PROFILES};
@@ -147,6 +149,31 @@ impl I2cWrite for SimScreen {
     }
 }
 
+/// The enrolled face, where the firmware keeps it in the chip's key slots:
+/// here a file, of its numbers as hex. No file: no face.
+fn load_template(path: &str) -> std::io::Result<Option<Embedding>> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => match parse_hex::<{ face::EMBEDDING_LEN }>(text.trim()) {
+            Some(bytes) => Ok(Some(bytes.map(|b| b as i8))),
+            None => Err(std::io::Error::other(format!("{path}: expected {} hex digits", 2 * face::EMBEDDING_LEN))),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn store_template(path: &str, template: Option<Embedding>) -> std::io::Result<()> {
+    match template {
+        Some(template) => {
+            let mut hex = String::new();
+            push_hex(&mut hex, &template.map(|v| v as u8));
+            hex.push('\n');
+            std::fs::write(path, hex)
+        }
+        None => std::fs::remove_file(path),
+    }
+}
+
 fn main() -> std::io::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let (seed_file, button_file, screen_file) = match args.as_slice() {
@@ -157,7 +184,8 @@ fn main() -> std::io::Result<()> {
             std::process::exit(2);
         }
     };
-    let mut dongle = Dongle::new(load_seeds(seed_file)?);
+    let face_file = format!("{seed_file}.face");
+    let mut dongle = Dongle::new(load_seeds(seed_file)?, load_template(&face_file)?);
     let mut screen = Screen::new(SimScreen::new(screen_file.map(PathBuf::from))?, 0);
     // When the screen needs a turn though the host is silent.
     let mut wake_ms = screen.update(&mut dongle, 0);
@@ -194,7 +222,19 @@ fn main() -> std::io::Result<()> {
         if let Some(bytes) = received {
             reply.push_str(&dongle.receive(&bytes, now_ms));
         }
+        // The firmware looks at a picture on another thread, as it takes the
+        // chip a while. Here it takes no time worth the trouble.
+        if let Some(job) = dongle.take_face_job() {
+            let seen = face::embed(&job.picture);
+            if let Some(similarity) = dongle.similarity_to_enrolled(&seen) {
+                eprintln!("fanguard-dongle-sim: face: similarity {similarity} of 1000");
+            }
+            reply.push_str(&dongle.face_done(job.request, &seen, now_ms));
+        }
         reply.push_str(&dongle.tick(button_down(button_file), now_ms));
+        if let Some(template) = dongle.take_new_template() {
+            store_template(&face_file, template)?;
+        }
         if !reply.is_empty() {
             stdout.write_all(reply.as_bytes())?;
             stdout.flush()?;
