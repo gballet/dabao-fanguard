@@ -237,13 +237,16 @@ simulator and nobody pressing the button.
   around it unless user namespaces are turned off (above).
 - A flood of opens locks the owner out until it is over, and a user who
   fills memory can hang the machine.
-- Linux only.
+- Linux only so far: the macOS version, on Apple's Endpoint Security
+  framework, is written but has not run on a Mac yet.
 
 ## What comes next
 
 - Enforcement in the kernel: TOMOYO in place of fanotify.
 - Options to use encrypted files.
-- macOS, through Apple's Endpoint Security framework; then other systems.
+- macOS: try the Endpoint Security version on a Mac, and get it Apple's
+  entitlement, so that it runs without turning System Integrity Protection
+  off; then other systems.
 - A recovery system for when the dongle is lost or broken.
 - Fewer presses: one approval for the opens that belong together.
 - Profiles defined by the user; today two are built into the firmware.
