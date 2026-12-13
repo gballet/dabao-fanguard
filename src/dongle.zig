@@ -3,22 +3,29 @@
 //! including the signature check. daemon.c owns the serial device and calls
 //! the `fg_*` exports declared in fanguard.h.
 //!
-//! The dongle has a key for each profile and signs `context ++
-//! SHA-256(request) ++ path` with the Ed25519 key of the profile that the
-//! command names; `path` is the path it was given to show. An answer only
-//! counts if it names the digest of the request being decided and its
-//! signature verifies, over that digest and the path sent with it, under the
-//! public key enrolled for the request's profile.
+//! The dongle has a key pair for each profile and signs `context ++
+//! SHA-256(request) ++ path` twice, with the Ed25519 key and with the
+//! SLH-DSA-SHA2-128f key of the profile that the command names; `path` is
+//! the path it was given to show. An answer only counts if it names the
+//! digest of the request being decided and both signatures verify, over that
+//! digest and the path sent with it, under the public keys enrolled for the
+//! request's profile. The SLH-DSA signature comes in PQSIG lines before the
+//! SIG line that ends the answer.
 
 const std = @import("std");
 const c = @import("fanguard_h");
+const slh_dsa = @import("slh_dsa.zig");
 
 const Ed25519 = std.crypto.sign.Ed25519;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 
 pub const digest_len = Sha256.digest_length;
-pub const pubkey_len = Ed25519.PublicKey.encoded_length;
+const ed_pubkey_len = Ed25519.PublicKey.encoded_length;
+/// The Ed25519 key, then the SLH-DSA key.
+pub const pubkey_len = ed_pubkey_len + slh_dsa.pubkey_len;
 const sig_len = Ed25519.Signature.encoded_length;
+/// Bytes of the SLH-DSA signature per PQSIG line; must match the firmware.
+const pq_chunk = 64;
 
 /// Prefix of every message the dongle signs; must match the firmware.
 pub const context = "fanguard-approval-v1\x00";
@@ -80,10 +87,46 @@ pub fn errorReason(line: []const u8) ?[]const u8 {
     return reason;
 }
 
+/// The SLH-DSA signature of an answer, put together from its PQSIG lines.
+pub const PqSig = struct {
+    digest: [digest_len]u8 = undefined,
+    bytes: [slh_dsa.sig_len]u8 = undefined,
+    /// How much of it has come, in order. A line out of order, or for
+    /// another request, sets it back to 0: only a signature sent whole from
+    /// its start counts.
+    len: usize = 0,
+
+    fn add(self: *PqSig, digest: *const [digest_len]u8, offset_text: []const u8, part: []const u8) void {
+        const offset = std.fmt.parseInt(usize, offset_text, 10) catch return self.drop();
+        if (offset == 0) {
+            self.digest = digest.*;
+            self.len = 0;
+        } else if (offset != self.len or !std.mem.eql(u8, &self.digest, digest)) {
+            return self.drop();
+        }
+        const rest = self.bytes[self.len..];
+        const room: usize = @min(pq_chunk, rest.len);
+        if (part.len == 0 or part.len > 2 * room) return self.drop();
+        const got = std.fmt.hexToBytes(rest, part) catch return self.drop();
+        self.len += got.len;
+    }
+
+    fn drop(self: *PqSig) void {
+        self.len = 0;
+    }
+
+    /// The whole signature, if it has come for this request.
+    fn get(self: *const PqSig, digest: *const [digest_len]u8) ?*const [slh_dsa.sig_len]u8 {
+        if (self.len != self.bytes.len or !std.mem.eql(u8, &self.digest, digest)) return null;
+        return &self.bytes;
+    }
+};
+
 /// What one line from the dongle means, given what is expected. Lines that
 /// are not well-formed, or that are about something else, mean nothing. A
-/// reported public key is stored in `pubkey_out`.
-pub fn classify(line: []const u8, expect: Expect, pubkey_out: ?*[pubkey_len]u8) Event {
+/// reported public key is stored in `pubkey_out`; the parts of an SLH-DSA
+/// signature are put together in `pq`.
+pub fn classify(line: []const u8, expect: Expect, pubkey_out: ?*[pubkey_len]u8, pq: *PqSig) Event {
     if (errorReason(line) != null) return .err;
     var words = std.mem.tokenizeAny(u8, line, " \r");
     if (!std.mem.eql(u8, words.next() orelse return .none, magic)) return .none;
@@ -102,6 +145,13 @@ pub fn classify(line: []const u8, expect: Expect, pubkey_out: ?*[pubkey_len]u8) 
     const got = parseHex(digest_len, arg) orelse return .none;
     if (!std.mem.eql(u8, &got, want)) return .none;
 
+    if (std.mem.eql(u8, verb, "PQSIG")) {
+        const offset = words.next() orelse return .none;
+        const part = words.next() orelse return .none;
+        if (words.next() != null) return .none;
+        pq.add(want, offset, part);
+        return .none;
+    }
     if (std.mem.eql(u8, verb, "ARMED")) return if (words.next() == null) .armed else .none;
     if (std.mem.eql(u8, verb, "DENY")) {
         const reason = words.next() orelse return .denied;
@@ -111,26 +161,31 @@ pub fn classify(line: []const u8, expect: Expect, pubkey_out: ?*[pubkey_len]u8) 
         const sig = parseHex(sig_len, words.next() orelse return .none) orelse return .none;
         if (words.next() != null) return .none;
         const key = expect.pubkey orelse return .bad_signature;
-        return if (verify(want, expect.path, &sig, key)) .approved else .bad_signature;
+        const pq_sig = pq.get(want) orelse return .bad_signature;
+        pq.drop();
+        return if (verify(want, expect.path, &sig, pq_sig, key)) .approved else .bad_signature;
     }
     return .none;
 }
 
+/// Both signatures must verify: a weakness in either scheme alone does not
+/// let a forged approval through.
 fn verify(
     digest: *const [digest_len]u8,
     path: []const u8,
     sig: *const [sig_len]u8,
+    pq_sig: *const [slh_dsa.sig_len]u8,
     pubkey: *const [pubkey_len]u8,
 ) bool {
     if (path.len > path_max) return false;
-    const key = Ed25519.PublicKey.fromBytes(pubkey.*) catch return false;
+    const key = Ed25519.PublicKey.fromBytes(pubkey[0..ed_pubkey_len].*) catch return false;
     var buf: [context.len + digest_len + path_max]u8 = undefined;
     buf[0..context.len].* = context.*;
     buf[context.len..][0..digest_len].* = digest.*;
     @memcpy(buf[context.len + digest_len ..][0..path.len], path);
     const msg = buf[0 .. context.len + digest_len + path.len];
     Ed25519.Signature.fromBytes(sig.*).verify(msg, key) catch return false;
-    return true;
+    return slh_dsa.verify(pq_sig, msg, pubkey[ed_pubkey_len..]);
 }
 
 /// Splits the dongle's byte stream into lines. Overlong lines are dropped.
@@ -175,6 +230,7 @@ fn slice(s: c.struct_fg_str) []const u8 {
 }
 
 var lines: Lines = .{};
+var pq_parts: PqSig = .{};
 
 export fn fg_sha256(data: c.struct_fg_str, out: [*c]u8) void {
     Sha256.hash(slice(data), out[0..digest_len], .{});
@@ -234,6 +290,7 @@ export fn fg_dongle_pubkey_cmd(profile: c.struct_fg_str, out: [*c]u8, cap: usize
 
 export fn fg_dongle_reset() void {
     lines = .{};
+    pq_parts.drop();
 }
 
 export fn fg_dongle_feed(
@@ -252,7 +309,7 @@ export fn fg_dongle_feed(
         .profile = slice(expect.*.profile),
     };
     while (lines.next(&in)) |line| {
-        const what = classify(line, e, if (pubkey_out != null) pubkey_out[0..pubkey_len] else null);
+        const what = classify(line, e, if (pubkey_out != null) pubkey_out[0..pubkey_len] else null, &pq_parts);
         if (what == .err) {
             // `line` is in `lines`, and stays as it is until the next call.
             const reason = errorReason(line).?;
@@ -289,40 +346,121 @@ comptime {
 
 const testing = std.testing;
 
-// The same vector is checked by the firmware's tests (known_answer in
-// dongle/fanguard-dongle-core): personal key seed 32 x 0x07, digest 00 01 .. 1f.
-const kat_pubkey_hex = "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c";
-const kat_pubkey = parseHex(32, kat_pubkey_hex).?;
+// The same vectors are checked by the firmware's tests (known_answer in
+// dongle/fanguard-dongle-core): personal key seed 32 x 0x07, digest 00 01 ..
+// 1f. src/testdata holds the SLH-DSA signatures that its code makes for them.
+const kat_pubkey_hex = "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c" ++
+    "aa794adce89e3f62c46de016f3869f0aa7c35dda51ff6d47c960b81cd4ddf687";
+const kat_pubkey = parseHex(pubkey_len, kat_pubkey_hex).?;
 const kat_digest_hex = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
 const kat_digest = parseHex(32, kat_digest_hex).?;
 const kat_sig_hex = "843b3715f13635e98a63d138ea64968dd356481b341503fb8dea12fff57cace8" ++
     "0f95021d84650e6df386d760e1fe885ee99134d705a15e4716bd740df9ea230f";
 const kat_line = "FG2 SIG " ++ kat_digest_hex ++ " " ++ kat_sig_hex;
+const kat_pq: *const [slh_dsa.sig_len]u8 = @embedFile("testdata/kat-nopath.slhsig");
 const signing: Expect = .{ .digest = &kat_digest, .pubkey = &kat_pubkey };
 
-fn event(line: []const u8, expect: Expect) Event {
-    return classify(line, expect, null);
-}
-
-test "a signature from the firmware verifies" {
-    try testing.expectEqual(Event.approved, event(kat_line, signing));
-    try testing.expectEqual(Event.approved, event(kat_line ++ "\r", signing));
-}
-
-// The same vector as known_answer in the firmware's tests, for the path
-// /home/me/.ssh/id_ed25519.
+// For the path /home/me/.ssh/id_ed25519.
 const kat_path = "/home/me/.ssh/id_ed25519";
 const kat_path_line = "FG2 SIG " ++ kat_digest_hex ++
     " a95c1fd405f8db78773a0c902ca4b392cb23979c42ed35dfef9cd16cdf169e6e" ++
     "dd09d96e900dbb9d1bc6240b0a704f108cc0756073db4f599c993511df281b05";
+const kat_path_pq: *const [slh_dsa.sig_len]u8 = @embedFile("testdata/kat-path.slhsig");
 
-test "the signature covers the path that the dongle was given" {
+/// What one line means on its own.
+fn event(line: []const u8, expect: Expect) Event {
+    var pq: PqSig = .{};
+    return classify(line, expect, null, &pq);
+}
+
+/// An approval as the dongle sends it: the SLH-DSA signature `pq` in PQSIG
+/// lines, but for the one at index `omit`, then `sig_line`.
+fn approval(pq: *const [slh_dsa.sig_len]u8, omit: ?usize, sig_line: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(testing.allocator);
+    var offset: usize = 0;
+    var i: usize = 0;
+    while (offset < pq.len) : (i += 1) {
+        const part = pq[offset..@min(offset + pq_chunk, pq.len)];
+        if (i != omit) {
+            const line = try std.fmt.allocPrint(testing.allocator, "FG2 PQSIG " ++ kat_digest_hex ++ " {d} {x}\n", .{ offset, part });
+            defer testing.allocator.free(line);
+            try out.appendSlice(testing.allocator, line);
+        }
+        offset += part.len;
+    }
+    try out.appendSlice(testing.allocator, sig_line);
+    try out.append(testing.allocator, '\n');
+    return out.toOwnedSlice(testing.allocator);
+}
+
+/// What a stream of lines comes to: the last event in it.
+fn answer(stream: []const u8, expect: Expect) Event {
+    var l: Lines = .{};
+    var pq: PqSig = .{};
+    var in = stream;
+    var last: Event = .none;
+    while (l.next(&in)) |line| {
+        const e = classify(line, expect, null, &pq);
+        if (e != .none) last = e;
+    }
+    return last;
+}
+
+/// `answer` for an approval made of `pq` and `sig_line`.
+fn approve(pq: *const [slh_dsa.sig_len]u8, sig_line: []const u8, expect: Expect) !Event {
+    const stream = try approval(pq, null, sig_line);
+    defer testing.allocator.free(stream);
+    return answer(stream, expect);
+}
+
+test "an approval from the firmware verifies" {
+    try testing.expectEqual(Event.approved, try approve(kat_pq, kat_line, signing));
+    try testing.expectEqual(Event.approved, try approve(kat_pq, kat_line ++ "\r", signing));
+}
+
+test "both signatures are required" {
+    // an Ed25519 signature alone, as firmware from before SLH-DSA sends it
+    try testing.expectEqual(Event.bad_signature, event(kat_line, signing));
+
+    // one part of the SLH-DSA signature missing
+    const gap = try approval(kat_pq, 100, kat_line);
+    defer testing.allocator.free(gap);
+    try testing.expectEqual(Event.bad_signature, answer(gap, signing));
+
+    // a valid SLH-DSA signature of another message with a valid Ed25519
+    // signature of this one, and the other way round
     const for_path: Expect = .{ .digest = &kat_digest, .pubkey = &kat_pubkey, .path = kat_path };
-    try testing.expectEqual(Event.approved, event(kat_path_line, for_path));
+    try testing.expectEqual(Event.bad_signature, try approve(kat_path_pq, kat_line, signing));
+    try testing.expectEqual(Event.bad_signature, try approve(kat_pq, kat_path_line, for_path));
+}
+
+test "the parts of the SLH-DSA signature must come in order" {
+    const stream = try approval(kat_pq, null, kat_line);
+    defer testing.allocator.free(stream);
+    // swap the first two PQSIG lines
+    const first_end = std.mem.indexOfScalar(u8, stream, '\n').? + 1;
+    const second_end = first_end + std.mem.indexOfScalar(u8, stream[first_end..], '\n').? + 1;
+    const swapped = try std.mem.concat(testing.allocator, u8, &.{
+        stream[first_end..second_end], stream[0..first_end], stream[second_end..],
+    });
+    defer testing.allocator.free(swapped);
+    try testing.expectEqual(Event.bad_signature, answer(swapped, signing));
+
+    // sent twice over, as a dongle may when the daemon asks again: the second
+    // copy starts again at offset 0 and counts
+    const twice = try std.mem.concat(testing.allocator, u8, &.{ stream[0 .. stream.len - kat_line.len - 1], stream });
+    defer testing.allocator.free(twice);
+    try testing.expectEqual(Event.approved, answer(twice, signing));
+}
+
+test "the signatures cover the path that the dongle was given" {
+    const for_path: Expect = .{ .digest = &kat_digest, .pubkey = &kat_pubkey, .path = kat_path };
+    try testing.expectEqual(Event.approved, try approve(kat_path_pq, kat_path_line, for_path));
     // a signature for no path, or for another, does not allow this one
-    try testing.expectEqual(Event.bad_signature, event(kat_line, for_path));
-    try testing.expectEqual(Event.bad_signature, event(kat_path_line, signing));
-    try testing.expectEqual(Event.bad_signature, event(kat_path_line, .{
+    try testing.expectEqual(Event.bad_signature, try approve(kat_pq, kat_line, for_path));
+    try testing.expectEqual(Event.bad_signature, try approve(kat_path_pq, kat_path_line, signing));
+    try testing.expectEqual(Event.bad_signature, try approve(kat_path_pq, kat_path_line, .{
         .digest = &kat_digest,
         .pubkey = &kat_pubkey,
         .path = "/home/me/.ssh/id_ed25518",
@@ -330,21 +468,28 @@ test "the signature covers the path that the dongle was given" {
 }
 
 test "a signature is refused under another key, or when altered" {
-    var other_key = kat_pubkey;
-    other_key[0] ^= 1;
-    try testing.expectEqual(Event.bad_signature, event(kat_line, .{ .digest = &kat_digest, .pubkey = &other_key }));
-    try testing.expectEqual(Event.bad_signature, event(kat_line, .{ .digest = &kat_digest }));
+    // either half of the key
+    for ([_]usize{ 0, ed_pubkey_len, pubkey_len - 1 }) |at| {
+        var other_key = kat_pubkey;
+        other_key[at] ^= 1;
+        try testing.expectEqual(Event.bad_signature, try approve(kat_pq, kat_line, .{ .digest = &kat_digest, .pubkey = &other_key }));
+    }
+    try testing.expectEqual(Event.bad_signature, try approve(kat_pq, kat_line, .{ .digest = &kat_digest }));
 
     var altered = kat_line.*;
     altered[altered.len - 1] = 'e';
-    try testing.expectEqual(Event.bad_signature, event(&altered, signing));
+    try testing.expectEqual(Event.bad_signature, try approve(kat_pq, &altered, signing));
+
+    var altered_pq = kat_pq.*;
+    altered_pq[5000] ^= 1;
+    try testing.expectEqual(Event.bad_signature, try approve(&altered_pq, kat_line, signing));
 }
 
 test "a signature for another request means nothing" {
     var other_digest = kat_digest;
     other_digest[31] ^= 1;
-    try testing.expectEqual(Event.none, event(kat_line, .{ .digest = &other_digest, .pubkey = &kat_pubkey }));
-    try testing.expectEqual(Event.none, event(kat_line, .{ .pubkey = &kat_pubkey }));
+    try testing.expectEqual(Event.none, try approve(kat_pq, kat_line, .{ .digest = &other_digest, .pubkey = &kat_pubkey }));
+    try testing.expectEqual(Event.none, try approve(kat_pq, kat_line, .{ .pubkey = &kat_pubkey }));
 }
 
 test "armed and deny lines" {
@@ -353,17 +498,20 @@ test "armed and deny lines" {
     try testing.expectEqual(Event.denied, event("FG2 DENY " ++ kat_digest_hex, signing));
     try testing.expectEqual(Event.refused, event("FG2 DENY " ++ kat_digest_hex ++ " button", signing));
     // a denial by the button of another request is not about this one
-    try testing.expectEqual(Event.none, event("FG2 DENY " ++ kat_digest_hex ++ " button", .{ .digest = &kat_pubkey }));
+    try testing.expectEqual(Event.none, event("FG2 DENY " ++ kat_digest_hex ++ " button", .{ .digest = &kat_pubkey[0..32].* }));
 }
 
 test "a public key counts only for the profile asked about" {
     var key: [pubkey_len]u8 = undefined;
     const line = "FG2 PUBKEY work " ++ kat_pubkey_hex;
-    try testing.expectEqual(Event.pubkey, classify(line, .{ .profile = "work" }, &key));
+    var pq: PqSig = .{};
+    try testing.expectEqual(Event.pubkey, classify(line, .{ .profile = "work" }, &key, &pq));
     try testing.expectEqualSlices(u8, &kat_pubkey, &key);
-    try testing.expectEqual(Event.none, classify(line, .{ .profile = "personal" }, &key));
-    try testing.expectEqual(Event.none, classify(line, .{}, &key));
-    try testing.expectEqual(Event.none, classify(line, .{ .profile = "work" }, null));
+    try testing.expectEqual(Event.none, classify(line, .{ .profile = "personal" }, &key, &pq));
+    try testing.expectEqual(Event.none, classify(line, .{}, &key, &pq));
+    try testing.expectEqual(Event.none, classify(line, .{ .profile = "work" }, null, &pq));
+    // the Ed25519 key alone, as firmware from before SLH-DSA reports it
+    try testing.expectEqual(Event.none, classify("FG2 PUBKEY work " ++ kat_pubkey_hex[0..64], .{ .profile = "work" }, &key, &pq));
 }
 
 test "malformed lines mean nothing" {
@@ -381,6 +529,10 @@ test "malformed lines mean nothing" {
         "FG2 PUBKEY work " ++ kat_pubkey_hex ++ " extra",
         "FG2 PUBKEY " ++ kat_pubkey_hex,
         "FG2 PROFILE work",
+        "FG2 PQSIG " ++ kat_digest_hex,
+        "FG2 PQSIG " ++ kat_digest_hex ++ " 0",
+        "FG2 PQSIG " ++ kat_digest_hex ++ " 0 zz",
+        "FG2 PQSIG " ++ kat_digest_hex ++ " 0 abcd extra",
         "FG2 ERR",
         "FG2 ERR nothing to cancel",
         "[INFO] some log line",
@@ -415,8 +567,12 @@ test "lines are reassembled from pieces and overlong ones dropped" {
 
 test "fg_dongle_feed stops at the first event and keeps the rest" {
     fg_dongle_reset();
-    const stream = "noise\nFG2 ARMED " ++ kat_digest_hex ++ "\n" ++ kat_line ++ "\nFG2 PUBKEY work " ++
-        kat_pubkey_hex ++ "\n";
+    const signed_kat = try approval(kat_pq, null, kat_line);
+    defer testing.allocator.free(signed_kat);
+    const stream = try std.mem.concat(testing.allocator, u8, &.{
+        "noise\nFG2 ARMED " ++ kat_digest_hex ++ "\n", signed_kat, "FG2 PUBKEY work " ++ kat_pubkey_hex ++ "\n",
+    });
+    defer testing.allocator.free(stream);
     var bytes: c.struct_fg_str = .{ .ptr = stream.ptr, .len = stream.len };
     const expect: c.struct_fg_dongle_expect = .{
         .digest = &kat_digest,
@@ -441,9 +597,10 @@ test "fg_dongle_feed stops at the first event and keeps the rest" {
     // Of a path too long for the dongle, the signature covers what the dongle
     // was given: "..." and the end, as in "commands and the key file" below.
     const long = "/" ++ "d" ** 250 ++ "/name";
-    const signed = "FG2 SIG " ++ kat_digest_hex ++
+    const signed = try approval(@embedFile("testdata/kat-long-path.slhsig"), null, "FG2 SIG " ++ kat_digest_hex ++
         " 9a4bad2e6122fcbe2ad12b25ecf0459a4f4b8c4e35cbb5bc8a98ff8fd0a8c569" ++
-        "8b829287b0fe42e206124bb3c6fee2b1327197875d8c586b4cea13318fc3df0d\n";
+        "8b829287b0fe42e206124bb3c6fee2b1327197875d8c586b4cea13318fc3df0d");
+    defer testing.allocator.free(signed);
     const for_long: c.struct_fg_dongle_expect = .{
         .digest = &kat_digest,
         .pubkey = &kat_pubkey,
@@ -480,9 +637,11 @@ test "commands and the key file" {
     n = fg_key_path(.{ .ptr = "/etc/fanguard", .len = 13 }, work, &buf, buf.len);
     try testing.expectEqualStrings("/etc/fanguard/work.pub", buf[0..n]);
 
-    try testing.expectEqualSlices(u8, &kat_digest, &parsePubkey(kat_digest_hex ++ "\n").?);
-    try testing.expectEqual(@as(?[32]u8, null), parsePubkey(kat_digest_hex ++ "00\n"));
-    try testing.expectEqual(@as(?[32]u8, null), parsePubkey(""));
+    try testing.expectEqualSlices(u8, &kat_pubkey, &parsePubkey(kat_pubkey_hex ++ "\n").?);
+    try testing.expectEqual(@as(?[pubkey_len]u8, null), parsePubkey(kat_pubkey_hex ++ "00\n"));
+    // a key enrolled before SLH-DSA: Ed25519 alone
+    try testing.expectEqual(@as(?[pubkey_len]u8, null), parsePubkey(kat_pubkey_hex[0..64] ++ "\n"));
+    try testing.expectEqual(@as(?[pubkey_len]u8, null), parsePubkey(""));
 }
 
 test "sha256 of a request" {

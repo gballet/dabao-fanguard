@@ -809,7 +809,9 @@ static void load_dongle_key(struct profile *p)
 		exit(1);
 	}
 	if (!fg_parse_pubkey((struct fg_str){ buf, (size_t)n }, p->pubkey)) {
-		fprintf(stderr, "fanguard: %s does not hold a dongle public key\n", path);
+		fprintf(stderr, "fanguard: %s does not hold a dongle public key (a key enrolled "
+				"before post-quantum signatures, Ed25519 alone, must be enrolled "
+				"again)\n", path);
 		exit(1);
 	}
 }

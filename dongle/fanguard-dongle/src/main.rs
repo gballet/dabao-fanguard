@@ -160,5 +160,10 @@ fn main() -> ! {
         }
         // After the reply: the host does not wait for the screen.
         wake_ms = screen.update(&mut dongle, now_ms);
+        // The SLH-DSA signature of a new request, made while the user
+        // reaches for the button. The loop samples neither the button nor
+        // the host meanwhile; a press that starts then counts from when it
+        // is first seen.
+        dongle.presign();
     }
 }

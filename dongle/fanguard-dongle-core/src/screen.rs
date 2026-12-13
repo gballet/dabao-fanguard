@@ -294,7 +294,7 @@ mod tests {
         assert!((BAR_STEPS / 2 - 1..=BAR_STEPS / 2).contains(&bar), "bar at {bar} of {BAR_STEPS} after half the time");
 
         let reply = sample(&mut d, &mut s, &mut t, true, 1100);
-        assert!(reply.starts_with("FG2 SIG "));
+        assert!(reply.contains("\nFG2 SIG "));
         assert_eq!(on_panel(&s), Some(View::Result(Outcome::Signed(1))));
 
         // the result stays for a while, then the panel goes off
@@ -396,7 +396,7 @@ mod tests {
         d.receive(SIGN, t);
         sample(&mut d, &mut s, &mut t, false, 100);
         let reply = sample(&mut d, &mut s, &mut t, true, 2100);
-        assert!(reply.starts_with("FG2 SIG "));
+        assert!(reply.contains("\nFG2 SIG "));
         assert!(!s.works());
 
         s.bus().plugged.set(true);

@@ -1,8 +1,44 @@
 diff --git a/Cargo.lock b/Cargo.lock
-index eec3589e..2e350dfb 100644
+index eec3589e..ed8d81e6 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
-@@ -2766,6 +2766,30 @@ dependencies = [
+@@ -474,7 +474,7 @@ dependencies = [
+  "linked_list_allocator",
+  "riscv",
+  "sha2-bao1x",
+- "slh-dsa",
++ "slh-dsa 0.2.0-rc.5",
+  "utralib 0.1.27",
+  "xous 0.9.71 (registry+https://github.com/rust-lang/crates.io-index)",
+  "xous-riscv",
+@@ -497,7 +497,7 @@ dependencies = [
+  "riscv",
+  "sha2-bao1x",
+  "simple-fatfs",
+- "slh-dsa",
++ "slh-dsa 0.2.0-rc.5",
+  "utralib 0.1.27",
+  "ux-api",
+  "xous 0.9.71 (registry+https://github.com/rust-lang/crates.io-index)",
+@@ -545,7 +545,7 @@ dependencies = [
+  "rand_chacha 0.3.1",
+  "rkyv 0.8.8",
+  "sha2-bao1x",
+- "slh-dsa",
++ "slh-dsa 0.2.0-rc.5",
+  "typenum",
+  "usb-device",
+  "utralib 0.1.27",
+@@ -955,7 +955,7 @@ dependencies = [
+  "riscv",
+  "sha2-bao1x",
+  "simple-fatfs",
+- "slh-dsa",
++ "slh-dsa 0.2.0-rc.5",
+  "utralib 0.1.27",
+  "ux-api",
+  "xous 0.9.71 (registry+https://github.com/rust-lang/crates.io-index)",
+@@ -2766,6 +2766,32 @@ dependencies = [
   "once_cell",
  ]
  
@@ -28,11 +64,48 @@ index eec3589e..2e350dfb 100644
 +version = "0.1.0"
 +dependencies = [
 + "ed25519-compact",
++ "sha2 0.11.0",
++ "slh-dsa 0.2.0",
 +]
 +
  [[package]]
  name = "fastrand"
  version = "2.0.1"
+@@ -6530,6 +6556,25 @@ dependencies = [
+  "zeroize",
+ ]
+ 
++[[package]]
++name = "slh-dsa"
++version = "0.2.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "0dd7976c8380341ee0de5d3f492465e8dd7d4f8a8d77819676346de9143313a8"
++dependencies = [
++ "const-oid 0.10.2",
++ "digest 0.11.3",
++ "hmac 0.13.0",
++ "hybrid-array",
++ "pkcs8 0.11.0",
++ "rand_core 0.10.1",
++ "sha2 0.11.0",
++ "shake",
++ "signature 3.0.0",
++ "typenum",
++ "zerocopy",
++]
++
+ [[package]]
+ name = "smallvec"
+ version = "1.13.1"
+@@ -8597,7 +8642,7 @@ dependencies = [
+  "serde",
+  "serde_json",
+  "sha2 0.10.8",
+- "slh-dsa",
++ "slh-dsa 0.2.0-rc.5",
+  "svd2utra 0.1.25",
+  "xmas-elf",
+  "xous-semver",
 diff --git a/Cargo.toml b/Cargo.toml
 index c0af1dee..7a49d746 100644
 --- a/Cargo.toml

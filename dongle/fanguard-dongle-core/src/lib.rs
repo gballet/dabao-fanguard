@@ -13,7 +13,9 @@
 //! host -> dongle                        dongle -> host
 //! FG2 PUBKEY <profile>                  FG2 PUBKEY <profile> <pubkey>
 //! FG2 SIGN <profile> <digest> [<path>]  FG2 ARMED <digest>
-//!   ... button held down ...            FG2 SIG <digest> <signature>
+//!   ... button held down ...            FG2 PQSIG <digest> <offset> <part>
+//!                                         ... (PQ_SIG_LEN / PQ_CHUNK lines)
+//!                                       FG2 SIG <digest> <signature>
 //!   ... or pressed briefly ...          FG2 DENY <digest> button
 //!   ... or not touched in time          FG2 DENY <digest> timeout
 //! FG2 CANCEL                            FG2 DENY <digest> cancelled
@@ -33,6 +35,20 @@
 //! whether the digest is of a request for that file, or whether that file is
 //! the one being opened: for both it takes the daemon's word.
 //!
+//! Every approval is signed twice, over the same message: with Ed25519, and
+//! with SLH-DSA-SHA2-128f (FIPS 205, pure, empty context, deterministic), a
+//! hash-based scheme that a quantum computer does not break. The daemon
+//! requires both. `<pubkey>` is the Ed25519 key followed by the SLH-DSA key,
+//! 32 bytes each. The SLH-DSA signature, `PQ_SIG_LEN` bytes, comes first, in
+//! `PQSIG` lines of `PQ_CHUNK` bytes each: `<offset>` is the decimal offset
+//! of `<part>` in it. `SIG`, with the Ed25519 signature, comes last and ends
+//! the answer.
+//!
+//! SLH-DSA signing takes long on the board, so it may start as soon as a
+//! request is armed (`presign`), while the user holds the button. The
+//! signature stays on the dongle until the button approves; a denial drops
+//! it.
+//!
 //! The button answers one request per press. Holding it down for
 //! `APPROVE_PRESS_MS` approves: the dongle signs. Letting go sooner denies.
 //! The press must start after the request arrived: a button that is already
@@ -42,10 +58,20 @@
 use std::time::Duration;
 
 use ed25519_compact::{KeyPair, Seed};
+use sha2::{Digest, Sha512};
+use slh_dsa::{Sha2_128f, SigningKey};
 
 /// Prefix of every signed message.
 pub const CONTEXT: &[u8] = b"fanguard-approval-v1\0";
 pub const DIGEST_LEN: usize = 32;
+/// Length of a public key as `PUBKEY` reports it: Ed25519, then SLH-DSA.
+pub const PUBKEY_LEN: usize = 64;
+/// Length of an SLH-DSA-SHA2-128f signature.
+pub const PQ_SIG_LEN: usize = 17_088;
+/// Bytes of the SLH-DSA signature per `PQSIG` line.
+pub const PQ_CHUNK: usize = 64;
+/// Prefix of the hash that derives a profile's SLH-DSA key from its seed.
+const PQ_SEED_CONTEXT: &[u8] = b"fanguard-slh-dsa-seed-v1\0";
 /// The profiles, in the order of their key seeds.
 pub const PROFILES: [&str; 2] = ["personal", "work"];
 /// The button must be held down for this long to approve.
@@ -87,6 +113,19 @@ struct Armed {
     changed_ms: Option<u64>,
     /// When the press that will answer the request started.
     pressed_ms: Option<u64>,
+    /// The SLH-DSA signature of the request, once `presign` has made it.
+    pq_sig: Option<Vec<u8>>,
+}
+
+impl Armed {
+    /// What both signatures cover.
+    fn message(&self) -> Vec<u8> {
+        let mut msg = Vec::with_capacity(CONTEXT.len() + DIGEST_LEN + self.path.len());
+        msg.extend_from_slice(CONTEXT);
+        msg.extend_from_slice(&self.digest);
+        msg.extend_from_slice(&self.path);
+        msg
+    }
 }
 
 /// What the dongle is doing, for the screen.
@@ -124,6 +163,7 @@ pub enum Outcome {
 
 pub struct Dongle {
     keys: [KeyPair; PROFILES.len()],
+    pq_keys: [SigningKey<Sha2_128f>; PROFILES.len()],
     line: Vec<u8>,
     /// The current line is too long; drop bytes until the next newline.
     overflow: bool,
@@ -139,6 +179,13 @@ impl Dongle {
     pub fn new(seeds: [[u8; 32]; PROFILES.len()]) -> Self {
         Dongle {
             keys: seeds.map(|seed| KeyPair::from_seed(Seed::new(seed))),
+            pq_keys: seeds.map(|seed| {
+                let mut h = Sha512::new();
+                h.update(PQ_SEED_CONTEXT);
+                h.update(seed);
+                let h = h.finalize();
+                SigningKey::slh_keygen_internal(&h[..16], &h[16..32], &h[32..48])
+            }),
             line: Vec::with_capacity(MAX_LINE),
             overflow: false,
             armed: None,
@@ -147,7 +194,22 @@ impl Dongle {
         }
     }
 
-    pub fn public_key(&self, profile: usize) -> [u8; 32] { *self.keys[profile].pk }
+    /// The Ed25519 key of the profile, then its SLH-DSA key.
+    pub fn public_key(&self, profile: usize) -> [u8; PUBKEY_LEN] {
+        let mut key = [0u8; PUBKEY_LEN];
+        key[..32].copy_from_slice(&self.keys[profile].pk[..]);
+        key[32..].copy_from_slice(&self.pq_keys[profile].as_ref().to_bytes());
+        key
+    }
+
+    /// Makes the SLH-DSA signature of the waiting request, if there is one
+    /// and it has none yet, so that approving it takes no time. The
+    /// signature is sent only if the button approves.
+    pub fn presign(&mut self) {
+        if let Some(armed) = self.armed.as_mut().filter(|a| a.pq_sig.is_none()) {
+            armed.pq_sig = Some(pq_sign(&self.pq_keys[armed.profile], &armed.message()));
+        }
+    }
 
     /// A request is waiting for the button; call `tick` regularly.
     pub fn is_armed(&self) -> bool { self.armed.is_some() }
@@ -224,10 +286,15 @@ impl Dongle {
         // `pressed`, too: time during which the button may already be coming
         // up does not count towards an approval.
         if pressed && armed.pressed_ms.is_some_and(|since| now_ms - since >= APPROVE_PRESS_MS) {
-            let mut msg = Vec::with_capacity(CONTEXT.len() + DIGEST_LEN + armed.path.len());
-            msg.extend_from_slice(CONTEXT);
-            msg.extend_from_slice(&armed.digest);
-            msg.extend_from_slice(&armed.path);
+            let msg = armed.message();
+            let pq_sig = armed.pq_sig.take().unwrap_or_else(|| pq_sign(&self.pq_keys[armed.profile], &msg));
+            for (i, part) in pq_sig.chunks(PQ_CHUNK).enumerate() {
+                out.push_str("FG2 PQSIG ");
+                push_hex(&mut out, &armed.digest);
+                out.push_str(&format!(" {} ", i * PQ_CHUNK));
+                push_hex(&mut out, part);
+                out.push('\n');
+            }
             let sig = self.keys[armed.profile].sk.sign(msg, None);
             out.push_str("FG2 SIG ");
             push_hex(&mut out, &armed.digest);
@@ -293,6 +360,7 @@ impl Dongle {
                             down: true,
                             changed_ms: None,
                             pressed_ms: None,
+                            pq_sig: None,
                         });
                     }
                 }
@@ -321,6 +389,13 @@ pub fn next_wait(dongle: &Dongle, now_ms: u64, wake_ms: Option<u64>, sample: Dur
     } else {
         wake_ms.map(|at_ms| Duration::from_millis(at_ms.saturating_sub(now_ms)))
     }
+}
+
+/// The SLH-DSA signature of `msg`: pure FIPS 205, with an empty context and
+/// no randomness, so the same request always gets the same signature.
+fn pq_sign(key: &SigningKey<Sha2_128f>, msg: &[u8]) -> Vec<u8> {
+    let sig = key.try_sign_with_context(msg, &[], None).expect("an empty context is never too long");
+    sig.to_bytes().to_vec()
 }
 
 /// The path that `SIGN` carries as hex. `None` if it is not hex, or of more
@@ -385,6 +460,7 @@ pub mod sim;
 #[cfg(test)]
 mod tests {
     use ed25519_compact::{PublicKey, Signature};
+    use slh_dsa::VerifyingKey;
 
     use super::*;
 
@@ -465,12 +541,39 @@ mod tests {
     /// Does `reply` hold a signature for `digest` and `path` by the key of
     /// this profile?
     fn verify_path(d: &Dongle, profile: usize, digest: &str, path: &[u8], reply: &str, context: &[u8]) -> bool {
-        let sig_hex = reply.strip_prefix(&format!("FG2 SIG {digest} ")).unwrap().trim_end();
-        let sig = Signature::from_slice(&parse_hex::<64>(sig_hex).unwrap()).unwrap();
+        let (pq_sig, sig) = split_reply(digest, reply);
         let mut msg = context.to_vec();
         msg.extend_from_slice(&parse_hex::<32>(digest).unwrap());
         msg.extend_from_slice(path);
-        PublicKey::new(d.public_key(profile)).verify(&msg, &sig).is_ok()
+        let key = d.public_key(profile);
+        let ed_ok = PublicKey::new(key[..32].try_into().unwrap())
+            .verify(&msg, &Signature::from_slice(&sig).unwrap())
+            .is_ok();
+        let pq_key = VerifyingKey::<Sha2_128f>::try_from(&key[32..]).unwrap();
+        let pq_sig = slh_dsa::Signature::<Sha2_128f>::try_from(&pq_sig[..]).unwrap();
+        let pq_ok = pq_key.try_verify_with_context(&msg, &[], &pq_sig).is_ok();
+        // the two halves agree: both verify, or neither
+        assert_eq!(ed_ok, pq_ok, "Ed25519 and SLH-DSA disagree");
+        ed_ok
+    }
+
+    /// The SLH-DSA signature put together from the `PQSIG` lines of an
+    /// approval, in order and without gaps, and the Ed25519 signature of the
+    /// `SIG` line that ends it.
+    fn split_reply(digest: &str, reply: &str) -> (Vec<u8>, [u8; 64]) {
+        let mut lines: Vec<&str> = reply.lines().collect();
+        let last = lines.pop().unwrap();
+        let sig = parse_hex::<64>(last.strip_prefix(&format!("FG2 SIG {digest} ")).unwrap()).unwrap();
+        let mut pq = Vec::new();
+        for line in lines {
+            let rest = line.strip_prefix(&format!("FG2 PQSIG {digest} ")).unwrap();
+            let (offset, part) = rest.split_once(' ').unwrap();
+            assert_eq!(offset.parse::<usize>().unwrap(), pq.len());
+            assert!(part.len() <= 2 * PQ_CHUNK && part.len() % 2 == 0);
+            pq.extend(part.as_bytes().chunks(2).map(|h| u8::from_str_radix(std::str::from_utf8(h).unwrap(), 16).unwrap()));
+        }
+        assert_eq!(pq.len(), PQ_SIG_LEN);
+        (pq, sig)
     }
 
     /// The same, for a request without a path.
@@ -514,21 +617,47 @@ mod tests {
     }
 
     /// The same vector is checked by the daemon's tests (src/dongle.zig), so
-    /// both sides agree on the key, the context and the encoding.
+    /// both sides agree on the keys, the context and the encoding. The
+    /// daemon's tests hold the whole SLH-DSA signature
+    /// (src/testdata/kat-nopath.slhsig); here, its SHA-256.
     #[test]
     fn known_answer() {
         let mut d = armed("personal", D1);
         assert_eq!(d.receive(b"FG2 PUBKEY personal\n", 0), format!("FG2 PUBKEY personal {KAT_PUBKEY}\n"));
-        assert_eq!(hold(&mut d, 10), format!("FG2 SIG {D1} {KAT_SIG}\n"));
+        let reply = hold(&mut d, 10);
+        assert!(reply.ends_with(&format!("\nFG2 SIG {D1} {KAT_SIG}\n")));
+        let (pq_sig, _) = split_reply(D1, &reply);
+        let mut hash = String::new();
+        push_hex(&mut hash, &sha2::Sha256::digest(&pq_sig));
+        assert_eq!(hash, KAT_PQ_SIG_SHA256);
 
         // with the path /home/me/.ssh/id_ed25519
         let mut d = Dongle::new(SEEDS);
         d.receive(format!("FG2 SIGN personal {D1} {KAT_PATH}\n").as_bytes(), 0);
-        assert_eq!(hold(&mut d, 10), format!("FG2 SIG {D1} {KAT_PATH_SIG}\n"));
+        assert!(hold(&mut d, 10).ends_with(&format!("\nFG2 SIG {D1} {KAT_PATH_SIG}\n")));
     }
-    const KAT_PUBKEY: &str = "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c";
+
+    /// SLH-DSA signing is deterministic, so a signature made ahead of the
+    /// press (`presign`) is the one made at the press.
+    #[test]
+    fn presigning_changes_nothing_but_when_the_work_is_done() {
+        let mut d = armed("personal", D1);
+        d.presign();
+        assert_eq!(hold(&mut d, 10), hold(&mut armed("personal", D1), 10));
+
+        // a signature made ahead is dropped with its request
+        let mut d = armed("personal", D1);
+        d.presign();
+        assert_eq!(tap(&mut d, 10), format!("FG2 DENY {D1} button\n"));
+        d.receive(format!("FG2 SIGN personal {D1} 2f61\n").as_bytes(), 1000);
+        let reply = hold(&mut d, 1010);
+        assert!(verify_path(&d, 0, D1, b"/a", &reply, CONTEXT));
+    }
+    const KAT_PUBKEY: &str = "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c\
+                              aa794adce89e3f62c46de016f3869f0aa7c35dda51ff6d47c960b81cd4ddf687";
     const KAT_SIG: &str = "843b3715f13635e98a63d138ea64968dd356481b341503fb8dea12fff57cace8\
                            0f95021d84650e6df386d760e1fe885ee99134d705a15e4716bd740df9ea230f";
+    const KAT_PQ_SIG_SHA256: &str = "f56f859f914b52b00e9a18cfc52571fde9cb776bd340524f18de63333fa6b216";
     const KAT_PATH: &str = "2f686f6d652f6d652f2e7373682f69645f65643235353139";
     const KAT_PATH_SIG: &str = "a95c1fd405f8db78773a0c902ca4b392cb23979c42ed35dfef9cd16cdf169e6e\
                                 dd09d96e900dbb9d1bc6240b0a704f108cc0756073db4f599c993511df281b05";
@@ -548,7 +677,7 @@ mod tests {
         assert_eq!(press(&mut d, 10, APPROVE_PRESS_MS - 10), format!("FG2 DENY {D1} button\n"));
 
         let mut d = armed("personal", D1);
-        assert!(press(&mut d, 10, APPROVE_PRESS_MS + 10).starts_with("FG2 SIG "));
+        assert!(press(&mut d, 10, APPROVE_PRESS_MS + 10).contains("\nFG2 SIG "));
     }
 
     #[test]
@@ -557,7 +686,7 @@ mod tests {
         let mut t = 10;
         assert_eq!(sample(&mut d, &mut t, false, 50), "");
         assert_eq!(sample(&mut d, &mut t, true, APPROVE_PRESS_MS), "");
-        assert!(sample(&mut d, &mut t, true, 20).starts_with("FG2 SIG "));
+        assert!(sample(&mut d, &mut t, true, 20).contains("\nFG2 SIG "));
     }
 
     #[test]
@@ -565,7 +694,7 @@ mod tests {
         let mut d = armed("personal", D1);
         let mut t = 10;
         sample(&mut d, &mut t, false, 50);
-        assert!(sample(&mut d, &mut t, true, APPROVE_PRESS_MS + 100).starts_with("FG2 SIG "));
+        assert!(sample(&mut d, &mut t, true, APPROVE_PRESS_MS + 100).contains("\nFG2 SIG "));
         assert!(!d.is_armed());
 
         // The next request arrives while the button is still down from that
@@ -575,7 +704,7 @@ mod tests {
         assert_eq!(sample(&mut d, &mut t, true, 2 * APPROVE_PRESS_MS), "");
         assert_eq!(sample(&mut d, &mut t, false, 100), "");
         assert!(d.is_armed());
-        assert!(hold(&mut d, t).starts_with(&format!("FG2 SIG {D2} ")));
+        assert!(hold(&mut d, t).contains(&format!("\nFG2 SIG {D2} ")));
     }
 
     #[test]
@@ -601,7 +730,7 @@ mod tests {
         out += &sample(&mut d, &mut t, true, APPROVE_PRESS_MS / 2);
         out += &sample(&mut d, &mut t, false, DEBOUNCE_MS - 10);
         assert_eq!(out, "");
-        assert!(sample(&mut d, &mut t, true, APPROVE_PRESS_MS / 2).starts_with("FG2 SIG "));
+        assert!(sample(&mut d, &mut t, true, APPROVE_PRESS_MS / 2).contains("\nFG2 SIG "));
     }
 
     #[test]
@@ -617,7 +746,7 @@ mod tests {
         let mut d = armed("personal", D1);
         let reply = d.receive(format!("FG2 SIGN personal {D2}\n").as_bytes(), 5);
         assert_eq!(reply, format!("FG2 DENY {D1} replaced\nFG2 ARMED {D2}\n"));
-        assert!(hold(&mut d, 10).starts_with(&format!("FG2 SIG {D2} ")));
+        assert!(hold(&mut d, 10).contains(&format!("\nFG2 SIG {D2} ")));
 
         // the same request for another profile: that profile's key signs
         let mut d = armed("personal", D1);
@@ -644,7 +773,7 @@ mod tests {
         assert_eq!(sample(&mut d, &mut t, true, APPROVE_PRESS_MS / 2), "");
         let again = d.receive(format!("FG2 SIGN personal {D1}\n").as_bytes(), t);
         assert_eq!(again, format!("FG2 ARMED {D1}\n"));
-        assert!(sample(&mut d, &mut t, true, APPROVE_PRESS_MS / 2 + 20).starts_with("FG2 SIG "));
+        assert!(sample(&mut d, &mut t, true, APPROVE_PRESS_MS / 2 + 20).contains("\nFG2 SIG "));
     }
 
     #[test]

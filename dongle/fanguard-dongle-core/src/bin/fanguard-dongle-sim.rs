@@ -199,7 +199,10 @@ fn main() -> std::io::Result<()> {
             stdout.write_all(reply.as_bytes())?;
             stdout.flush()?;
         }
-        // After the reply: the host does not wait for the screen.
+        // After the reply: the host does not wait for the screen, nor for
+        // the post-quantum signature, which is ready long before the press
+        // that would release it.
         wake_ms = screen.update(&mut dongle, now_ms);
+        dongle.presign();
     }
 }

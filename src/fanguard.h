@@ -124,7 +124,7 @@ size_t fg_build_request(const struct fg_request *req, char *out, size_t cap);
 /* ----------------------------------------------- implemented in dongle.zig */
 
 #define FG_DIGEST_LEN 32 /* SHA-256 */
-#define FG_PUBKEY_LEN 32 /* Ed25519 */
+#define FG_PUBKEY_LEN 64 /* Ed25519, then SLH-DSA-SHA2-128f */
 
 /* The command without arguments; see dongle/fanguard-dongle-core. */
 #define FG_DONGLE_CANCEL "FG2 CANCEL\n"
@@ -178,7 +178,8 @@ struct fg_dongle_expect {
 	struct fg_str profile;  /* for PUBKEY: the profile asked about */
 };
 
-/* Forgets a partly received line; call when (re)opening the dongle. */
+/* Forgets a partly received line or signature; call when (re)opening the
+ * dongle. */
 void fg_dongle_reset(void);
 
 /* Reads what the dongle sent. Consumes *bytes up to the first line that means
