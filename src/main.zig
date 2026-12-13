@@ -3,6 +3,7 @@
 //! (src/daemon.c) with the result.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const c = @import("fanguard_h");
 const args = @import("args.zig");
 const config = @import("config.zig");
@@ -11,6 +12,8 @@ comptime {
     // the fg_* helpers daemon.c calls
     _ = @import("text.zig");
     _ = @import("dongle.zig");
+    // the watched paths, for src/macos.c
+    if (builtin.os.tag == .macos) _ = @import("paths.zig");
 }
 
 fn writeAll(fd: c_int, bytes: []const u8) void {
