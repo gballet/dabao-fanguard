@@ -47,6 +47,16 @@ impl Frame {
         }
     }
 
+    /// Turns the pixels of a rectangle that are on off, and the others on.
+    /// What is outside the screen is left out.
+    pub fn invert(&mut self, x: usize, y: usize, width: usize, height: usize) {
+        for yy in y..(y + height).min(SCREEN_HEIGHT) {
+            for xx in x..(x + width).min(SCREEN_WIDTH) {
+                self.ram[yy / 8 * SCREEN_WIDTH + xx] ^= 1 << (yy % 8);
+            }
+        }
+    }
+
     /// Lights the border, one pixel wide, of a rectangle.
     pub fn outline(&mut self, x: usize, y: usize, width: usize, height: usize) {
         if width == 0 || height == 0 {

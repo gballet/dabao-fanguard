@@ -7,7 +7,8 @@
 #
 # $FANGUARD_PROFILE names the profile that the file belongs to. What the exit
 # status means depends on $FANGUARD_APPROVAL, both set by fanguard:
-#   dongle  The dongle's button decides: held down for 2 seconds it allows,
+#   dongle  The dongle's button decides: held down for 2 seconds (5 if
+#           the dongle warns of the request) it allows,
 #           by signing with its key for that profile; pressed briefly it
 #           denies. This dialog only tells the user what is being asked, and
 #           offers "Deny" too. exit 0: keep waiting for the button, anything
@@ -142,6 +143,7 @@ title="fanguard: access request"
 msg="$msg
 
 On your fanguard dongle, hold the button down for 2 seconds to allow, with its \"$profile\" key.
+If its screen shows a warning, or it has no screen, hold it for 5 seconds.
 A short press denies."
 if [ -z "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
 	# No screen to show a dialog on: the button still works.

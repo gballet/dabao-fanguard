@@ -161,6 +161,18 @@ and the name of the file's profile. The button answers:
   that path with the Ed25519 key it holds for that profile;
 - **pressed briefly, it denies**, at once.
 
+Two kinds of request get a warning on the dongle's screen, and take **5
+seconds** to approve:
+
+- `MANY FILES ASKED`: the third different file, and any after it, of requests
+  that follow each other with less than 10 seconds in between, as from a
+  program that collects credentials;
+- `DENIED BEFORE`: a file that you denied with the button in the last minute.
+
+The dongle works this out itself from the paths it is sent. On a dongle
+without a screen, hold the button for 5 seconds each time: it signs as soon
+as the time is up, and holding on does no harm.
+
 The dongle generated its keys itself. The daemon allows the access only if
 the signature verifies under the public key enrolled for the file's profile.
 Nothing else can allow it: the dialog appears, to say what is being asked,
@@ -315,8 +327,10 @@ there is nothing to switch.
   same user could cover or imitate that dialog. Either way, approving says
   "someone held the button down for the request that was pending", as with
   other touch-to-confirm keys.
-- Approving takes a deliberate 2 seconds; a touch by accident, or a press
-  let go sooner, denies.
+- Approving takes a deliberate 2 seconds, or 5 after a warning; a touch by
+  accident, or a press let go sooner, denies.
+- A warning is a hint from two fixed rules. That there is none does not mean
+  that a request is safe: malware that waits between files gets no warning.
 - The press must start after the request arrived: a button that is already
   down neither approves nor denies until it has been let go and pressed
   again.

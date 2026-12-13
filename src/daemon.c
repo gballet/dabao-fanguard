@@ -9,7 +9,8 @@
  * canonical request: "key=value" lines naming the machine, the profile, the
  * file and the process, with a fresh random nonce. Only the fanguard dongle
  * can approve: it gets the SHA-256 of the request and signs it when its
- * button is held down for 2 seconds; a short press denies. Only a signature
+ * button is held down for 2 seconds (5 if the dongle warns of the request,
+ * see dongle/fanguard-dongle-core/src/risk.rs); a short press denies. Only a signature
  * that verifies under the public key enrolled for the file's profile allows.
  * An external "approver" program runs alongside, to show the request (on
  * stdin) to the user, and can only deny (exit status other than 0). So an
