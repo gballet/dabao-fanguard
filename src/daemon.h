@@ -38,7 +38,7 @@ extern struct fg_settings cfg;
  * On Linux each profile has fanotify groups of its own, so the descriptor an
  * event arrives on says which profile the file belongs to. That holds
  * wherever the file goes: a mark follows its file through links and renames,
- * and disappears with it. On macOS the paths of each profile are kept in
+ * and disappears with it. On macOS the files of each profile are kept in
  * src/paths.zig. Either way, a file that ends up watched by two profiles
  * needs the approval of both.
  */
