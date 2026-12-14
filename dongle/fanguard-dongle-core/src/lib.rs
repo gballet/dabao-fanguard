@@ -44,10 +44,12 @@
 //! of `<part>` in it. `SIG`, with the Ed25519 signature, comes last and ends
 //! the answer.
 //!
-//! SLH-DSA signing takes long on the board, so it may start as soon as a
-//! request is armed (`presign`), while the user holds the button. The
+//! SLH-DSA signing takes long on the board, so it starts as soon as a
+//! request is armed, on a thread of its own (`Signer`): the loop that
+//! samples the button and listens to the host goes on meanwhile. The
 //! signature stays on the dongle until the button approves; a denial drops
-//! it.
+//! it. A press that has lasted long enough before the signature is made
+//! approves all the same: the answer follows when it is.
 //!
 //! The button answers one request per press. Holding it down for
 //! `APPROVE_PRESS_MS` approves: the dongle signs. Letting go sooner denies.
@@ -55,6 +57,7 @@
 //! down when `SIGN` comes in means nothing, neither while it stays down nor
 //! when it comes up; it counts once it has been released and pressed again.
 
+use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
 use ed25519_compact::{KeyPair, Seed};
@@ -113,8 +116,40 @@ struct Armed {
     changed_ms: Option<u64>,
     /// When the press that will answer the request started.
     pressed_ms: Option<u64>,
-    /// The SLH-DSA signature of the request, once `presign` has made it.
-    pq_sig: Option<Vec<u8>>,
+    /// The SLH-DSA signature of the request, or how far it is.
+    pq: Pq,
+    /// The button has been held down for long enough. The answer is the two
+    /// signatures, as soon as the SLH-DSA one is made; letting go no longer
+    /// changes it.
+    approved: bool,
+}
+
+/// The SLH-DSA signature of a request.
+enum Pq {
+    /// Nobody was asked to make it: `tick` makes it when the button
+    /// approves, however long that takes.
+    Unasked,
+    /// `pq_job` handed it out, and `pq_done` has not brought it back.
+    Asked,
+    Made(Vec<u8>),
+}
+
+/// The SLH-DSA signature that a request needs, to be made away from the loop
+/// that samples the button: on the board, `run` takes long.
+pub struct PqJob {
+    request: u32,
+    key: Arc<SigningKey<Sha2_128f>>,
+    msg: Vec<u8>,
+}
+
+impl PqJob {
+    pub fn run(self) -> PqSig { PqSig { request: self.request, bytes: pq_sign(&self.key, &self.msg) } }
+}
+
+/// What a `PqJob` made, for `Dongle::pq_done`.
+pub struct PqSig {
+    request: u32,
+    bytes: Vec<u8>,
 }
 
 impl Armed {
@@ -144,7 +179,8 @@ pub enum Status<'a> {
         /// How long the request has been waiting.
         waited_ms: u64,
         /// How long the press that will answer it has lasted, if one is
-        /// under way.
+        /// under way; `APPROVE_PRESS_MS` once one has approved it, while
+        /// its signature is still being made.
         held_ms: Option<u64>,
     },
 }
@@ -163,7 +199,7 @@ pub enum Outcome {
 
 pub struct Dongle {
     keys: [KeyPair; PROFILES.len()],
-    pq_keys: [SigningKey<Sha2_128f>; PROFILES.len()],
+    pq_keys: [Arc<SigningKey<Sha2_128f>>; PROFILES.len()],
     line: Vec<u8>,
     /// The current line is too long; drop bytes until the next newline.
     overflow: bool,
@@ -184,7 +220,7 @@ impl Dongle {
                 h.update(PQ_SEED_CONTEXT);
                 h.update(seed);
                 let h = h.finalize();
-                SigningKey::slh_keygen_internal(&h[..16], &h[16..32], &h[32..48])
+                Arc::new(SigningKey::slh_keygen_internal(&h[..16], &h[16..32], &h[32..48]))
             }),
             line: Vec::with_capacity(MAX_LINE),
             overflow: false,
@@ -198,16 +234,28 @@ impl Dongle {
     pub fn public_key(&self, profile: usize) -> [u8; PUBKEY_LEN] {
         let mut key = [0u8; PUBKEY_LEN];
         key[..32].copy_from_slice(&self.keys[profile].pk[..]);
-        key[32..].copy_from_slice(&self.pq_keys[profile].as_ref().to_bytes());
+        // Of the Arc, `as_ref` would be the signing key itself.
+        let pq_key: &slh_dsa::VerifyingKey<Sha2_128f> = (*self.pq_keys[profile]).as_ref();
+        key[32..].copy_from_slice(&pq_key.to_bytes());
         key
     }
 
-    /// Makes the SLH-DSA signature of the waiting request, if there is one
-    /// and it has none yet, so that approving it takes no time. The
-    /// signature is sent only if the button approves.
-    pub fn presign(&mut self) {
-        if let Some(armed) = self.armed.as_mut().filter(|a| a.pq_sig.is_none()) {
-            armed.pq_sig = Some(pq_sign(&self.pq_keys[armed.profile], &armed.message()));
+    /// The SLH-DSA signature to make for the waiting request, if it has not
+    /// been handed out already: to be run on another thread, and its result
+    /// brought back with `pq_done`. See `Signer`. Until then the request is
+    /// not answered, even if the button approves it meanwhile; no press is
+    /// lost for that.
+    pub fn pq_job(&mut self) -> Option<PqJob> {
+        let armed = self.armed.as_mut().filter(|a| matches!(a.pq, Pq::Unasked))?;
+        armed.pq = Pq::Asked;
+        Some(PqJob { request: armed.request, key: self.pq_keys[armed.profile].clone(), msg: armed.message() })
+    }
+
+    /// Takes the signature that a job made. It is sent only if the button
+    /// approves; one for a request that is gone is dropped.
+    pub fn pq_done(&mut self, sig: PqSig) {
+        if let Some(armed) = self.armed.as_mut().filter(|a| a.request == sig.request && matches!(a.pq, Pq::Asked)) {
+            armed.pq = Pq::Made(sig.bytes);
         }
     }
 
@@ -222,7 +270,11 @@ impl Dongle {
                 profile: a.profile,
                 path: &a.shown,
                 waited_ms: now_ms.saturating_sub(a.since_ms),
-                held_ms: a.pressed_ms.map(|since| now_ms.saturating_sub(since)),
+                held_ms: if a.approved {
+                    Some(APPROVE_PRESS_MS)
+                } else {
+                    a.pressed_ms.map(|since| now_ms.saturating_sub(since))
+                },
             },
         }
     }
@@ -265,29 +317,37 @@ impl Dongle {
             self.outcome = Some(Outcome::TimedOut);
             return out;
         }
-        if pressed == armed.down {
-            armed.changed_ms = None;
-        } else {
-            let since = *armed.changed_ms.get_or_insert(now_ms);
-            if now_ms - since >= DEBOUNCE_MS {
-                armed.down = pressed;
+        if !armed.approved {
+            if pressed == armed.down {
                 armed.changed_ms = None;
-                if pressed {
-                    armed.pressed_ms = Some(since);
-                } else if armed.pressed_ms.is_some() {
-                    // let go before the time to approve was up
-                    deny(&mut out, &armed.digest, "button");
-                    self.armed = None;
-                    self.outcome = Some(Outcome::Refused);
-                    return out;
+            } else {
+                let since = *armed.changed_ms.get_or_insert(now_ms);
+                if now_ms - since >= DEBOUNCE_MS {
+                    armed.down = pressed;
+                    armed.changed_ms = None;
+                    if pressed {
+                        armed.pressed_ms = Some(since);
+                    } else if armed.pressed_ms.is_some() {
+                        // let go before the time to approve was up
+                        deny(&mut out, &armed.digest, "button");
+                        self.armed = None;
+                        self.outcome = Some(Outcome::Refused);
+                        return out;
+                    }
                 }
             }
+            // `pressed`, too: time during which the button may already be
+            // coming up does not count towards an approval.
+            armed.approved = pressed && armed.pressed_ms.is_some_and(|since| now_ms - since >= APPROVE_PRESS_MS);
         }
-        // `pressed`, too: time during which the button may already be coming
-        // up does not count towards an approval.
-        if pressed && armed.pressed_ms.is_some_and(|since| now_ms - since >= APPROVE_PRESS_MS) {
+        if armed.approved {
             let msg = armed.message();
-            let pq_sig = armed.pq_sig.take().unwrap_or_else(|| pq_sign(&self.pq_keys[armed.profile], &msg));
+            let pq_sig = match std::mem::replace(&mut armed.pq, Pq::Asked) {
+                Pq::Made(sig) => sig,
+                Pq::Unasked => pq_sign(&self.pq_keys[armed.profile], &msg),
+                // Still being made: the answer waits for it.
+                Pq::Asked => return out,
+            };
             for (i, part) in pq_sig.chunks(PQ_CHUNK).enumerate() {
                 out.push_str("FG2 PQSIG ");
                 push_hex(&mut out, &armed.digest);
@@ -360,7 +420,8 @@ impl Dongle {
                             down: true,
                             changed_ms: None,
                             pressed_ms: None,
-                            pq_sig: None,
+                            pq: Pq::Unasked,
+                            approved: false,
                         });
                     }
                 }
@@ -396,6 +457,57 @@ pub fn next_wait(dongle: &Dongle, now_ms: u64, wake_ms: Option<u64>, sample: Dur
 fn pq_sign(key: &SigningKey<Sha2_128f>, msg: &[u8]) -> Vec<u8> {
     let sig = key.try_sign_with_context(msg, &[], None).expect("an empty context is never too long");
     sig.to_bytes().to_vec()
+}
+
+/// The stack of the thread that makes SLH-DSA signatures (`Signer`), for
+/// the firmware and for the simulator alike. Built for x86-64, making one
+/// overflows a stack of 64 KiB and fits in one of 96 KiB; what it takes on
+/// the board has not been measured.
+pub const SIGNER_STACK: usize = 256 * 1024;
+
+/// A thread that makes the SLH-DSA signatures, so that the loop which
+/// samples the button and listens to the host never waits for one.
+pub struct Signer {
+    jobs: mpsc::Sender<PqJob>,
+    made: mpsc::Receiver<PqSig>,
+}
+
+impl Signer {
+    /// Starts the thread, with a stack of `stack` bytes.
+    pub fn start(stack: usize) -> std::io::Result<Self> {
+        let (jobs, todo) = mpsc::channel::<PqJob>();
+        let (done, made) = mpsc::channel();
+        std::thread::Builder::new().name("slh-dsa".into()).stack_size(stack).spawn(move || {
+            while let Ok(mut job) = todo.recv() {
+                // Requests that others have replaced since need no signature.
+                while let Ok(newer) = todo.try_recv() {
+                    job = newer;
+                }
+                if done.send(job.run()).is_err() {
+                    return;
+                }
+            }
+        })?;
+        Ok(Signer { jobs, made })
+    }
+
+    /// Gives the dongle the signatures that the thread has made, and the
+    /// thread the dongle's new request, if there is one. To be called on
+    /// every turn of the loop, before `tick`.
+    ///
+    /// Panics if the thread is gone: nothing could be approved any more.
+    pub fn turn(&self, dongle: &mut Dongle) {
+        loop {
+            match self.made.try_recv() {
+                Ok(sig) => dongle.pq_done(sig),
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => panic!("the signing thread died"),
+            }
+        }
+        if let Some(job) = dongle.pq_job() {
+            self.jobs.send(job).expect("the signing thread died");
+        }
+    }
 }
 
 /// The path that `SIGN` carries as hex. `None` if it is not hex, or of more
@@ -638,20 +750,109 @@ mod tests {
     }
 
     /// SLH-DSA signing is deterministic, so a signature made ahead of the
-    /// press (`presign`) is the one made at the press.
+    /// press, by a job, is the one that `tick` makes at the press when
+    /// nobody was asked for one.
     #[test]
-    fn presigning_changes_nothing_but_when_the_work_is_done() {
+    fn a_signature_made_ahead_is_the_one_made_at_the_press() {
         let mut d = armed("personal", D1);
-        d.presign();
+        let job = d.pq_job().unwrap();
+        d.pq_done(job.run());
         assert_eq!(hold(&mut d, 10), hold(&mut armed("personal", D1), 10));
 
-        // a signature made ahead is dropped with its request
+        // a request's job is handed out once, also when the host repeats
+        // the request, and there is none without a request
         let mut d = armed("personal", D1);
-        d.presign();
+        assert!(d.pq_job().is_some());
+        d.receive(format!("FG2 SIGN personal {D1}\n").as_bytes(), 5);
+        assert!(d.pq_job().is_none());
+        assert!(Dongle::new(SEEDS).pq_job().is_none());
+    }
+
+    /// While the signature is being made, for as long as that takes on the
+    /// board, the button is read as ever.
+    #[test]
+    fn a_press_while_the_signature_is_being_made_counts() {
+        let mut d = armed("personal", D1);
+        let job = d.pq_job().unwrap();
+        let mut t = 10;
+        assert_eq!(sample(&mut d, &mut t, false, 50), "");
+        // held down for long enough: approved, with nothing to send yet
+        assert_eq!(sample(&mut d, &mut t, true, APPROVE_PRESS_MS + 100), "");
+        assert!(matches!(d.status(t), Status::Waiting { held_ms: Some(APPROVE_PRESS_MS), .. }));
+        // letting go takes nothing back, nor does another press
+        assert_eq!(sample(&mut d, &mut t, false, 500), "");
+        assert_eq!(sample(&mut d, &mut t, true, 100), "");
+        assert_eq!(sample(&mut d, &mut t, false, 500), "");
+        assert!(matches!(d.status(t), Status::Waiting { held_ms: Some(APPROVE_PRESS_MS), .. }));
+        // the signature is made: the answer goes out with the next sample
+        d.pq_done(job.run());
+        let reply = sample(&mut d, &mut t, false, 10);
+        assert!(verify(&d, 0, D1, &reply, CONTEXT));
+        assert!(!d.is_armed());
+        assert_eq!(d.take_outcome(), Some(Outcome::Signed(0)));
+    }
+
+    #[test]
+    fn a_denial_does_not_wait_for_the_signature() {
+        let mut d = armed("personal", D1);
+        let job = d.pq_job().unwrap();
         assert_eq!(tap(&mut d, 10), format!("FG2 DENY {D1} button\n"));
+
+        // That signature comes when another request waits, for the same
+        // digest and another path: it is not taken for this one's.
         d.receive(format!("FG2 SIGN personal {D1} 2f61\n").as_bytes(), 1000);
-        let reply = hold(&mut d, 1010);
+        let next = d.pq_job().unwrap();
+        d.pq_done(job.run());
+        assert_eq!(hold(&mut d, 1010), "");
+        d.pq_done(next.run());
+        let reply = d.tick(false, 4000);
         assert!(verify_path(&d, 0, D1, b"/a", &reply, CONTEXT));
+
+        // the host is heard, too
+        let mut d = armed("personal", D1);
+        let job = d.pq_job().unwrap();
+        assert_eq!(d.receive(b"FG2 CANCEL\n", 100), format!("FG2 DENY {D1} cancelled\n"));
+        d.pq_done(job.run());
+        assert!(!d.is_armed());
+
+        // also once the button has approved
+        let mut d = armed("personal", D1);
+        let _job = d.pq_job().unwrap();
+        assert_eq!(hold(&mut d, 10), "");
+        assert_eq!(d.receive(format!("FG2 SIGN personal {D2}\n").as_bytes(), 4000), format!("FG2 DENY {D1} replaced\nFG2 ARMED {D2}\n"));
+        // the approval was the old request's: this one waits for the button
+        assert!(matches!(d.status(4000), Status::Waiting { held_ms: None, .. }));
+
+        // A signature that never comes leaves an approved request to its
+        // timeout.
+        let mut d = armed("personal", D1);
+        let _job = d.pq_job().unwrap();
+        assert_eq!(hold(&mut d, 10), "");
+        assert_eq!(d.tick(false, ARM_TIMEOUT_MS), format!("FG2 DENY {D1} timeout\n"));
+    }
+
+    /// The thread as the firmware and the simulator run it, with the stack
+    /// they give it.
+    #[test]
+    fn the_signing_thread_signs_for_the_request_that_waits() {
+        let signer = Signer::start(SIGNER_STACK).unwrap();
+        let mut d = armed("personal", D1);
+        signer.turn(&mut d);
+        // replaced while the thread is at work on it
+        d.receive(format!("FG2 SIGN work {D2} 2f61\n").as_bytes(), 5);
+
+        // The button goes down at 60 ms and stays down; 10 ms on the
+        // dongle's clock pass with each turn, however long the thread takes.
+        let mut reply = String::new();
+        let mut t = 10;
+        while d.is_armed() && t < ARM_TIMEOUT_MS {
+            signer.turn(&mut d);
+            reply += &d.tick(t >= 60, t);
+            t += 10;
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(t > 60 + APPROVE_PRESS_MS, "answered at {t} ms: {reply}");
+        assert!(verify_path(&d, 1, D2, b"/a", &reply, CONTEXT));
     }
     const KAT_PUBKEY: &str = "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c\
                               aa794adce89e3f62c46de016f3869f0aa7c35dda51ff6d47c960b81cd4ddf687";

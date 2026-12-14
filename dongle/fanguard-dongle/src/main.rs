@@ -18,7 +18,7 @@ use bao1x_api::iox::IoxHal;
 use bao1x_api::{I2cApi, I2cResult, IoGpio, IoSetup, IoxDir, IoxEnable, IoxFunction, IoxPort, IoxValue};
 use fanguard_dongle_core::display::I2cWrite;
 use fanguard_dongle_core::screen::Screen;
-use fanguard_dongle_core::{next_wait, Dongle, PROFILES};
+use fanguard_dongle_core::{next_wait, Dongle, Signer, PROFILES, SIGNER_STACK};
 use usb_bao1x::UsbHid;
 
 const BUTTON_PORT: IoxPort = IoxPort::PB;
@@ -127,6 +127,9 @@ fn main() -> ! {
         }
     });
 
+    // SLH-DSA signatures take long to make: on a thread of their own, so
+    // the button and the host are attended to meanwhile.
+    let signer = Signer::start(SIGNER_STACK).expect("cannot start the signing thread");
     let usb = UsbHid::new();
     let start = Instant::now();
     let mut screen = Screen::new(I2cBus(bao1x_hal::i2c::I2c::new()), 0);
@@ -151,6 +154,7 @@ fn main() -> ! {
         if let Some(text) = received {
             reply.push_str(&dongle.receive(text.as_bytes(), now_ms));
         }
+        signer.turn(&mut dongle);
         if dongle.is_armed() {
             let pressed = iox.get_gpio_pin_value(BUTTON_PORT, BUTTON_PIN) == IoxValue::Low;
             reply.push_str(&dongle.tick(pressed, now_ms));
@@ -160,10 +164,5 @@ fn main() -> ! {
         }
         // After the reply: the host does not wait for the screen.
         wake_ms = screen.update(&mut dongle, now_ms);
-        // The SLH-DSA signature of a new request, made while the user
-        // reaches for the button. The loop samples neither the button nor
-        // the host meanwhile; a press that starts then counts from when it
-        // is first seen.
-        dongle.presign();
     }
 }
