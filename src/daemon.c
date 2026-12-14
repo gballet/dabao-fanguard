@@ -17,6 +17,10 @@
  * signature cannot be used again (the nonce is new every time). The access is
  * denied after --timeout seconds.
  *
+ * A dongle on which a face is enrolled approves only if it also sees that
+ * face: for as long as a request waits, it is sent pictures that a helper
+ * program takes with the computer's camera (see "camera" below).
+ *
  * The dongle has a key for each profile. A request names the profile of its
  * file, the approver shows that name to the user, and the dongle is asked to
  * sign with that profile's key.
@@ -68,6 +72,7 @@
 #define REQ_MAX 32768 /* must stay below the pipe capacity (64 KiB) */
 #define DONGLE_RESEND_MS 500 /* repeat a command the dongle has not confirmed */
 #define DONGLE_CHECK_MS 1000 /* wait for each key when checking a dongle */
+#define FACE_STALL_MS 5000 /* a picture that long without an answer: send another */
 #define MAX_FS 16
 #define SCAN_BUDGET 256 /* folder entries scanned per event-loop turn */
 
@@ -84,6 +89,8 @@ static struct {
 	bool recursive;
 	const char *dongle;  /* serial device of the dongle, the only approver */
 	const char *key_dir; /* holds PROFILE.pub for each profile */
+	const char *camera;  /* video device that sees who is at the desk; or NULL */
+	const char *face_helper; /* takes its pictures */
 } cfg;
 
 /*
@@ -514,9 +521,10 @@ static void serve_profiles(const struct pollfd *fds)
  * dongle/fanguard-dongle-core documents the protocol. The lines it sends are
  * read by fg_dongle_feed() in src/dongle.zig, which also checks signatures.
  *
- * Neither the device nor the approver may be on a path that is itself
- * watched: this daemon would wait for its own approval when opening the
- * device, and the approver is denied every watched file, itself included.
+ * Neither the device nor the approver nor the camera helper may be on a path
+ * that is itself watched: this daemon would wait for its own approval when
+ * opening the device, and the approver is denied every watched file, itself
+ * included.
  */
 
 static int dongle_fd = -1;
@@ -530,6 +538,12 @@ struct dongle_reply {
 	bool bad_signature; /* signed by a key other than the expected one */
 	bool pubkey;        /* the dongle reported the key of the profile asked about */
 	bool error;         /* the dongle did not take a command */
+	bool wants_face;    /* the dongle wants pictures of who is at the desk */
+	bool no_face;       /* button held down, but the enrolled face was not seen */
+	unsigned looks;     /* pictures that the dongle has looked at */
+	unsigned matches;   /* those that showed the enrolled face */
+	bool face_enrolled; /* button held down: the face in the pictures is enrolled */
+	bool face_forgotten; /* button held down: no face is enrolled any more */
 };
 
 static void dongle_close(void)
@@ -599,8 +613,162 @@ static void dongle_send(const char *cmd, size_t len)
 	}
 }
 
+/* --------------------------------------------------------------- camera */
+/*
+ * A dongle on which a face is enrolled wants to see who is at the desk. It
+ * says so when it takes a request, and from then until the request is
+ * answered it is sent pictures, one after the other. The camera helper
+ * (src/facecam.c) takes them: started for the request, it answers each byte
+ * written to it with one picture, of the largest face in front of the
+ * camera and cut out as the dongle wants it, and takes as long over it as
+ * it takes for a face to be there. The dongle gets a picture in pieces, and
+ * says after each where the next goes; after the last it says what it saw,
+ * and the helper is asked for the next picture.
+ *
+ * The helper runs as root, as this daemon does, so that no program of the
+ * user's can hand it a picture. What is in front of the camera, and what a
+ * program that is root makes of all this, is another matter: see "Face
+ * check" in README.md.
+ */
+
+static struct {
+	pid_t pid;        /* the helper, while it runs */
+	int ask_fd;       /* its stdin */
+	int picture_fd;   /* its stdout */
+	uint8_t picture[FG_DONGLE_FACE_BYTES];
+	size_t have;      /* how much of the picture asked for has arrived */
+	size_t taken;     /* once all has: how much of it the dongle has taken */
+	int64_t sent_ms;  /* and when the piece after that was sent */
+	bool said;        /* that the dongle asks for a camera and none is set */
+	bool count_aloud; /* --face-enroll: say how many pictures the dongle has */
+} cam = { .ask_fd = -1, .picture_fd = -1 };
+
+static void camera_stop(void)
+{
+	cam.said = false;
+	if (!cam.pid)
+		return;
+	close(cam.ask_fd);
+	close(cam.picture_fd);
+	kill(cam.pid, SIGKILL);
+	while (waitpid(cam.pid, NULL, 0) < 0 && errno == EINTR)
+		;
+	cam.pid = 0;
+	cam.ask_fd = cam.picture_fd = -1;
+}
+
+/* Asks the helper for the next picture. */
+static void camera_next(void)
+{
+	if (!cam.pid)
+		return;
+	cam.have = 0;
+	if (write(cam.ask_fd, "\n", 1) != 1) {
+		logmsg("  camera: %s has stopped", esc(cfg.face_helper));
+		camera_stop();
+	}
+}
+
+/* Starts the helper, for the request that the dongle has just taken. */
+static void camera_start(void)
+{
+	if (cam.pid)
+		return;
+	if (!cfg.camera) {
+		if (!cam.said)
+			logmsg("  the dongle asks to see who is at the desk, and no --camera is set");
+		cam.said = true;
+		return;
+	}
+	int ask[2], picture[2];
+	pid_t pid = -1;
+	if (pipe2(ask, O_CLOEXEC) == 0) {
+		if (pipe2(picture, O_CLOEXEC) == 0) {
+			if ((pid = fork()) < 0) {
+				close(picture[0]);
+				close(picture[1]);
+			}
+		}
+		if (pid < 0) {
+			close(ask[0]);
+			close(ask[1]);
+		}
+	}
+	if (pid < 0) {
+		logmsg("  camera: cannot start %s: %s", esc(cfg.face_helper), strerror(errno));
+		return;
+	}
+	if (pid == 0) {
+		signal(SIGPIPE, SIG_DFL);
+		if (dup2(ask[0], STDIN_FILENO) < 0 || dup2(picture[1], STDOUT_FILENO) < 0)
+			_exit(127);
+		execl(cfg.face_helper, cfg.face_helper, cfg.camera, (char *)NULL);
+		_exit(127);
+	}
+	close(ask[0]);
+	close(picture[1]);
+	fcntl(picture[0], F_SETFL, O_NONBLOCK);
+	cam.pid = pid;
+	cam.ask_fd = ask[1];
+	cam.picture_fd = picture[0];
+	camera_next();
+}
+
+/* Sends the dongle the piece of the picture that it wants next. */
+static void camera_send(void)
+{
+	char cmd[FG_DONGLE_CMD_MAX];
+	size_t n = sizeof cam.picture - cam.taken;
+	if (n > FG_DONGLE_FACE_CHUNK)
+		n = FG_DONGLE_FACE_CHUNK;
+	struct fg_str piece = { (const char *)cam.picture + cam.taken, n };
+	dongle_send(cmd, fg_dongle_face_cmd(cam.taken, piece, cmd, sizeof cmd));
+	cam.sent_ms = now_ms();
+}
+
+/* Reads what the helper has of the picture it was asked for. Once that is
+ * all of it, the dongle gets the first piece. */
+static void camera_read(void)
+{
+	if (!cam.pid || cam.have == sizeof cam.picture)
+		return;
+	ssize_t n = read(cam.picture_fd, cam.picture + cam.have, sizeof cam.picture - cam.have);
+	if (n < 0 && (errno == EAGAIN || errno == EINTR))
+		return;
+	if (n <= 0) {
+		logmsg("  camera: %s has stopped", esc(cfg.face_helper));
+		camera_stop();
+		return;
+	}
+	cam.have += (size_t)n;
+	if (cam.have == sizeof cam.picture) {
+		cam.taken = 0;
+		camera_send();
+	}
+}
+
+/* The dongle has taken the picture up to `offset`. */
+static void camera_more(uint32_t offset)
+{
+	if (!cam.pid || cam.have < sizeof cam.picture || offset == 0 || offset >= sizeof cam.picture)
+		return;
+	cam.taken = offset;
+	camera_send();
+}
+
+/* Is the dongle's answer to a piece overdue? Whatever became of that
+ * picture, the next one is newer. */
+static void camera_check(int64_t now)
+{
+	if (cam.pid && cam.have == sizeof cam.picture && now - cam.sent_ms >= FACE_STALL_MS)
+		camera_next();
+}
+
+/* ------------------------------------------------- talking to the dongle */
+
 /* Reads what the dongle sent, once, and records in *r what it says about
- * what is expected. A public key it reports is stored in pubkey_out. */
+ * what is expected. A public key it reports is stored in pubkey_out. What it
+ * says about pictures is acted on here: see the camera above. */
 static void dongle_read(const struct fg_dongle_expect *expect, uint8_t *pubkey_out,
 			struct dongle_reply *r)
 {
@@ -614,15 +782,37 @@ static void dongle_read(const struct fg_dongle_expect *expect, uint8_t *pubkey_o
 		return;
 	}
 	struct fg_str bytes = { buf, (size_t)n }, reason;
+	uint32_t number = 0;
 	for (;;) {
-		switch (fg_dongle_feed(&bytes, expect, pubkey_out, &reason)) {
+		switch (fg_dongle_feed(&bytes, expect, pubkey_out, &number, &reason)) {
 		case FG_DONGLE_NONE: return;
 		case FG_DONGLE_ARMED: r->armed = true; break;
+		case FG_DONGLE_ARMED_FACE:
+			r->armed = r->wants_face = true;
+			camera_start();
+			break;
 		case FG_DONGLE_APPROVED: r->approved = true; break;
 		case FG_DONGLE_REFUSED: r->refused = true; break;
 		case FG_DONGLE_DENIED: r->denied = true; break;
+		case FG_DONGLE_NO_FACE: r->no_face = true; break;
 		case FG_DONGLE_BAD_SIGNATURE: r->bad_signature = true; break;
 		case FG_DONGLE_PUBKEY: r->pubkey = true; break;
+		case FG_DONGLE_FACE_MORE: camera_more(number); break;
+		case FG_DONGLE_FACE_MATCH:
+			r->matches++;
+			/* fall through */
+		case FG_DONGLE_FACE_NOMATCH:
+			r->looks++;
+			camera_next();
+			break;
+		case FG_DONGLE_FACE_TAKEN:
+			if (cam.count_aloud && number > r->looks)
+				fprintf(stderr, "The dongle has %u picture(s) of the face.\n", number);
+			r->looks = number;
+			camera_next();
+			break;
+		case FG_DONGLE_FACE_ENROLLED: r->face_enrolled = true; break;
+		case FG_DONGLE_FACE_FORGOTTEN: r->face_forgotten = true; break;
 		case FG_DONGLE_ERROR:
 			/* Said once: the command is repeated until it is taken. */
 			if (!r->error)
@@ -637,19 +827,21 @@ static void dongle_read(const struct fg_dongle_expect *expect, uint8_t *pubkey_o
 
 static bool dongle_answered(const struct dongle_reply *r)
 {
-	return r->approved || r->refused || r->denied || r->bad_signature || r->pubkey;
+	return r->approved || r->refused || r->denied || r->no_face || r->bad_signature ||
+	       r->pubkey || r->face_enrolled || r->face_forgotten;
 }
 
 /* Sends cmd, again every DONGLE_RESEND_MS until the dongle confirms it, and
- * waits for an answer. Nothing else is served meanwhile: it is used before
- * the marks exist, or for the short check of a dongle just opened. False if
- * no answer came in time. */
+ * waits for an answer, sending the dongle pictures meanwhile if it asks for
+ * them. Nothing else is served meanwhile: it is used before the marks exist,
+ * or for the short check of a dongle just opened. False if no answer came
+ * in time. */
 static bool dongle_ask(const char *cmd, size_t len, const struct fg_dongle_expect *expect,
 		       uint8_t *pubkey_out, int64_t timeout_ms, struct dongle_reply *r)
 {
 	int64_t deadline = now_ms() + timeout_ms, resend_at = 0;
 	*r = (struct dongle_reply){ 0 };
-	while (!stop && dongle_fd >= 0) {
+	while (!stop && dongle_fd >= 0 && !dongle_answered(r)) {
 		int64_t now = now_ms();
 		if (now >= deadline)
 			break;
@@ -657,14 +849,19 @@ static bool dongle_ask(const char *cmd, size_t len, const struct fg_dongle_expec
 			dongle_send(cmd, len);
 			resend_at = now + DONGLE_RESEND_MS;
 		}
-		struct pollfd p = { .fd = dongle_fd, .events = POLLIN };
+		camera_check(now);
+		struct pollfd p[2] = { { .fd = dongle_fd, .events = POLLIN },
+				       { .fd = cam.picture_fd, .events = POLLIN } };
 		int64_t wait = deadline - now < DONGLE_RESEND_MS ? deadline - now : DONGLE_RESEND_MS;
-		if (poll(&p, 1, (int)wait) > 0)
+		if (poll(p, 2, (int)wait) <= 0)
+			continue;
+		if (p[1].revents)
+			camera_read();
+		if (p[0].revents)
 			dongle_read(expect, pubkey_out, r);
-		if (dongle_answered(r))
-			return true;
 	}
-	return false;
+	camera_stop();
+	return dongle_answered(r);
 }
 
 /* Is the dongle just opened the enrolled one? It is asked for its key of
@@ -740,6 +937,8 @@ static int enroll(const char *name)
 		fprintf(stderr, "fanguard: %s, nothing enrolled\n",
 			r.bad_signature ? "the dongle's signature does not match its key" :
 			r.refused ? "the button was let go too soon" :
+			r.no_face ? "the dongle has a face enrolled and did not see it (it needs "
+				    "--camera VIDEO, and that face in front of the camera)" :
 				    "the button was not held down");
 		return 1;
 	}
@@ -754,6 +953,52 @@ static int enroll(const char *name)
 	fprintf(stderr, "Enrolled the dongle's key for profile \"%s\", %.*s, in %s\n", name,
 		(int)n - 1, hex, path);
 	return 0;
+}
+
+/* --face-enroll and --face-forget: has the dongle make the face that the
+ * camera sees its enrolled one, or forget the one it has. It is the dongle
+ * that takes the button for either, and that keeps the face: this computer
+ * keeps nothing of it. */
+static int face_command(bool enroll)
+{
+	uint8_t challenge[FG_DIGEST_LEN];
+	char cmd[FG_DONGLE_CMD_MAX];
+	struct dongle_reply r;
+
+	if (!dongle_ready())
+		return 1;
+	if (getrandom(challenge, sizeof challenge, 0) != (ssize_t)sizeof challenge)
+		return 1;
+	struct fg_dongle_expect expect = { .digest = challenge };
+	size_t len = enroll ? fg_dongle_face_enroll_cmd(challenge, cmd, sizeof cmd) :
+			      fg_dongle_face_forget_cmd(challenge, cmd, sizeof cmd);
+	if (enroll)
+		fprintf(stderr, "Look at the camera until the dongle has its pictures of your face, "
+				"then hold its button down for 2 seconds (within %d seconds)...\n",
+			cfg.timeout_s);
+	else
+		fprintf(stderr, "Hold the dongle's button down for 2 seconds to have it forget "
+				"the enrolled face (within %d seconds)...\n", cfg.timeout_s);
+	cam.count_aloud = true;
+	bool answered = dongle_ask(cmd, len, &expect, NULL, (int64_t)cfg.timeout_s * 1000, &r);
+	if (r.face_enrolled) {
+		fprintf(stderr, "The dongle has enrolled the face. From now on it approves only "
+				"when it sees that face: run fanguard with --camera.\n");
+		return 0;
+	}
+	if (r.face_forgotten) {
+		fprintf(stderr, "The dongle has no face enrolled: its button alone approves.\n");
+		return 0;
+	}
+	if (!answered)
+		dongle_send(FG_DONGLE_CANCEL, sizeof FG_DONGLE_CANCEL - 1);
+	fprintf(stderr, "fanguard: %s, nothing changed\n",
+		r.refused ? "the button was let go too soon" :
+		r.no_face ? "the dongle did not get its pictures of a face in time (is the "
+			    "camera the right one, and is there light on the face?)" :
+		r.error && !r.armed ? "the dongle did not take the command" :
+				      "the button was not held down");
+	return 1;
 }
 
 int64_t fg_read_trusted_file(const char *what, const char *path, char *buf, size_t cap)
@@ -912,18 +1157,22 @@ static bool decide(const struct profile *p, struct fg_str path, const char *req,
 			resend_at = now + DONGLE_RESEND_MS;
 		}
 
-		struct pollfd fds[2 * FG_MAX_PROFILES + 2];
+		camera_check(now);
+		struct pollfd fds[2 * FG_MAX_PROFILES + 3];
 		size_t n = poll_profiles(fds);
 		fds[n] = (struct pollfd){ .fd = exited ? -1 : pidfd, .events = POLLIN };
 		fds[n + 1] = (struct pollfd){ .fd = dongle_fd, .events = POLLIN };
+		fds[n + 2] = (struct pollfd){ .fd = cam.picture_fd, .events = POLLIN };
 		int64_t wait = left;
 		if (!exited && pidfd < 0 && wait > 100)
 			wait = 100;
 		if (!dongle.armed && wait > DONGLE_RESEND_MS)
 			wait = DONGLE_RESEND_MS;
+		if (cam.pid && wait > FACE_STALL_MS)
+			wait = FACE_STALL_MS;
 		if (scan_pending())
 			wait = 0;
-		if (poll(fds, n + 2, (int)wait) < 0) {
+		if (poll(fds, n + 3, (int)wait) < 0) {
 			if (errno == EINTR)
 				continue;
 			logmsg("poll: %s", strerror(errno));
@@ -938,24 +1187,34 @@ static bool decide(const struct profile *p, struct fg_str path, const char *req,
 			if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
 				why = "approver denied";
 		}
+		if (fds[n + 2].revents)
+			camera_read();
 		/* After the approver, so that its denial stands even if a
 		 * signature arrived at the same moment. */
 		if (!why && fds[n + 1].revents) {
 			dongle_read(&expect, NULL, &dongle);
 			if (dongle.approved) {
 				allow = true;
-				why = "button held down";
+				why = dongle.wants_face ? "button held down, face seen" :
+							  "button held down";
 			} else if (dongle.refused) {
 				why = "denied with the button";
 			} else if (dongle.bad_signature) {
 				why = "the dongle's signature does not verify: not the enrolled key, "
 				      "or a firmware older than this fanguard";
+			} else if (dongle.no_face) {
+				why = !cfg.camera ? "button held down, but the dongle has a face "
+						    "enrolled and no --camera is set" :
+				      dongle.looks ? "button held down, but the camera did not see "
+						     "the enrolled face" :
+						     "button held down, but the camera saw no face";
 			} else if (dongle.denied) {
 				why = "the dongle gave up";
 			}
 		}
 	}
 
+	camera_stop();
 	if (!allow)
 		dongle_send(FG_DONGLE_CANCEL, sizeof FG_DONGLE_CANCEL - 1);
 	if (!exited) {
@@ -1523,14 +1782,15 @@ static void check_self(void)
 	}
 }
 
-static void check_approver(void)
+/* A program that this daemon runs: whoever can change it acts in its name. */
+static void check_program(const char *what, const char *path)
 {
 	struct stat st;
-	if (stat(cfg.approver, &st) < 0 || !S_ISREG(st.st_mode) || !(st.st_mode & S_IXUSR)) {
-		fprintf(stderr, "fanguard: approver %s is not an executable file\n", cfg.approver);
+	if (stat(path, &st) < 0 || !S_ISREG(st.st_mode) || !(st.st_mode & S_IXUSR)) {
+		fprintf(stderr, "fanguard: %s %s is not an executable file\n", what, path);
 		exit(1);
 	}
-	require_root_only("approver", cfg.approver, false);
+	require_root_only(what, path, false);
 }
 
 /* ------------------------------------------------------------- setup */
@@ -1587,6 +1847,8 @@ int fg_run(const struct fg_config *conf)
 	cfg.recursive = conf->recursive;
 	cfg.dongle = conf->dongle;
 	cfg.key_dir = conf->key_dir;
+	cfg.camera = conf->camera;
+	cfg.face_helper = conf->face_helper;
 	if (geteuid() != 0) {
 		fprintf(stderr, "fanguard: must run as root "
 				"(fanotify permission events need CAP_SYS_ADMIN)\n");
@@ -1597,8 +1859,13 @@ int fg_run(const struct fg_config *conf)
 	 * exist: this daemon must never open a watched file itself, because it
 	 * would then be blocked waiting for its own answer. */
 	check_self();
-	if (!conf->enroll)
-		check_approver();
+	bool dongle_only = conf->enroll || conf->face_enroll || conf->face_forget;
+	if (!dongle_only)
+		check_program("approver", cfg.approver);
+	/* The camera's device is the system's, readable by whoever sits at the
+	 * computer: it is not checked as the dongle's is. */
+	if (cfg.camera)
+		check_program("camera helper", cfg.face_helper);
 	/* The device may be unplugged now; dongle_ready() checks the device
 	 * itself each time it opens it. */
 	require_root_only("dongle", cfg.dongle, true);
@@ -1620,6 +1887,8 @@ int fg_run(const struct fg_config *conf)
 
 	if (conf->enroll)
 		return enroll(conf->enroll);
+	if (conf->face_enroll || conf->face_forget)
+		return face_command(conf->face_enroll);
 
 	n_profiles = conf->n_profiles < FG_MAX_PROFILES ? conf->n_profiles : FG_MAX_PROFILES;
 	for (size_t i = 0; i < n_profiles; i++) {

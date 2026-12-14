@@ -2,10 +2,15 @@
 //!
 //! - After power-on: "fanguard ready", for `READY_MS`.
 //! - While a request waits for the button: the profile whose key would sign,
-//!   the path of the file, what the button does, and a bar that fills while
-//!   the button is held down. The profile is the dongle's own word on which
-//!   key is asked for; the path is what the daemon said the request is
-//!   about. A path too long for the screen runs through it like a ticker.
+//!   the path of the file, what to do next, and a bar that fills while the
+//!   button is held down. The profile is the dongle's own word on which key
+//!   is asked for; the path is what the daemon said the request is about. A
+//!   path too long for the screen runs through it like a ticker. What to do
+//!   next is to look at the camera, on a dongle with a face enrolled, until
+//!   a picture has shown that face; then, or without one, what the button
+//!   does.
+//! - While a face is being enrolled: how many pictures are taken, and
+//!   likewise what to do next.
 //! - Once the request is answered: how, for `RESULT_MS`.
 //! - Otherwise the panel is off, so that it does not wear.
 //!
@@ -16,7 +21,7 @@
 use crate::display::{I2cWrite, SCREEN_HEIGHT, SCREEN_WIDTH};
 use crate::frame::{text_width, ticker_round, Frame};
 use crate::ssd1306::Display;
-use crate::{Dongle, Outcome, Status, APPROVE_PRESS_MS, PROFILES};
+use crate::{Dongle, Face, Outcome, Status, What, APPROVE_PRESS_MS, ENROL_PICTURES, PROFILES};
 
 pub const READY_MS: u64 = 5_000;
 pub const RESULT_MS: u64 = 2_500;
@@ -48,10 +53,10 @@ pub enum View {
     /// The panel is off.
     Off,
     Ready,
-    /// A request for the key of the profile with this index, with `bar` of
+    /// A request, and where it stands with the camera; with `bar` of
     /// `BAR_STEPS` steps of the bar filled and its path, if it runs as a
     /// ticker, `shift` pixels along.
-    Request { profile: usize, bar: u64, shift: usize },
+    Request { what: What, face: Face, bar: u64, shift: usize },
     Result(Outcome),
 }
 
@@ -82,15 +87,44 @@ pub fn render(view: View, path: &str) -> Frame {
             f.text_centred(14, 2, "fanguard");
             f.text_centred(40, 1, "ready");
         }
-        View::Request { profile, bar, shift } => {
-            f.text_centred(0, 1, "Sign with key");
-            f.text_centred(10, 2, profile_name(profile));
-            if runs(path) {
-                f.ticker(PATH_Y, 1, path, shift);
-            } else {
-                f.text_centred(PATH_Y, 1, path);
-            }
-            f.text_centred(44, 1, "Hold: allow Tap: deny");
+        View::Request { what, face, bar, shift } => {
+            let look = "Look at the camera";
+            let next = match (what, face) {
+                (What::Sign(profile), _) => {
+                    f.text_centred(0, 1, "Sign with key");
+                    f.text_centred(10, 2, profile_name(profile));
+                    if runs(path) {
+                        f.ticker(PATH_Y, 1, path, shift);
+                    } else {
+                        f.text_centred(PATH_Y, 1, path);
+                    }
+                    match face {
+                        Face::Wanted => look,
+                        Face::Seen => "Face OK. Hold: allow",
+                        _ => "Hold: allow Tap: deny",
+                    }
+                }
+                (What::EnrolFace, face) => {
+                    let taken = match face {
+                        Face::Taken(taken) => taken.min(ENROL_PICTURES),
+                        _ => 0,
+                    };
+                    f.text_centred(0, 1, "Enrol the face");
+                    f.text_centred(10, 2, &format!("{taken} of {ENROL_PICTURES}"));
+                    f.text_centred(PATH_Y, 1, "pictures taken");
+                    if face.ready() {
+                        "Hold: enrol Tap: no"
+                    } else {
+                        look
+                    }
+                }
+                (What::ForgetFace, _) => {
+                    f.text_centred(0, 1, "Forget");
+                    f.text_centred(10, 2, "the face");
+                    "Hold: forget Tap: no"
+                }
+            };
+            f.text_centred(44, 1, next);
             f.outline(0, 54, SCREEN_WIDTH, 10);
             f.fill(2, 56, BAR_STEP * bar.min(BAR_STEPS) as usize, 6);
         }
@@ -100,6 +134,9 @@ pub fn render(view: View, path: &str) -> Frame {
                 Outcome::Refused => ("DENIED", "short press"),
                 Outcome::TimedOut => ("DENIED", "no press in time"),
                 Outcome::Cancelled => ("DENIED", "cancelled by host"),
+                Outcome::NoFace => ("DENIED", "face not recognised"),
+                Outcome::FaceEnrolled => ("ENROLLED", "the face"),
+                Outcome::FaceForgotten => ("FORGOTTEN", "the face"),
             };
             f.text_centred(14, 2, title);
             f.text_centred(40, 1, detail);
@@ -141,10 +178,10 @@ impl<I: I2cWrite> Screen<I> {
             self.note = Some((View::Result(outcome), now_ms + RESULT_MS));
         }
         let (view, request, path) = match dongle.status(now_ms) {
-            Status::Waiting { request, profile, path, waited_ms, held_ms } => {
+            Status::Waiting { request, what, face, path, waited_ms, held_ms } => {
                 self.note = None;
                 let bar = held_ms.map_or(0, |held| held * BAR_STEPS / APPROVE_PRESS_MS);
-                (View::Request { profile, bar, shift: path_shift(path, waited_ms) }, request, path)
+                (View::Request { what, face, bar, shift: path_shift(path, waited_ms) }, request, path)
             }
             Status::Idle => {
                 self.note = self.note.filter(|&(_, until)| now_ms < until);
@@ -177,6 +214,9 @@ impl<I: I2cWrite> Screen<I> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::face::testing::{OWNER, OWNER_AGAIN, STRANGER};
+    use crate::face::{embed, Enrolment, Picture};
+    use crate::{FACE_CHUNK, FACE_FRESH_MS, FACE_WAIT_MS};
     use crate::display::SCREEN_HEIGHT;
     use crate::sim::ssd1306::{Nack, Ssd1306};
 
@@ -213,7 +253,30 @@ mod tests {
 
     fn setup(plugged: bool) -> (Dongle, Screen<Bus>) {
         let bus = Bus { panel: Ssd1306::new(SCREEN_HEIGHT), plugged: plugged.into() };
-        (Dongle::new([[7; 32], [8; 32]]), Screen::new(bus, 0))
+        (Dongle::new([[7; 32], [8; 32]], None), Screen::new(bus, 0))
+    }
+
+    /// A dongle on which the face of `OWNER` is enrolled, and its screen.
+    fn setup_with_a_face() -> (Dongle, Screen<Bus>) {
+        let (_, s) = setup(true);
+        let mut enrolment = Enrolment::new();
+        enrolment.add(&embed(OWNER));
+        (Dongle::new([[7; 32], [8; 32]], Some(enrolment.template())), s)
+    }
+
+    /// Sends a picture and looks at it, as the firmware does. Returns what
+    /// the dongle says once it has.
+    fn show(d: &mut Dongle, s: &mut Screen<Bus>, picture: &Picture, t: u64) -> String {
+        for (i, bytes) in picture.chunks(FACE_CHUNK).enumerate() {
+            let mut line = format!("FG2 FACE {} ", i * FACE_CHUNK);
+            crate::push_hex(&mut line, bytes);
+            line.push('\n');
+            d.receive(line.as_bytes(), t);
+        }
+        let job = d.take_face_job().expect("a picture to look at");
+        let reply = d.face_done(job.request, &embed(&job.picture), t);
+        s.update(d, t);
+        reply
     }
 
     /// A request for the work key that has seen the button up, 100 ms in.
@@ -240,11 +303,25 @@ mod tests {
             return None;
         }
         let mut views = vec![View::Ready];
-        for outcome in [Outcome::Signed(0), Outcome::Signed(1), Outcome::Refused, Outcome::TimedOut, Outcome::Cancelled] {
+        for outcome in [
+            Outcome::Signed(0),
+            Outcome::Signed(1),
+            Outcome::Refused,
+            Outcome::TimedOut,
+            Outcome::Cancelled,
+            Outcome::NoFace,
+            Outcome::FaceEnrolled,
+            Outcome::FaceForgotten,
+        ] {
             views.push(View::Result(outcome));
         }
+        let mut requests = vec![(What::ForgetFace, Face::NotAsked)];
         for profile in 0..PROFILES.len() {
-            views.extend((0..=BAR_STEPS).map(|bar| View::Request { profile, bar, shift: 0 }));
+            requests.extend([Face::NotAsked, Face::Wanted, Face::Seen].map(|face| (What::Sign(profile), face)));
+        }
+        requests.extend((0..=ENROL_PICTURES).map(|taken| (What::EnrolFace, Face::Taken(taken))));
+        for (what, face) in requests {
+            views.extend((0..=BAR_STEPS).map(|bar| View::Request { what, face, bar, shift: 0 }));
         }
         Some(views.into_iter().find(|&view| shows(s, view, "")).expect("the panel shows none of the views"))
     }
@@ -263,7 +340,7 @@ mod tests {
 
     #[test]
     fn an_unknown_profile_does_not_panic_when_rendered() {
-        let _ = render(View::Request { profile: PROFILES.len(), bar: 0, shift: 0 }, "");
+        let _ = render(View::Request { what: What::Sign(PROFILES.len()), face: Face::NotAsked, bar: 0, shift: 0 }, "");
         let _ = render(View::Result(Outcome::Signed(PROFILES.len())), "");
     }
 
@@ -286,11 +363,11 @@ mod tests {
         let mut t = READY_MS + 1000;
         d.receive(SIGN, t);
         assert_eq!(s.update(&mut d, t), None);
-        assert_eq!(on_panel(&s), Some(View::Request { profile: 1, bar: 0, shift: 0 }));
+        assert_eq!(on_panel(&s), Some(View::Request { what: What::Sign(1), face: Face::NotAsked, bar: 0, shift: 0 }));
 
         sample(&mut d, &mut s, &mut t, false, 100);
         sample(&mut d, &mut s, &mut t, true, 1000);
-        let Some(View::Request { profile: 1, bar, shift: 0 }) = on_panel(&s) else { panic!("{:?}", on_panel(&s)) };
+        let Some(View::Request { what: What::Sign(1), face: Face::NotAsked, bar, shift: 0 }) = on_panel(&s) else { panic!("{:?}", on_panel(&s)) };
         assert!((BAR_STEPS / 2 - 1..=BAR_STEPS / 2).contains(&bar), "bar at {bar} of {BAR_STEPS} after half the time");
 
         let reply = sample(&mut d, &mut s, &mut t, true, 1100);
@@ -310,7 +387,7 @@ mod tests {
         let mut t = 0;
         d.receive(&sign(SHORT_PATH), t);
         s.update(&mut d, t);
-        let view = View::Request { profile: 1, bar: 0, shift: 0 };
+        let view = View::Request { what: What::Sign(1), face: Face::NotAsked, bar: 0, shift: 0 };
         assert!(shows(&s, view, SHORT_PATH));
         assert!(!shows(&s, view, ""), "the path is not on the panel");
 
@@ -320,7 +397,7 @@ mod tests {
 
     #[test]
     fn a_path_too_long_for_the_screen_runs_through_it_round_after_round() {
-        let at = |shift| View::Request { profile: 1, bar: 0, shift };
+        let at = |shift| View::Request { what: What::Sign(1), face: Face::NotAsked, bar: 0, shift };
         let (mut d, mut s) = setup(true);
         let mut t = 0;
         d.receive(&sign(LONG_PATH), t);
@@ -347,7 +424,7 @@ mod tests {
         let (mut d, mut s) = setup(true);
         d.receive(&sign("/a"), 0);
         s.update(&mut d, 0);
-        let view = View::Request { profile: 1, bar: 0, shift: 0 };
+        let view = View::Request { what: What::Sign(1), face: Face::NotAsked, bar: 0, shift: 0 };
         assert!(shows(&s, view, "/a"));
 
         // The next request arrives right behind the end of this one, and
@@ -384,7 +461,7 @@ mod tests {
         s.update(&mut d, t);
         d.receive(b"FG2 SIGN personal ff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f\n", t);
         s.update(&mut d, t);
-        assert_eq!(on_panel(&s), Some(View::Request { profile: 0, bar: 0, shift: 0 }));
+        assert_eq!(on_panel(&s), Some(View::Request { what: What::Sign(0), face: Face::NotAsked, bar: 0, shift: 0 }));
     }
 
     #[test]
@@ -404,7 +481,7 @@ mod tests {
         d.receive(SIGN, t);
         s.update(&mut d, t);
         assert!(s.works());
-        assert_eq!(on_panel(&s), Some(View::Request { profile: 1, bar: 0, shift: 0 }));
+        assert_eq!(on_panel(&s), Some(View::Request { what: What::Sign(1), face: Face::NotAsked, bar: 0, shift: 0 }));
     }
 
     #[test]
@@ -450,5 +527,69 @@ mod tests {
         s.bus().plugged.set(true);
         assert_eq!(s.update(&mut d, READY_MS + RETRY_MS), None);
         assert_eq!(on_panel(&s), None);
+    }
+
+    #[test]
+    fn with_a_face_enrolled_the_screen_says_to_look_at_the_camera_until_it_is_seen() {
+        let sign = |face, bar| Some(View::Request { what: What::Sign(1), face, bar, shift: 0 });
+        let (mut d, mut s) = setup_with_a_face();
+        let mut t = 0;
+        d.receive(SIGN, t);
+        s.update(&mut d, t);
+        assert_eq!(on_panel(&s), sign(Face::Wanted, 0));
+        assert_eq!(show(&mut d, &mut s, STRANGER, t), "FG2 FACE nomatch\n");
+        assert_eq!(on_panel(&s), sign(Face::Wanted, 0));
+        assert_eq!(show(&mut d, &mut s, OWNER_AGAIN, t), "FG2 FACE match\n");
+        assert_eq!(on_panel(&s), sign(Face::Seen, 0));
+
+        // a picture counts for a while only
+        sample(&mut d, &mut s, &mut t, false, FACE_FRESH_MS + 20);
+        assert_eq!(on_panel(&s), sign(Face::Wanted, 0));
+        show(&mut d, &mut s, OWNER, t);
+        assert_eq!(on_panel(&s), sign(Face::Seen, 0));
+
+        let reply = sample(&mut d, &mut s, &mut t, true, 2100);
+        assert!(reply.starts_with("FG2 SIG "));
+        assert_eq!(on_panel(&s), Some(View::Result(Outcome::Signed(1))));
+    }
+
+    #[test]
+    fn a_press_that_no_face_follows_is_denied_and_the_screen_says_so() {
+        let (mut d, mut s) = setup_with_a_face();
+        let mut t = 0;
+        d.receive(SIGN, t);
+        sample(&mut d, &mut s, &mut t, false, 100);
+        assert_eq!(sample(&mut d, &mut s, &mut t, true, 2100), "");
+        // the button is let go, and the bar stays full: the press has said its part
+        assert_eq!(sample(&mut d, &mut s, &mut t, false, 1000), "");
+        let waiting = View::Request { what: What::Sign(1), face: Face::Wanted, bar: BAR_STEPS, shift: 0 };
+        assert_eq!(on_panel(&s), Some(waiting));
+
+        assert_eq!(sample(&mut d, &mut s, &mut t, false, FACE_WAIT_MS), format!("FG2 DENY {DIGEST} face\n"));
+        assert_eq!(on_panel(&s), Some(View::Result(Outcome::NoFace)));
+    }
+
+    #[test]
+    fn enrolling_a_face_counts_its_pictures_and_forgetting_it_asks_for_the_button() {
+        let enrol = |taken| Some(View::Request { what: What::EnrolFace, face: Face::Taken(taken), bar: 0, shift: 0 });
+        let (mut d, mut s) = setup(true);
+        let mut t = 0;
+        d.receive(format!("FG2 FACE-ENROLL {DIGEST}\n").as_bytes(), t);
+        s.update(&mut d, t);
+        assert_eq!(on_panel(&s), enrol(0));
+        for taken in 1..=ENROL_PICTURES {
+            show(&mut d, &mut s, OWNER, t);
+            assert_eq!(on_panel(&s), enrol(taken));
+        }
+        sample(&mut d, &mut s, &mut t, false, 100);
+        assert_eq!(sample(&mut d, &mut s, &mut t, true, 2100), format!("FG2 FACE-ENROLLED {DIGEST}\n"));
+        assert_eq!(on_panel(&s), Some(View::Result(Outcome::FaceEnrolled)));
+
+        d.receive(format!("FG2 FACE-FORGET {DIGEST}\n").as_bytes(), t);
+        s.update(&mut d, t);
+        assert_eq!(on_panel(&s), Some(View::Request { what: What::ForgetFace, face: Face::NotAsked, bar: 0, shift: 0 }));
+        sample(&mut d, &mut s, &mut t, false, 100);
+        assert_eq!(sample(&mut d, &mut s, &mut t, true, 2100), format!("FG2 FACE-FORGOTTEN {DIGEST}\n"));
+        assert_eq!(on_panel(&s), Some(View::Result(Outcome::FaceForgotten)));
     }
 }

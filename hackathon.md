@@ -54,6 +54,11 @@ computer. That read is where Fanguard stands.
   no screen to say what.
 - **One press, one access.** Holding the button for 2 seconds signs one
   request; a tap denies it. Malware cannot press a button.
+- **The chip can look at who is pressing.** With a face enrolled on it, the
+  dongle signs only if a picture from the computer's webcam shows that face
+  as well: a small neural network on the chip compares the two. This is a
+  first step, and we know what it does not do yet: see
+  [The face check, and its limits](#the-face-check-and-its-limits).
 
 | What it stops | What it does not |
 | :--- | :--- |
@@ -89,9 +94,14 @@ Software:
   and refuses to start if anything it trusts could be changed by another
   user.
 - **Rust on Xous** (`dongle/`): the dongle app. `fanguard-dongle-core` holds
-  the protocol, the button logic, the signature and the screen, with no
-  hardware in it; `fanguard-dongle` connects it to USB serial, a GPIO, I2C,
-  the key store and the TRNG.
+  the protocol, the button logic, the signature, the face check and the
+  screen, with no hardware in it; `fanguard-dongle` connects it to USB
+  serial, a GPIO, I2C, the key store and the TRNG.
+- **A neural network in integers** (`dongle/fanguard-dongle-core/src/face.rs`):
+  19 layers that turn a picture of a face into 128 numbers, on a chip without
+  floating point. We trained it for this (`dongle/face-model`).
+- **Camera helper** (`src/facecam.c`): takes the webcam's pictures, finds the
+  face in them and cuts it out for the dongle.
 - **Installer**: sets fanguard up as a systemd service and finds the key
   files to protect.
 
@@ -99,9 +109,52 @@ Hardware:
 
 - **Dabao board**: runs the dongle app and holds the keys, one Ed25519 key
   per profile (`personal`, `work`), made on the chip from its TRNG at first
-  boot. The computer only ever holds the public halves.
+  boot. The computer only ever holds the public halves. It holds the
+  enrolled face too, and compares faces itself.
 - **A button** (PB1 to GND): the only way to allow.
 - **A screen** (SSD1306 OLED on I2C): shows the file and the key.
+
+## The face check, and its limits
+
+The feedback on our first version was to do more with the chip than sign.
+So the dongle now looks at who is pressing its button. A face is enrolled on
+it, with the button; from then on it signs only if the button has been held
+down **and** a picture that the computer's webcam took while the request
+waited shows that face.
+
+- The computer finds the face in the webcam's picture and sends it to the
+  dongle: 64 x 64 pixels of grey.
+- The chip runs a neural network on it: 19 layers, 195,000 weights, 7.1
+  million multiplications a picture, in 8-bit and 32-bit integers alone, as
+  the chip has no floating point. Out come 128 numbers, which it compares
+  with those of the enrolled face. That face never leaves the chip, and the
+  computer is told only whether a picture matched.
+- The model is ours, trained for this chip in an hour on a desktop computer,
+  on 184,000 faces. On the standard test pairs (LFW) it tells 93.6 % of them
+  rightly. At the threshold built in, three pairs in four of one person
+  pass, and one pair in 200 of two different people.
+
+We are aware of what this does not do:
+
+- **The webcam is the computer's, so the dongle sees what the computer shows
+  it.** A program that is root on the computer can send it a picture taken
+  earlier. Against malware the check adds nothing: malware already could not
+  press the button. What it adds is that someone else at the desk, with the
+  dongle plugged in, cannot approve a request.
+- **A photo of the owner passes.** Nothing checks that the face in front of
+  the webcam is alive.
+- **The model is small.** A stranger passes now and then, and the owner is
+  sometimes not recognised at the first picture.
+- **It has not run on the board yet.** It runs against our simulator of the
+  dongle, which is the firmware's own code, and the firmware with it builds
+  for the board. How long the chip takes for a picture is not measured.
+
+What we want is a camera on the dongle itself. Its pictures would never pass
+through the computer: the chip would see for itself who is pressing its
+button, and the check would hold against the computer too. The Baochip has
+a camera port, but the Dabao board does not bring its pins out, so this
+takes a camera on SPI, or a board of our own. That is for after the
+hackathon.
 
 ## Why fanotify
 
@@ -127,16 +180,22 @@ the demo runs on any Linux laptop with nothing to recompile.
   pinned and the compile runs with the network off.
 - A driver for the SSD1306 OLED over I2C, and a software model of that
   controller, so the screen code runs and is tested without a board.
-- A dongle simulator that runs the firmware's own protocol, button, signing
-  and screen code on Linux and Windows.
+- A dongle simulator that runs the firmware's own protocol, button, signing,
+  face-check and screen code on Linux and Windows.
+- The face check: the model, as the 211 kB of integers that are built into
+  the firmware; the code that runs it on the chip; and what trained and
+  measured it, in a container.
+- The camera helper, with a face finder that needs no library
+  ([pico](https://github.com/nenadmarkus/pico), MIT).
 - A fix for an I2C wait in xous-core that hung the board for good when the
   display's bus was disturbed (`dongle/xous-core.patch`).
 - A test attack, `demo/npm-credential-hook`: an npm `prepare` hook that
   collects credential files the way the fake-interview campaigns do. With
   fanguard watching, each read stops at the dongle and the hook gets
   `EPERM`.
-- Tests: unit tests on both sides and two end-to-end suites that run the
-  real daemon against the simulator.
+- Tests: unit tests on both sides and four end-to-end suites, three that run
+  the real daemon against the simulator and one that runs the camera helper
+  against the kernel's test camera.
 
 ## How it meets the brief
 
@@ -145,7 +204,7 @@ the demo runs on any Linux laptop with nothing to recompile.
 | Works | Runs on the board: `npm install` in the demo raises one request per credential file; the button allows or denies each. |
 | New | A signer with a clear-signing screen that guards files rather than transactions, on a chip whose design can be inspected. |
 | Open | MIT; firmware, daemon, simulator and tests published; the firmware builds from pinned inputs with one command. |
-| Uses the silicon | Xous and the MMU, TRNG, key store, USB, I2C. |
+| Uses the silicon | Xous and the MMU, TRNG, key store, USB, I2C; the 350 MHz core, for a neural network. |
 
 It follows two of the suggested directions. **An app that needs the MMU:**
 the dongle is a Xous process of its own that reaches the key store, the
@@ -206,6 +265,8 @@ simulator and nobody pressing the button.
   against root.
 - Every open takes a press, and one `ssh` or `git push` can open several
   files.
+- The face check trusts the computer's webcam, has no way to tell a face
+  from a photo of it, and has not run on the board yet (above).
 - On older kernels (Linux 6.1 tested), an overlay in a user namespace gets
   around it unless user namespaces are turned off (above).
 - A flood of opens locks the owner out until it is over, and a user who
@@ -214,6 +275,8 @@ simulator and nobody pressing the button.
 
 ## What comes next
 
+- A camera on the dongle, so that the face check no longer goes through the
+  computer.
 - Enforcement in the kernel: TOMOYO in place of fanotify.
 - Options to use encrypted files.
 - macOS, through Apple's Endpoint Security framework; then other systems.
