@@ -349,6 +349,44 @@ there is nothing to switch.
   no way to say which. Profiles tell you what is being asked; they do not
   limit what the button can allow.
 
+### What an approval costs on the board
+
+Measured on a Dabao, with the firmware built as above (xous-core as pinned,
+SHA-256 in software) but for its `bench` feature
+(`dongle/fanguard-dongle/src/bench.rs`): no screen, the keys of the
+known-answer test, and a button taken to be held down from the moment a
+request arrives, so that every request is approved. 60 approvals in a row
+differed by 1 ms at most, but for the second line (2.235 to 2.246 s):
+
+| | |
+|---|---|
+| Making the SLH-DSA signature | 2.23 s |
+| From the request to the answer being ready | 2.24 s |
+| Sending the answer, 56,096 bytes | 0.11 s |
+| Stack of the signing thread, at most | 73,204 bytes, of 256 KiB |
+| Heap, at most, on top of what the idle dongle has allocated | 139,893 bytes (142,137 for the first approval after a start) |
+| Deriving the keys of both profiles, when the dongle starts | 0.23 s |
+
+A press cannot approve sooner than 2.03 s after the request (30 ms for the
+dongle to see the button up, then 2 s held down), so the signature is what
+the answer waits for, for another 0.2 s. Through the daemon (in a VM, the
+board's serial port passed on to it), opening a watched file took 2.38 s, and
+so did enrolling a key. The heap figure counts a block that is resized as
+the old and the new one together, so it is an upper bound.
+
+To measure again:
+
+```sh
+dongle/build.sh bench              # writes dongle/out-bench/
+dongle/flash.sh dongle/out-bench
+dongle/bench.sh                    # 5 approvals; needs the serial port
+```
+
+`bench.sh` also checks that each answer is the known one, byte for byte. The
+benchmark approves everything, with keys that anyone can read here: flash
+`dongle/out` again afterwards. The dongle's own keys are still there, the
+benchmark does not touch them.
+
 ## Self-protection
 
 Whoever can change the files fanguard trusts gets past it: an approver of

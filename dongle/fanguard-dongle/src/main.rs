@@ -10,6 +10,14 @@
 //! The protocol, the button logic, the signature and the screen's driver are
 //! in fanguard-dongle-core; this file connects them to USB serial, the pin,
 //! the I2C bus, the key slots and the random number generator.
+//!
+//! With the `bench` feature, bench.rs runs instead: it measures what an
+//! approval costs on the board, and uses little of what is here.
+
+#![cfg_attr(feature = "bench", allow(dead_code, unused_imports))]
+
+#[cfg(feature = "bench")]
+mod bench;
 
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -113,6 +121,10 @@ impl I2cWrite for I2cBus {
     }
 }
 
+#[cfg(feature = "bench")]
+fn main() -> ! { bench::main() }
+
+#[cfg(not(feature = "bench"))]
 fn main() -> ! {
     log_server::init_wait().unwrap();
     log::set_max_level(log::LevelFilter::Info);

@@ -63,6 +63,9 @@ RUN touch apps-dabao/fanguard-dongle-core/src/lib.rs \
 # ---- build: no network ----
 FROM sources AS build
 ENV CARGO_NET_OFFLINE=true
+# FEATURE=bench builds the benchmark in place of the dongle's firmware
+# (./build.sh bench).
+ARG FEATURE=
 COPY --chown=builder fanguard-dongle-core apps-dabao/fanguard-dongle-core
 COPY --chown=builder fanguard-dongle apps-dabao/fanguard-dongle
 # target/ is kept between builds to save time. LAST_LANG in it would tell the
@@ -72,7 +75,7 @@ RUN --network=none --mount=type=cache,target=/home/builder/xous-core/target,uid=
     rm -f target/LAST_LANG \
     && cargo test --locked --release -p fanguard-dongle-core --features sim \
     && cargo build --locked --release -p fanguard-dongle-core --features sim --bin fanguard-dongle-sim \
-    && cargo --locked xtask dabao fanguard-dongle --no-verify \
+    && cargo --locked xtask dabao fanguard-dongle --no-verify ${FEATURE:+--app-feature "$FEATURE"} \
     && mkdir /home/builder/out \
     && cp target/release/fanguard-dongle-sim /home/builder/out/ \
     && find target/riscv32imac-unknown-xous-elf/release target/riscv32imac-unknown-none-elf/release \

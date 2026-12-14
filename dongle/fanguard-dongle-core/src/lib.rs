@@ -461,8 +461,8 @@ fn pq_sign(key: &SigningKey<Sha2_128f>, msg: &[u8]) -> Vec<u8> {
 
 /// The stack of the thread that makes SLH-DSA signatures (`Signer`), for
 /// the firmware and for the simulator alike. Built for x86-64, making one
-/// overflows a stack of 64 KiB and fits in one of 96 KiB; what it takes on
-/// the board has not been measured.
+/// overflows a stack of 64 KiB and fits in one of 96 KiB; on the board it
+/// takes 73,204 bytes (measured by the firmware's `bench` feature).
 pub const SIGNER_STACK: usize = 256 * 1024;
 
 /// A thread that makes the SLH-DSA signatures, so that the loop which

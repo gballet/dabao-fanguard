@@ -24,3 +24,5 @@ keystore = { path = "../../services/keystore", features = ["board-dabao"] }
 bao1x = ["utralib/bao1x", "usb-bao1x/bao1x"]
 board-dabao = ["bao1x-hal/board-dabao", "bao1x-hal-service/board-dabao", "usb-bao1x/board-dabao"]
 default = []
+# The benchmark in place of the firmware: see src/bench.rs and ../build.sh.
+bench = []
