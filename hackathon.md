@@ -237,8 +237,14 @@ simulator and nobody pressing the button.
   around it unless user namespaces are turned off (above).
 - A flood of opens locks the owner out until it is over, and a user who
   fills memory can hang the machine.
-- Linux only so far: the macOS version, on Apple's Endpoint Security
-  framework, is written but has not run on a Mac yet.
+- macOS is less tested: the Endpoint Security version has run in a macOS VM
+  only, not on a machine in use.
+- On macOS, files are watched by path, and two files can swap names with no
+  event. A user who knows about fanguard can swap a watched file with one of
+  their own (`renamex_np()` with `RENAME_SWAP`) and read it under the other
+  name without a press: Endpoint Security reports no event for the swap,
+  so fanguard cannot follow it. This still stops malware that does not know
+  fanguard is there, which reads the file at its usual path and has to ask.
 
 ## What comes next
 
@@ -247,6 +253,13 @@ simulator and nobody pressing the button.
 - macOS: try the Endpoint Security version on a Mac, and get it Apple's
   entitlement, so that it runs without turning System Integrity Protection
   off; then other systems.
+- macOS: close the name swap by telling watched files by device and inode
+  instead of by path. We tried this, and it stopped the swap. But macOS can
+  select events only by path, so fanguard then has to see every open on the
+  machine: opening 4,000 system files went from 0.44 s to 3.08 s, and a
+  stalled fanguard would stall every open. To make this fast enough, the
+  kernel has to skip the opens that cannot reach a watched file: folders on
+  read-only system volumes muted, and answers for unwatched files cached.
 - A recovery system for when the dongle is lost or broken.
 - Fewer presses: one approval for the opens that belong together.
 - Profiles defined by the user; today two are built into the firmware.

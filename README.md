@@ -480,7 +480,10 @@ sudo /Library/Fanguard/dabao-fanguard --dongle /dev/cu.usbmodem101 --user "$USER
   followed is refused. But a second name that a file had before fanguard
   started (a hard link made earlier) is not watched: fanguard warns about a
   listed file that has several names, and does not look inside listed
-  folders for such files.
+  folders for such files. Nor is a swap of two names followed
+  (`renamex_np()` with `RENAME_SWAP`): Endpoint Security reports no event for
+  it, so a user who swaps a watched file with one of their own can read it
+  without a press. See "Limits today" in `hackathon.md`.
 - **A listed path stays watched whatever file is there.** A program that
   saves by writing a new file and renaming it over the old one leaves the
   path protected; on Linux, a file listed by itself loses its mark that way
