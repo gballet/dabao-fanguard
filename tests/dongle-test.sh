@@ -204,7 +204,7 @@ fi
 wait $PRESS_PID
 for profile in personal work; do
 	hold a 0.5
-	if enroll 5 $profile $profile && grep -Eqx '[0-9a-f]{64}' "$W/keys/$profile.pub"; then
+	if enroll 5 $profile $profile && grep -Eqx '[0-9a-f]{128}' "$W/keys/$profile.pub"; then
 		ok "enrolling $profile with the button held down stores its key"
 	else
 		fail "enrolling $profile"

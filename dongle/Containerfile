@@ -3,8 +3,8 @@
 #
 # Everything that comes from the network is pinned: the Rust image by
 # digest, xous-core by commit, the Xous standard library by checksum, and
-# every crate by xous-core's Cargo.lock. The compile itself runs with the
-# network off, as a user that is not root.
+# every crate by xous-core's Cargo.lock as xous-core.patch leaves it. The
+# compile itself runs with the network off, as a user that is not root.
 
 ARG RUST_IMAGE=docker.io/library/rust:1.100.0-slim-bookworm@sha256:476f6598b8d14a1f1bc7e58efc67af206ac8a559c37a3401ce512db2582d0ff7
 
@@ -40,18 +40,34 @@ RUN cargo fetch --locked
 # These two are built by the firmware build but have lock files of their own.
 RUN cargo fetch --locked --manifest-path locales/Cargo.toml \
     && cargo fetch --locked --manifest-path utralib/Cargo.toml
+# Adds the dongle's two crates to the workspace and to Cargo.lock, and bounds
+# the waits of the I2C driver: they never ended when the I2C block stopped in
+# the middle of a transaction, as a disturbed bus makes it, and the dongle
+# hung. Nothing else.
+COPY xous-core.patch /tmp/xous-core.patch
+RUN git apply /tmp/xous-core.patch \
+    && mkdir -p apps-dabao/fanguard-dongle-core/src/bin apps-dabao/fanguard-dongle/src
+# The patched Cargo.lock names a crate that xous-core's own does not
+# (slh-dsa, with its checksum), and the build below has no network to get it
+# from: it is fetched here. That takes the manifests of the two crates and no
+# more of them: an empty file stands for each library and program they have,
+# until the build copies the crates in. So a change to the dongle's code
+# alone does not come back to this stage, and builds without the network.
+COPY --chown=builder fanguard-dongle-core/Cargo.toml apps-dabao/fanguard-dongle-core/
+COPY --chown=builder fanguard-dongle/Cargo.toml apps-dabao/fanguard-dongle/
+RUN touch apps-dabao/fanguard-dongle-core/src/lib.rs \
+        apps-dabao/fanguard-dongle-core/src/bin/fanguard-dongle-sim.rs \
+        apps-dabao/fanguard-dongle/src/main.rs \
+    && cargo fetch --locked
 
 # ---- build: no network ----
 FROM sources AS build
 ENV CARGO_NET_OFFLINE=true
+# FEATURE=bench builds the benchmark in place of the dongle's firmware
+# (./build.sh bench).
+ARG FEATURE=
 COPY --chown=builder fanguard-dongle-core apps-dabao/fanguard-dongle-core
 COPY --chown=builder fanguard-dongle apps-dabao/fanguard-dongle
-# Adds the two crates to the workspace and to Cargo.lock, and bounds the waits
-# of the I2C driver: they never ended when the I2C block stopped in the middle
-# of a transaction, as a disturbed bus makes it, and the dongle hung. Nothing
-# else.
-COPY xous-core.patch /tmp/xous-core.patch
-RUN git apply /tmp/xous-core.patch
 # target/ is kept between builds to save time. LAST_LANG in it would tell the
 # Xous build that its generated locale sources exist, but those are outside
 # target/ and gone with the previous build.
@@ -59,7 +75,7 @@ RUN --network=none --mount=type=cache,target=/home/builder/xous-core/target,uid=
     rm -f target/LAST_LANG \
     && cargo test --locked --release -p fanguard-dongle-core --features sim \
     && cargo build --locked --release -p fanguard-dongle-core --features sim --bin fanguard-dongle-sim \
-    && cargo --locked xtask dabao fanguard-dongle --no-verify \
+    && cargo --locked xtask dabao fanguard-dongle --no-verify ${FEATURE:+--app-feature "$FEATURE"} \
     && mkdir /home/builder/out \
     && cp target/release/fanguard-dongle-sim /home/builder/out/ \
     && find target/riscv32imac-unknown-xous-elf/release target/riscv32imac-unknown-none-elf/release \

@@ -158,11 +158,17 @@ request the daemon sends it the SHA-256 of the request, the path of the file
 and the name of the file's profile. The button answers:
 
 - **held down for 2 seconds, it approves**: the dongle signs that hash and
-  that path with the Ed25519 key it holds for that profile;
+  that path twice, with the Ed25519 key and with the SLH-DSA-SHA2-128f key
+  it holds for that profile;
 - **pressed briefly, it denies**, at once.
 
 The dongle generated its keys itself. The daemon allows the access only if
-the signature verifies under the public key enrolled for the file's profile.
+both signatures verify under the public keys enrolled for the file's
+profile. SLH-DSA (FIPS 205) is a hash-based, post-quantum scheme: an
+approval stays unforgeable even if Ed25519 is broken, and Ed25519 still
+holds if the newer code has a flaw. Its signatures are 17,088 bytes; the
+dongle starts making one as soon as a request arrives, while the button is
+held, and sends it only once the button approves.
 Nothing else can allow it: the dialog appears, to say what is being asked,
 but it can only deny, and without the dongle plugged in every access is
 denied.
@@ -190,8 +196,11 @@ This writes `loader.uf2`, `xous.uf2` and `apps.uf2` (the Xous loader, the
 kernel with its services, and the dongle app), their checksums, and the
 dongle simulator used by the tests to `dongle/out/`.
 
+
 xous-core is built as pinned but for `dongle/xous-core.patch`: it adds the
-dongle's two crates to the workspace, and bounds the waits of the I2C driver.
+dongle's two crates to the workspace and to `Cargo.lock` (with `slh-dsa`
+0.2.0 from crates.io, the one crate they need that xous-core does not have),
+and bounds the waits of the I2C driver.
 As pinned, these never end if the display's bus is disturbed in the middle
 of a transfer (touching its pins does it), and the dongle hung for good.
 With the patch the transfer fails after half a second at most, and the
@@ -277,8 +286,9 @@ sudo dabao-fanguard --dongle /dev/fanguard-dongle --enroll work
 The udev rule makes the dongle's serial port root-only, keeps ModemManager
 away from it and names it `/dev/fanguard-dongle`. `--enroll PROFILE` stores
 the public half of the dongle's key for that profile in
-`/etc/fanguard/PROFILE.pub`, after the button has been held down for 2
-seconds to confirm. Enrol every profile that the configuration names; the
+`/etc/fanguard/PROFILE.pub` (the Ed25519 key and the SLH-DSA key, 64 bytes
+as hex), after the button has been held down for 2 seconds to confirm. Keys
+enrolled before SLH-DSA, Ed25519 alone, must be enrolled again. Enrol every profile that the configuration names; the
 dongle has keys for `personal` and `work`.
 
 ### 5. Run
@@ -338,6 +348,44 @@ there is nothing to switch.
   With a screen, it shows that profile before you press; without one, it has
   no way to say which. Profiles tell you what is being asked; they do not
   limit what the button can allow.
+
+### What an approval costs on the board
+
+Measured on a Dabao, with the firmware built as above (xous-core as pinned,
+SHA-256 in software) but for its `bench` feature
+(`dongle/fanguard-dongle/src/bench.rs`): no screen, the keys of the
+known-answer test, and a button taken to be held down from the moment a
+request arrives, so that every request is approved. 60 approvals in a row
+differed by 1 ms at most, but for the second line (2.235 to 2.246 s):
+
+| | |
+|---|---|
+| Making the SLH-DSA signature | 2.23 s |
+| From the request to the answer being ready | 2.24 s |
+| Sending the answer, 56,096 bytes | 0.11 s |
+| Stack of the signing thread, at most | 73,204 bytes, of 256 KiB |
+| Heap, at most, on top of what the idle dongle has allocated | 139,893 bytes (142,137 for the first approval after a start) |
+| Deriving the keys of both profiles, when the dongle starts | 0.23 s |
+
+A press cannot approve sooner than 2.03 s after the request (30 ms for the
+dongle to see the button up, then 2 s held down), so the signature is what
+the answer waits for, for another 0.2 s. Through the daemon (in a VM, the
+board's serial port passed on to it), opening a watched file took 2.38 s, and
+so did enrolling a key. The heap figure counts a block that is resized as
+the old and the new one together, so it is an upper bound.
+
+To measure again:
+
+```sh
+dongle/build.sh bench              # writes dongle/out-bench/
+dongle/flash.sh dongle/out-bench
+dongle/bench.sh                    # 5 approvals; needs the serial port
+```
+
+`bench.sh` also checks that each answer is the known one, byte for byte. The
+benchmark approves everything, with keys that anyone can read here: flash
+`dongle/out` again afterwards. The dongle's own keys are still there, the
+benchmark does not touch them.
 
 ## Self-protection
 
