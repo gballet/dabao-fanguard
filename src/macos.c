@@ -3,25 +3,22 @@
  * files, and for who is asking. See daemon.h for what this file gives
  * src/daemon.c. Where it differs from fanotify (src/linux.c):
  *
- * - Endpoint Security names the file of an event by path, and by device and
- *   inode number, and does not report every way for a file to change its
- *   path (renamex_np() with RENAME_SWAP is not reported). So the client is
- *   sent every open and exec on the machine, and src/paths.zig says which
- *   profiles watch the file of each: it keeps the watched paths, and the
- *   device and inode number of every file seen at one, which stays watched
- *   wherever it turns up. To keep both up to date the renames and hard
- *   links are held as well, and what is created is reported. A clone, or a
- *   copy that the kernel makes, reads a file with no open: of a watched
- *   file it is asked about as an open is, and of a folder it is refused on
- *   a device that has watched files, since what is in the folder by then
- *   is not known.
+ * - Events are selected by path, not by file. The client turns its "muting"
+ *   of target paths around (es_invert_muting), so that it is sent the events
+ *   about the paths it names and no others; it names the watched paths, and
+ *   every folder on the way to them. src/paths.zig keeps that list, and
+ *   says which profiles watch the file of an event. For a watched file to
+ *   stay watched wherever it goes, the renames, hard links and clones of
+ *   what is on the list are held as well, and the new path is put on the
+ *   list before they are let through. A name that a file already had when
+ *   fanguard started (a second hard link) is not known, and not watched.
  *
  * - Events arrive one at a time on a thread of Endpoint Security's, in the
  *   handler block given to es_new_client(). That thread answers at once
  *   what needs no approval, and hands the rest to the main thread, where
  *   daemon.c asks the dongle: through `handed`, and a byte in a pipe to
- *   wake it. The watched files (src/paths.zig) are the main thread's until
- *   es_subscribe(), and the handler thread's from then on.
+ *   wake it. The list of paths is the main thread's until es_subscribe(),
+ *   and the handler thread's from then on.
  *
  * - Every event has a deadline, and a client that misses one is killed. It
  *   goes along with the event (fg_event.deadline), and daemon.c denies in
@@ -35,10 +32,8 @@
 #include <bsm/libbsm.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <fts.h>
 #include <libproc.h>
 #include <limits.h>
-#include <mach/mach.h>
 #include <mach/mach_time.h>
 #include <poll.h>
 #include <pthread.h>
@@ -90,29 +85,17 @@ static void answer(const es_message_t *msg, bool allow)
 
 /* ----------------------------------------------------- the handler thread */
 
-/* Any thread, as logmsg() is: memory ran out in src/paths.zig. */
-static void no_memory(void)
-{
-	logmsg("warning: out of memory for the list of watched files");
-}
+/* Set when Endpoint Security did not take a path: what is there is then not
+ * watched, whatever the list says. */
+static bool select_failed;
 
-/* From now on the file is watched for these profiles, wherever it is. */
-static bool note(const struct stat *st, uint32_t watchers)
+/* With target path muting turned around, a "muted" path is a selected one. */
+static void select_path(const char *path, bool prefix)
 {
-	if (fg_paths_note((uint64_t)st->st_dev, st->st_ino, watchers))
-		return true;
-	no_memory();
-	return false;
-}
-
-/* Which profiles watch the file: bit i for profiles[i]. False if that cannot
- * be told: the file must then stay shut. */
-static bool watching(const es_file_t *f, uint32_t *watchers)
-{
-	if (fg_paths_watching(str_of(f->path), (uint64_t)f->stat.st_dev, f->stat.st_ino, watchers))
-		return true;
-	no_memory();
-	return false;
+	es_mute_path_type_t type = prefix ? ES_MUTE_PATH_TYPE_TARGET_PREFIX :
+					    ES_MUTE_PATH_TYPE_TARGET_LITERAL;
+	if (es_mute_path(client, path, type) != ES_RETURN_SUCCESS)
+		select_failed = true;
 }
 
 /* What is at `from` is about to be at dir/name (at dir, if name is empty):
@@ -121,27 +104,14 @@ static bool watching(const es_file_t *f, uint32_t *watchers)
  * not get there. */
 static bool follow(const es_file_t *from, struct fg_str dir, struct fg_str name, bool gone)
 {
-	if (fg_paths_follow(str_of(from->path), S_ISDIR(from->stat.st_mode),
-			    (uint64_t)from->stat.st_dev, from->stat.st_ino, dir, name, gone))
+	select_failed = false;
+	if (fg_paths_follow(str_of(from->path), S_ISDIR(from->stat.st_mode), dir, name, gone,
+			    select_path) && !select_failed)
 		return true;
 	char path[PATH_MAX * 3]; /* not esc(): that is the main thread's */
 	fg_escape(str_of(from->path), path, sizeof path);
 	logmsg("denied: a rename, link or clone of %s, which cannot be followed there: too "
-	       "many watched files have moved, the path is too long, or memory ran out", path);
-	return false;
-}
-
-/* A clone of a folder, or a copy of one that the kernel makes. Which files
- * are in it by the time it is made is not known here: a watched one can be
- * put there unseen, and its copy would be a file that nobody watches. So it
- * is refused on a device that has watched files. */
-static bool follow_folder_copy(const es_file_t *from, struct fg_str dir, struct fg_str name)
-{
-	if (!fg_paths_on_device((uint64_t)from->stat.st_dev))
-		return follow(from, dir, name, false);
-	char path[PATH_MAX * 3];
-	fg_escape(str_of(from->path), path, sizeof path);
-	logmsg("denied: a clone of the folder %s: a watched file could be in it", path);
+	       "many watched files have moved, or the path is too long", path);
 	return false;
 }
 
@@ -173,60 +143,39 @@ static void on_message(const es_message_t *msg)
 		break;
 	}
 	case ES_EVENT_TYPE_AUTH_CLONE: {
-		/* Of a file: a read of it with no open, asked about below as an
-		 * open is. The clone is then a file of its own, as what a
-		 * program writes after reading the file is. */
 		const es_event_clone_t *e = &msg->event.clone;
-		if (!S_ISDIR(e->source->stat.st_mode))
-			file = e->source;
-		else
-			ok = follow_folder_copy(e->source, str_of(e->target_dir->path),
-						str_of(e->target_name));
+		ok = follow(e->source, str_of(e->target_dir->path), str_of(e->target_name), false);
 		break;
 	}
 	case ES_EVENT_TYPE_AUTH_COPYFILE: {
 		const es_event_copyfile_t *e = &msg->event.copyfile;
-		if (!S_ISDIR(e->source->stat.st_mode))
-			file = e->source;
-		else if (e->target_file)
-			ok = follow_folder_copy(e->source, str_of(e->target_file->path), none);
-		else
-			ok = follow_folder_copy(e->source, str_of(e->target_dir->path),
-						str_of(e->target_name));
+		ok = e->target_file ?
+			follow(e->source, str_of(e->target_file->path), none, false) :
+			follow(e->source, str_of(e->target_dir->path), str_of(e->target_name), false);
 		break;
 	}
 	case ES_EVENT_TYPE_AUTH_EXCHANGEDATA: {
-		/* The two files swap what is in them: each is then watched by the
-		 * profiles of both. */
+		/* The two files swap what is in them. */
 		const es_event_exchangedata_t *e = &msg->event.exchangedata;
-		uint32_t one, other;
-		ok = watching(e->file1, &one) && watching(e->file2, &other) &&
-		     note(&e->file1->stat, one | other) && note(&e->file2->stat, one | other);
+		ok = follow(e->file1, str_of(e->file2->path), none, false) &&
+		     follow(e->file2, str_of(e->file1->path), none, false);
 		break;
-	}
-	case ES_EVENT_TYPE_NOTIFY_CREATE: {
-		/* A file made in a watched folder is noted at once: it can leave
-		 * the folder unseen before it is first opened. Nothing to answer. */
-		const es_event_create_t *e = &msg->event.create;
-		if (e->destination_type == ES_DESTINATION_TYPE_EXISTING_FILE &&
-		    !S_ISDIR(e->destination.existing_file->stat.st_mode))
-			(void)watching(e->destination.existing_file, &(uint32_t){ 0 });
-		return;
 	}
 	default:
 		return; /* not subscribed to */
 	}
 
 	/* A folder is not asked about: listing it shows no file's content. */
-	uint32_t watchers = 0;
+	uint32_t watching = 0;
 	if (file && !S_ISDIR(file->stat.st_mode))
-		ok = watching(file, &watchers);
+		watching = fg_paths_cover(str_of(file->path));
 	/* A script run by its name: the program is its interpreter. */
-	if (ok && is_exec && !watchers && msg->version >= 2 && msg->event.exec.script) {
+	if (is_exec && !watching && msg->version >= 2 && msg->event.exec.script) {
 		file = msg->event.exec.script;
-		ok = watching(file, &watchers);
+		watching = fg_paths_cover(str_of(file->path));
 	}
-	if (!ok || !watchers) {
+	/* This daemon's own opens are let through, as on Linux. */
+	if (!ok || !watching || audit_token_to_pid(msg->process->audit_token) == self_pid) {
 		answer(msg, ok);
 		return;
 	}
@@ -245,7 +194,7 @@ static void on_message(const es_message_t *msg)
 		handed = grown;
 		cap_handed = cap;
 	}
-	handed[n_handed++] = (struct handed){ msg, file, watchers, is_exec };
+	handed[n_handed++] = (struct handed){ msg, file, watching, is_exec };
 	pthread_mutex_unlock(&handed_lock);
 	/* A pipe that is full has woken the main thread already. */
 	(void)write(wake_wr, "", 1);
@@ -296,56 +245,15 @@ bool fg_watch_init(void)
 				"(see \"macOS\" in README.md)\n", why_no_client(r));
 		return false;
 	}
-	/* Sent from here on: the events about every file. A new client has
-	 * paths muted already, about which it is sent none, and a watched file
-	 * can be taken there: those are dropped first. It is sent nothing
-	 * about this process: its own opens are let through, as on Linux, and
-	 * the handler thread would wait for itself at the first file it opened
-	 * (logmsg() reads the time zone). */
-	audit_token_t self;
-	mach_msg_type_number_t size = TASK_AUDIT_TOKEN_COUNT;
+	/* Sent from here on: the events about the paths given to es_mute_path(),
+	 * and no others. A new client has paths muted already, which would be
+	 * selected once turned around: those are dropped first. */
 	if (es_unmute_all_target_paths(client) != ES_RETURN_SUCCESS ||
-	    task_info(mach_task_self(), TASK_AUDIT_TOKEN, (task_info_t)&self, &size) != KERN_SUCCESS ||
-	    es_mute_process(client, &self) != ES_RETURN_SUCCESS) {
-		fprintf(stderr, "fanguard: Endpoint Security does not take the client's settings\n");
+	    es_invert_muting(client, ES_MUTE_INVERSION_TYPE_TARGET_PATH) != ES_RETURN_SUCCESS) {
+		fprintf(stderr, "fanguard: Endpoint Security does not select events by path here\n");
 		return false;
 	}
 	return true;
-}
-
-/* Notes the files that are in a watched folder now, and with --recursive
- * those in its subfolders: any of them can leave it unseen. False if they
- * cannot be noted. */
-static bool note_folder(const char *dir, uint32_t watchers)
-{
-	char *const roots[] = { (char *)dir, NULL };
-	FTS *tree = fts_open(roots, FTS_PHYSICAL | FTS_NOCHDIR, NULL);
-	if (!tree)
-		return false;
-	bool ok = true;
-	FTSENT *e;
-	while (ok && (e = fts_read(tree))) {
-		switch (e->fts_info) {
-		case FTS_D:
-			if (e->fts_level > 0 && !cfg.recursive)
-				fts_set(tree, e, FTS_SKIP);
-			break;
-		case FTS_DP:
-			break;
-		case FTS_DNR:
-		case FTS_ERR:
-		case FTS_NS:
-			if (e->fts_errno != ENOENT)
-				logmsg("warning: cannot look at %s (%s): it is watched for as long "
-				       "as it stays there, and no longer",
-				       esc(e->fts_path), strerror(e->fts_errno));
-			break;
-		default:
-			ok = note(e->fts_statp, watchers);
-		}
-	}
-	fts_close(tree);
-	return ok;
 }
 
 bool fg_watch_path(const struct profile *p, const char *path)
@@ -364,18 +272,17 @@ bool fg_watch_path(const struct profile *p, const char *path)
 	}
 	close(fd);
 
-	if (!fg_paths_add((uint32_t)(p - profiles), cstr(real), S_ISDIR(st.st_mode))) {
-		logmsg("cannot watch %s: too many paths are watched, or it is too long a one",
-		       esc(real));
+	select_failed = false;
+	if (!fg_paths_add((uint32_t)(p - profiles), cstr(real), S_ISDIR(st.st_mode), select_path) ||
+	    select_failed) {
+		logmsg("cannot watch %s: Endpoint Security does not take the path, or too "
+		       "many are watched", esc(real));
 		return false;
 	}
-	/* Nothing is subscribed to yet: what changes between here and
-	 * es_subscribe() is not seen. */
-	uint32_t watcher = UINT32_C(1) << (p - profiles);
-	if (S_ISDIR(st.st_mode) ? !note_folder(real, watcher) : !note(&st, watcher)) {
-		logmsg("cannot watch %s: the files there cannot be listed", esc(real));
-		return false;
-	}
+	if (!S_ISDIR(st.st_mode) && st.st_nlink > 1)
+		logmsg("warning: %s has %d names (hard links); it is watched under this one, "
+		       "and not under those it had before fanguard started", esc(real),
+		       (int)st.st_nlink);
 	n_paths++;
 	return true;
 }
@@ -384,11 +291,10 @@ int fg_watch_start(void)
 {
 	static const es_event_type_t events[] = {
 		ES_EVENT_TYPE_AUTH_OPEN,   ES_EVENT_TYPE_AUTH_EXEC,
-		/* What takes a watched file elsewhere, or its content, or puts a
-		 * file where it is watched. */
+		/* What takes a watched file elsewhere, or its content. */
 		ES_EVENT_TYPE_AUTH_RENAME, ES_EVENT_TYPE_AUTH_LINK,
 		ES_EVENT_TYPE_AUTH_CLONE,  ES_EVENT_TYPE_AUTH_COPYFILE,
-		ES_EVENT_TYPE_AUTH_EXCHANGEDATA, ES_EVENT_TYPE_NOTIFY_CREATE,
+		ES_EVENT_TYPE_AUTH_EXCHANGEDATA,
 	};
 	if (es_subscribe(client, events, sizeof events / sizeof *events) != ES_RETURN_SUCCESS) {
 		fprintf(stderr, "fanguard: Endpoint Security refuses the subscription\n");

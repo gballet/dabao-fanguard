@@ -472,29 +472,15 @@ sudo /Library/Fanguard/dabao-fanguard --dongle /dev/cu.usbmodem101 --user "$USER
 
 ### What is different from Linux
 
-- **Files are watched by path and by inode.** Endpoint Security names the
-  file of an event by its path, and by its device and inode number, and it
-  does not report every way for a file to change its path: two files that
-  swap names (`renamex_np` with `RENAME_SWAP`) do so unseen. So fanguard
-  keeps both. The paths are those listed, and those that what was there has
-  been renamed or hard-linked to since; at most 1024, and a rename that
-  cannot be followed is refused. And it notes the device and inode number of
-  each file it finds at a watched path: when it starts, and when a file is
-  created there, moved or linked there, or opened there. A noted file is
-  asked about wherever it turns up, under any of its names.
-- **Every open on the Mac goes through fanguard.** A file can only be told
-  by its inode number once it is being opened, so fanguard is sent every
-  open and exec on the machine, and answers at once those of files it does
-  not watch. What that costs each open has not been measured.
-- **A clone takes a press.** `clonefile` (`cp -c`) reads a file without
-  opening it, so the clone of a watched file is asked about as an open is.
-  The clone is a file of its own, as a copy made by a program that was
-  allowed to read the file is. The clone of a whole folder is refused on a
-  volume that has watched files: fanguard cannot know which files are in
-  the folder by the time it is cloned.
-- **A listed folder that swaps names with another** keeps the files it has
-  watched, but files created in it afterwards are not: for a new file, the
-  listed path is what counts.
+- **Files are watched by path, not by file.** Endpoint Security selects the
+  events it sends by path. fanguard names the watched paths and every folder
+  on the way to them. When a watched file or folder is renamed, hard-linked
+  or cloned, or a folder above it is renamed, the new path is watched before
+  the change goes through; at most 1024 paths, and a rename that cannot be
+  followed is refused. But a second name that a file had before fanguard
+  started (a hard link made earlier) is not watched: fanguard warns about a
+  listed file that has several names, and does not look inside listed
+  folders for such files.
 - **A listed path stays watched whatever file is there.** A program that
   saves by writing a new file and renaming it over the old one leaves the
   path protected; on Linux, a file listed by itself loses its mark that way

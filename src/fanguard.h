@@ -128,43 +128,36 @@ size_t fg_build_request(const struct fg_request *req, char *out, size_t cap);
 
 /* ------------------------------------------------ implemented in paths.zig */
 
-/* The watched files on macOS. An event names its file by path, and by device
- * and inode number, and a file is watched if either says so: it is at a
- * watched path (those the user named, and those that what was there was
- * renamed or linked to since), or it is a file that was noted, which stays
- * watched wherever it turns up. A path is as the kernel spells it, which is
- * what fcntl(F_GETPATH) returns; dev and ino are st_dev and st_ino. Profiles
- * are numbered, and a set of them is a mask: bit i for profile i. Not safe
- * to call from two threads at once. */
+/* The watched paths on macOS, where the kernel selects events by path and
+ * names files by path: those the user named, and those that their files
+ * were renamed, linked or cloned to since. A path is as the kernel spells
+ * it, which is what fcntl(F_GETPATH) returns. Not safe to call from two
+ * threads at once. */
+
+/* Tells the kernel to send the events about path; with prefix, also those
+ * about every path that starts with it. */
+typedef void (*fg_select_fn)(const char *path, bool prefix);
 
 /* Call first. With recursive, a folder covers the files in its subfolders
  * too, not only those directly inside it. */
 void fg_paths_init(bool recursive);
 
 /* Watches path for profile number `profile`: the file there, or with is_dir
- * the files in the folder there. False if it cannot be watched: no room, or
+ * the files in the folder there. `select` is called for the path and for
+ * each folder on the way to it. False if it cannot be watched: no room, or
  * not an absolute path of a length that can be. */
-bool fg_paths_add(uint32_t profile, struct fg_str path, bool is_dir);
+bool fg_paths_add(uint32_t profile, struct fg_str path, bool is_dir, fg_select_fn select);
 
-/* Notes a file for `profiles`. False if there is no memory for it. */
-bool fg_paths_note(uint64_t dev, uint64_t ino, uint32_t profiles);
+/* Which profiles watch the file at path: bit i is set for profile i. */
+uint32_t fg_paths_cover(struct fg_str path);
 
-/* Sets *profiles to those that watch the file, which is at path now: by its
- * path, or because it was noted. A file at a watched path is noted. False
- * if there is no memory for that: the caller must then keep the file shut. */
-bool fg_paths_watching(struct fg_str path, uint64_t dev, uint64_t ino, uint32_t *profiles);
-
-/* Is a noted file on this device? */
-bool fg_paths_on_device(uint64_t dev);
-
-/* What is at `from` (a folder, with from_is_dir; else the file dev, ino) is
- * about to be at to_dir/to_name, or at to_dir if to_name is empty: as well
- * (a hard link, a folder's clone), or with `gone` instead (a rename). What
- * is watched at `from` is then watched there too, and a file is noted for
- * the profiles that watch either path. False if it cannot be followed: the
- * caller must then keep it from happening. */
-bool fg_paths_follow(struct fg_str from, bool from_is_dir, uint64_t dev, uint64_t ino,
-		     struct fg_str to_dir, struct fg_str to_name, bool gone);
+/* What is at `from` (a folder, with from_is_dir) is about to be at
+ * to_dir/to_name, or at to_dir if to_name is empty: as well (a hard link, a
+ * clone), or with `gone` instead (a rename). What is watched at `from` is
+ * then watched there too, and `select` called for it. False if it cannot be
+ * followed: the caller must then keep it from happening. */
+bool fg_paths_follow(struct fg_str from, bool from_is_dir, struct fg_str to_dir,
+		     struct fg_str to_name, bool gone, fg_select_fn select);
 
 /* ----------------------------------------------- implemented in dongle.zig */
 
