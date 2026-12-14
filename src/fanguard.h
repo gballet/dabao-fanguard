@@ -16,7 +16,12 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#ifdef __APPLE__
+/* Not under /usr/local, which on a Mac is often the user's to write. */
+#define DEFAULT_APPROVER "/Library/Fanguard/approve-dialog.sh"
+#else
 #define DEFAULT_APPROVER "/usr/local/lib/fanguard/approve-dialog.sh"
+#endif
 #define DEFAULT_CONFIG "/etc/fanguard/protected.json"
 #define DEFAULT_KEY_DIR "/etc/fanguard"
 
@@ -120,6 +125,39 @@ struct fg_request {
 
 /* Writes the request into out. Returns its length, or 0 if it does not fit. */
 size_t fg_build_request(const struct fg_request *req, char *out, size_t cap);
+
+/* ------------------------------------------------ implemented in paths.zig */
+
+/* The watched paths on macOS, where the kernel selects events by path and
+ * names files by path: those the user named, and those that their files
+ * were renamed, linked or cloned to since. A path is as the kernel spells
+ * it, which is what fcntl(F_GETPATH) returns. Not safe to call from two
+ * threads at once. */
+
+/* Tells the kernel to send the events about path; with prefix, also those
+ * about every path that starts with it. */
+typedef void (*fg_select_fn)(const char *path, bool prefix);
+
+/* Call first. With recursive, a folder covers the files in its subfolders
+ * too, not only those directly inside it. */
+void fg_paths_init(bool recursive);
+
+/* Watches path for profile number `profile`: the file there, or with is_dir
+ * the files in the folder there. `select` is called for the path and for
+ * each folder on the way to it. False if it cannot be watched: no room, or
+ * not an absolute path of a length that can be. */
+bool fg_paths_add(uint32_t profile, struct fg_str path, bool is_dir, fg_select_fn select);
+
+/* Which profiles watch the file at path: bit i is set for profile i. */
+uint32_t fg_paths_cover(struct fg_str path);
+
+/* What is at `from` (a folder, with from_is_dir) is about to be at
+ * to_dir/to_name, or at to_dir if to_name is empty: as well (a hard link, a
+ * clone), or with `gone` instead (a rename). What is watched at `from` is
+ * then watched there too, and `select` called for it. False if it cannot be
+ * followed: the caller must then keep it from happening. */
+bool fg_paths_follow(struct fg_str from, bool from_is_dir, struct fg_str to_dir,
+		     struct fg_str to_name, bool gone, fg_select_fn select);
 
 /* ----------------------------------------------- implemented in dongle.zig */
 

@@ -206,7 +206,8 @@ check that the hook contains no network code.
 - Symlinks are skipped, including legitimate ones.
 - It targets the collection stage only; it says nothing about browser cookie
   theft, keychain access, or exfiltration, which real campaigns also use.
-- `dabao-fanguard` is Linux-only; the scan itself runs on macOS and Linux.
+- `dabao-fanguard` runs on Linux; its macOS version is untested (see the
+  repository's README). The scan itself runs on macOS and Linux.
 
 ## License
 
