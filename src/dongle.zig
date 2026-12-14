@@ -50,6 +50,9 @@ pub const Event = enum(c_uint) {
     denied = c.FG_DONGLE_DENIED,
     /// A signature for the request that does not verify under the enrolled key.
     bad_signature = c.FG_DONGLE_BAD_SIGNATURE,
+    /// The button approved, but the SLH-DSA signature did not arrive whole:
+    /// parts of it came, and then SIG, with some missing or out of order.
+    incomplete = c.FG_DONGLE_INCOMPLETE,
     /// The dongle reported the public key of the expected profile.
     pubkey = c.FG_DONGLE_PUBKEY,
     /// The dongle did not take a command.
@@ -95,8 +98,13 @@ pub const PqSig = struct {
     /// another request, sets it back to 0: only a signature sent whole from
     /// its start counts.
     len: usize = 0,
+    /// The request that a part has come for since the last SIG, whether or
+    /// not the part was taken: SIG without the whole signature then means
+    /// that it was garbled on the way, not that the firmware sends none.
+    heard: ?[digest_len]u8 = null,
 
     fn add(self: *PqSig, digest: *const [digest_len]u8, offset_text: []const u8, part: []const u8) void {
+        self.heard = digest.*;
         const offset = std.fmt.parseInt(usize, offset_text, 10) catch return self.drop();
         if (offset == 0) {
             self.digest = digest.*;
@@ -113,6 +121,18 @@ pub const PqSig = struct {
 
     fn drop(self: *PqSig) void {
         self.len = 0;
+    }
+
+    /// Forgets the signature and that any of it came, once SIG has ended the
+    /// answer.
+    fn forget(self: *PqSig) void {
+        self.* = .{};
+    }
+
+    /// Has any part come for this request since the last SIG?
+    fn partly(self: *const PqSig, digest: *const [digest_len]u8) bool {
+        const heard = self.heard orelse return false;
+        return std.mem.eql(u8, &heard, digest);
     }
 
     /// The whole signature, if it has come for this request.
@@ -160,9 +180,11 @@ pub fn classify(line: []const u8, expect: Expect, pubkey_out: ?*[pubkey_len]u8, 
     if (std.mem.eql(u8, verb, "SIG")) {
         const sig = parseHex(sig_len, words.next() orelse return .none) orelse return .none;
         if (words.next() != null) return .none;
+        // After the checks below, which use what it holds.
+        defer pq.forget();
         const key = expect.pubkey orelse return .bad_signature;
-        const pq_sig = pq.get(want) orelse return .bad_signature;
-        pq.drop();
+        // Firmware from before SLH-DSA sends SIG alone: no part came.
+        const pq_sig = pq.get(want) orelse return if (pq.partly(want)) .incomplete else .bad_signature;
         return if (verify(want, expect.path, &sig, pq_sig, key)) .approved else .bad_signature;
     }
     return .none;
@@ -290,7 +312,7 @@ export fn fg_dongle_pubkey_cmd(profile: c.struct_fg_str, out: [*c]u8, cap: usize
 
 export fn fg_dongle_reset() void {
     lines = .{};
-    pq_parts.drop();
+    pq_parts.forget();
 }
 
 export fn fg_dongle_feed(
@@ -423,10 +445,37 @@ test "both signatures are required" {
     // an Ed25519 signature alone, as firmware from before SLH-DSA sends it
     try testing.expectEqual(Event.bad_signature, event(kat_line, signing));
 
-    // one part of the SLH-DSA signature missing
+    // One part of the SLH-DSA signature missing, as when USB loses a packet:
+    // incomplete, not a signature by another key.
     const gap = try approval(kat_pq, 100, kat_line);
     defer testing.allocator.free(gap);
-    try testing.expectEqual(Event.bad_signature, answer(gap, signing));
+    try testing.expectEqual(Event.incomplete, answer(gap, signing));
+    // the last part missing, too
+    const short = try approval(kat_pq, (slh_dsa.sig_len - 1) / pq_chunk, kat_line);
+    defer testing.allocator.free(short);
+    try testing.expectEqual(Event.incomplete, answer(short, signing));
+    // and a garbled line, cut short where another packet was sent twice
+    const cut = std.mem.indexOf(u8, gap, " 64 ").? + 20;
+    const garbled = try std.mem.concat(testing.allocator, u8, &.{ gap[0..cut], gap[cut - 40 ..] });
+    defer testing.allocator.free(garbled);
+    try testing.expectEqual(Event.incomplete, answer(garbled, signing));
+
+    // What was heard of one answer does not carry over to the next: SIG
+    // alone, after an incomplete answer, is still a bad signature.
+    var l: Lines = .{};
+    var pq: PqSig = .{};
+    var in: []const u8 = gap;
+    var last: Event = .none;
+    while (l.next(&in)) |line| last = classify(line, signing, null, &pq);
+    try testing.expectEqual(Event.incomplete, last);
+    try testing.expectEqual(Event.bad_signature, classify(kat_line, signing, null, &pq));
+    // nor do parts heard for another request
+    var other_digest = kat_digest;
+    other_digest[0] ^= 1;
+    pq = .{};
+    _ = classify("FG2 PQSIG " ++ kat_digest_hex ++ " 0 abcd", signing, null, &pq);
+    try testing.expectEqual(Event.none, classify(kat_line, .{ .digest = &other_digest, .pubkey = &kat_pubkey }, null, &pq));
+    try testing.expect(!pq.partly(&other_digest));
 
     // a valid SLH-DSA signature of another message with a valid Ed25519
     // signature of this one, and the other way round
@@ -445,7 +494,7 @@ test "the parts of the SLH-DSA signature must come in order" {
         stream[first_end..second_end], stream[0..first_end], stream[second_end..],
     });
     defer testing.allocator.free(swapped);
-    try testing.expectEqual(Event.bad_signature, answer(swapped, signing));
+    try testing.expectEqual(Event.incomplete, answer(swapped, signing));
 
     // sent twice over, as a dongle may when the daemon asks again: the second
     // copy starts again at offset 0 and counts

@@ -528,6 +528,7 @@ struct dongle_reply {
 	bool refused;       /* button pressed briefly: the user says no */
 	bool denied;        /* the dongle gave up on the request */
 	bool bad_signature; /* signed by a key other than the expected one */
+	bool incomplete;    /* signed, but the signature arrived garbled */
 	bool pubkey;        /* the dongle reported the key of the profile asked about */
 	bool error;         /* the dongle did not take a command */
 };
@@ -622,6 +623,7 @@ static void dongle_read(const struct fg_dongle_expect *expect, uint8_t *pubkey_o
 		case FG_DONGLE_REFUSED: r->refused = true; break;
 		case FG_DONGLE_DENIED: r->denied = true; break;
 		case FG_DONGLE_BAD_SIGNATURE: r->bad_signature = true; break;
+		case FG_DONGLE_INCOMPLETE: r->incomplete = true; break;
 		case FG_DONGLE_PUBKEY: r->pubkey = true; break;
 		case FG_DONGLE_ERROR:
 			/* Said once: the command is repeated until it is taken. */
@@ -637,7 +639,8 @@ static void dongle_read(const struct fg_dongle_expect *expect, uint8_t *pubkey_o
 
 static bool dongle_answered(const struct dongle_reply *r)
 {
-	return r->approved || r->refused || r->denied || r->bad_signature || r->pubkey;
+	return r->approved || r->refused || r->denied || r->bad_signature || r->incomplete ||
+	       r->pubkey;
 }
 
 /* Sends cmd, again every DONGLE_RESEND_MS until the dongle confirms it, and
@@ -739,6 +742,7 @@ static int enroll(const char *name)
 			dongle_send(FG_DONGLE_CANCEL, sizeof FG_DONGLE_CANCEL - 1);
 		fprintf(stderr, "fanguard: %s, nothing enrolled\n",
 			r.bad_signature ? "the dongle's signature does not match its key" :
+			r.incomplete ? "the dongle's signature arrived incomplete over USB; try again" :
 			r.refused ? "the button was let go too soon" :
 				    "the button was not held down");
 		return 1;
@@ -949,6 +953,9 @@ static bool decide(const struct profile *p, struct fg_str path, const char *req,
 				why = "button held down";
 			} else if (dongle.refused) {
 				why = "denied with the button";
+			} else if (dongle.incomplete) {
+				why = "the button approved, but the dongle's post-quantum signature "
+				      "arrived incomplete over USB";
 			} else if (dongle.bad_signature) {
 				why = "the dongle's signature does not verify: not the enrolled key, "
 				      "or a firmware older than this fanguard";

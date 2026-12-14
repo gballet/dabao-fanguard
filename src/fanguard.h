@@ -165,6 +165,7 @@ enum fg_dongle_event {
 	FG_DONGLE_REFUSED,       /* button pressed briefly: the user says no */
 	FG_DONGLE_DENIED,        /* the dongle gave up on the request */
 	FG_DONGLE_BAD_SIGNATURE, /* signed, but not by the enrolled key */
+	FG_DONGLE_INCOMPLETE,    /* signed, but the signature arrived garbled */
 	FG_DONGLE_PUBKEY,        /* the profile's public key was reported */
 	FG_DONGLE_ERROR,         /* the dongle did not take a command */
 };
