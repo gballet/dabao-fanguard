@@ -77,8 +77,8 @@ sequenceDiagram
     D->>A: show the request, can only deny
     D->>H: SIGN profile, SHA-256 of the request, path
     H->>H: screen shows key and path, waits for the button
-    H-->>D: held 2 s, Ed25519 signature over hash and path. Tap, DENY
-    D->>D: verify under the enrolled public key
+    H-->>D: held 2 s, Ed25519 and SLH-DSA signatures over hash and path. Tap, DENY
+    D->>D: verify both under the enrolled public keys
     D->>K: allow or deny
     K-->>P: the file, or EPERM
 ```
@@ -101,11 +101,38 @@ Software:
 
 Hardware:
 
-- **Dabao board**: runs the dongle app and holds the keys, one Ed25519 key
-  per profile (`personal`, `work`), made on the chip from its TRNG at first
-  boot. The computer only ever holds the public halves.
+- **Dabao board**: runs the dongle app and holds the keys, an Ed25519 key
+  and an SLH-DSA key per profile (`personal`, `work`), made on the chip from
+  its TRNG at first boot. The computer only ever holds the public halves.
 - **A button** (PB1 to GND): the only way to allow.
 - **A screen** (SSD1306 OLED on I2C): shows the file and the key.
+
+## Post-quantum signatures
+
+Every approval is signed twice over the same message: with Ed25519, and with
+SLH-DSA-SHA2-128f (FIPS 205), a hash-based scheme that a quantum computer
+does not break. The daemon allows an access only if both signatures verify,
+so a flaw in either scheme alone does not let a forged approval through. The
+SLH-DSA signature is 17,088 bytes; the dongle starts making it when the
+request arrives, on a thread of its own, while the button is being held, and
+sends it only once the button approves. The daemon verifies it with its own
+FIPS 205 verifier, written in Zig (`src/slh_dsa.zig`).
+
+SLH-DSA signing runs on the Dabao. Measured on the board with the firmware's
+benchmark build (`dongle/build.sh bench`, then `dongle/bench.sh`): 60
+signatures in a row, which differed by 1 ms at most, each one compared byte
+for byte with the known answer of the test vectors.
+
+| On the board | |
+| :--- | :--- |
+| Making one SLH-DSA signature | 2.23 s |
+| Stack of the signing thread, at most | 73,204 bytes, of 256 KiB |
+| Heap, at most, on top of what the idle dongle has allocated | 139,893 bytes |
+| Deriving the keys of both profiles, when the dongle starts | 0.23 s |
+| Sending the answer to the computer, 56,096 bytes | 0.11 s |
+
+Holding the button to approve takes 2 seconds, and the signature is made
+meanwhile: it is ready 0.2 s after the press has approved.
 
 ## Why fanotify
 
@@ -156,7 +183,7 @@ the dongle is a Xous process of its own that reaches the key store, the
 TRNG, USB and I2C only through messages to their services. **A signer you
 can inspect:** keys made and held on open RTL, with a display that says what
 is being signed. It does not use the BIO or the crypto accelerators yet:
-Ed25519 runs in software.
+Ed25519 and the SHA-256 of SLH-DSA run in software.
 
 ## How fanguard protects against attacks
 
@@ -216,15 +243,30 @@ simulator and nobody pressing the button.
   around it unless user namespaces are turned off (above).
 - A flood of opens locks the owner out until it is over, and a user who
   fills memory can hang the machine.
-- Linux only.
+- macOS is less tested: the Endpoint Security version has run in a macOS VM
+  only, not on a machine in use.
+- On macOS, files are watched by path, and two files can swap names with no
+  event. A user who knows about fanguard can swap a watched file with one of
+  their own (`renamex_np()` with `RENAME_SWAP`) and read it under the other
+  name without a press: Endpoint Security reports no event for the swap,
+  so fanguard cannot follow it. This still stops malware that does not know
+  fanguard is there, which reads the file at its usual path and has to ask.
 
 ## What comes next
 
 - Enforcement in the kernel: TOMOYO in place of fanotify.
 - Options to use encrypted files.
-- macOS, through Apple's Endpoint Security framework; then other systems.
+- macOS: try the Endpoint Security version on a Mac, and get it Apple's
+  entitlement, so that it runs without turning System Integrity Protection
+  off; then other systems.
+- macOS: close the name swap by telling watched files by device and inode
+  instead of by path. We tried this, and it stopped the swap. But macOS can
+  select events only by path, so fanguard then has to see every open on the
+  machine: opening 4,000 system files went from 0.44 s to 3.08 s, and a
+  stalled fanguard would stall every open. To make this fast enough, the
+  kernel has to skip the opens that cannot reach a watched file: folders on
+  read-only system volumes muted, and answers for unwatched files cached.
 - A recovery system for when the dongle is lost or broken.
 - Fewer presses: one approval for the opens that belong together.
 - Profiles defined by the user; today two are built into the firmware.
-- Post-quantum signatures.
 - Upstream the screen driver, the simulator and the I2C fix in Xous.

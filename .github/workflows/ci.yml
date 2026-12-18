@@ -1,0 +1,86 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  zig:
+    name: Zig build and unit tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.16.0
+      - name: Format
+        run: zig fmt --check build.zig src
+      - name: Unit tests
+        run: zig build test --summary all
+      - name: Build (aarch64)
+        run: zig build -Drelease -Dtarget=aarch64-linux-gnu.2.36 --prefix out-aarch64
+      - name: Build (x86_64)
+        run: zig build -Drelease -Dtarget=x86_64-linux-gnu.2.36
+      - uses: actions/upload-artifact@v7
+        with:
+          name: fanguard-x86_64
+          path: zig-out/bin/
+          if-no-files-found: error
+
+  dongle-core:
+    name: Dongle core tests and simulator
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: dongle/fanguard-dongle-core
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Tests
+        run: cargo test --release --features sim
+      - name: Simulator
+        run: cargo build --release --features sim --bin fanguard-dongle-sim
+      - uses: actions/upload-artifact@v7
+        with:
+          name: fanguard-dongle-sim
+          path: dongle/fanguard-dongle-core/target/release/fanguard-dongle-sim
+          if-no-files-found: error
+
+  end-to-end:
+    name: End to end (${{ matrix.test }})
+    needs: [zig, dongle-core]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        test: [gate-test, dongle-test]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: artifacts
+      - name: Install dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends socat
+      # fanguard refuses to start unless its executable, and every folder on
+      # the way to it, is root's and writable only by root (see
+      # Self-protection in README.md); the checkout is the runner user's.
+      - name: Install binaries
+        run: |
+          sudo install -D -m 755 artifacts/fanguard-x86_64/dabao-fanguard /usr/local/sbin/dabao-fanguard
+          sudo install -D -m 755 artifacts/fanguard-dongle-sim/fanguard-dongle-sim /usr/local/lib/fanguard-ci/fanguard-dongle-sim
+      - name: Run tests/${{ matrix.test }}.sh
+        run: |
+          sudo FANGUARD=/usr/local/sbin/dabao-fanguard \
+            DONGLE_SIM=/usr/local/lib/fanguard-ci/fanguard-dongle-sim \
+            sh tests/${{ matrix.test }}.sh

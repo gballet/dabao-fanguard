@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# Prepares an Amp orb to build and test fanguard: Zig for the daemon, Rust for
+# the dongle core and its simulator, socat for the end-to-end tests (see
+# .github/workflows/ci.yml). Idempotent: a warm orb downloads nothing.
+set -euo pipefail
+
+ZIG_VERSION=0.16.0
+repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+
+step() { printf '\n== %s (%ss)\n' "$1" "$SECONDS"; }
+
+step "System packages"
+missing=()
+for pkg in socat xz-utils; do
+	dpkg -s "$pkg" >/dev/null 2>&1 || missing+=("$pkg")
+done
+if [ ${#missing[@]} -gt 0 ]; then
+	sudo apt-get update -qq
+	sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "${missing[@]}"
+fi
+
+step "Zig $ZIG_VERSION"
+case "$(uname -m)" in
+x86_64) zig_arch=x86_64 ;;
+aarch64) zig_arch=aarch64 ;;
+*) echo "no Zig build for $(uname -m)" >&2; exit 1 ;;
+esac
+zig_dir=/usr/local/lib/zig-$ZIG_VERSION
+if [ "$(zig version 2>/dev/null || true)" != "$ZIG_VERSION" ]; then
+	if [ ! -x "$zig_dir/zig" ]; then
+		meta=$(curl -fsSL --compressed https://ziglang.org/download/index.json |
+			jq -er --arg v "$ZIG_VERSION" --arg k "$zig_arch-linux" '.[$v][$k] | "\(.tarball) \(.shasum)"')
+		read -r url sum <<<"$meta"
+		tmp=$(mktemp -d)
+		curl -fsSL --compressed -o "$tmp/zig.tar.xz" "$url"
+		echo "$sum  $tmp/zig.tar.xz" | sha256sum -c --quiet -
+		sudo mkdir -p "$zig_dir"
+		sudo tar -xJf "$tmp/zig.tar.xz" -C "$zig_dir" --strip-components=1
+		rm -rf "$tmp"
+	fi
+	sudo ln -sfn "$zig_dir/zig" /usr/local/bin/zig
+fi
+zig version
+
+step "Rust (stable, minimal)"
+if [ ! -x "$HOME/.cargo/bin/rustup" ]; then
+	curl -fsSL --compressed https://sh.rustup.rs |
+		sh -s -- -y --no-modify-path --profile minimal --default-toolchain stable
+fi
+# Linked into /usr/local/bin so every shell and service finds them without
+# a profile change.
+for tool in cargo rustc rustup; do
+	sudo ln -sfn "$HOME/.cargo/bin/$tool" "/usr/local/bin/$tool"
+done
+rustc --version
+
+step "Warm Zig's cache"
+(cd "$repo" && zig build test)
+
+step "Done"

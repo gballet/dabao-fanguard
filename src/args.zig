@@ -3,19 +3,46 @@
 //! absolute, and profile names must be well-formed.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const c = @import("fanguard_h");
 const config = @import("config.zig");
+
+const macos = builtin.os.tag == .macos;
+
+/// How far a covered file is followed is up to the kernel: see src/linux.c
+/// and src/macos.c.
+const follows = if (macos)
+    \\A directory PATH covers the files directly inside it, including
+    \\ones added later. A covered file stays covered where it is renamed,
+    \\hard-linked or cloned to, until fanguard stops. It is not covered
+    \\under another name that it had before fanguard started (a second
+    \\hard link).
+else
+    \\A directory PATH covers the files directly inside it, including
+    \\ones added later. A covered file stays covered if it is
+    \\hard-linked or moved elsewhere, until it is deleted or fanguard
+    \\stops. Files linked or moved in are followed a moment after they
+    \\arrive, and only with Linux 5.9+ and CAP_DAC_READ_SEARCH.
+;
+
+/// On macOS the approver stays root, and shows its dialog as the user.
+const user_option = if (macos)
+    \\  -u, --user USER      show the approver's dialog to USER (default:
+    \\                       whoever is logged in at the screen)
+else
+    \\  -u, --user USER      run the approver as USER (needed for a GUI dialog)
+;
+
+const dongle_example = if (macos) "/dev/cu.usbmodem..." else "/dev/serial/by-id/usb-Baochip_...";
 
 pub const usage =
     \\usage: fanguard --dongle DEV [options] [PATH...]
     \\       fanguard --dongle DEV [--key-dir DIR] --enroll PROFILE
     \\
     \\Ask for approval whenever a watched file is opened or executed.
-    \\A directory PATH covers the files directly inside it, including
-    \\ones added later. A covered file stays covered if it is
-    \\hard-linked or moved elsewhere, until it is deleted or fanguard
-    \\stops. Files linked or moved in are followed a moment after they
-    \\arrive, and only with Linux 5.9+ and CAP_DAC_READ_SEARCH.
+    \\
+++ follows ++
+    \\
     \\
     \\Watched files are grouped into profiles. The configuration file
     \\names them; a PATH on the command line belongs to profile
@@ -38,8 +65,8 @@ pub const usage =
     \\                       FILE must be root's, and writable only by root
     \\  -a, --approver PROG  approval program (absolute path)
     \\                       default:
-++ " " ++ c.DEFAULT_APPROVER ++ "\n" ++
-    \\  -u, --user USER      run the approver as USER (needed for a GUI dialog)
+++ " " ++ c.DEFAULT_APPROVER ++ "\n" ++ user_option ++
+    \\
     \\  -t, --timeout SEC    deny if no answer within SEC seconds (default 30)
     \\  -c, --cache SEC      reuse a denial for the same process+file
     \\                       for SEC seconds (default 5, 0 = off); an
@@ -47,7 +74,9 @@ pub const usage =
     \\  -r, --recursive      also watch every subdirectory, including
     \\                       ones added later
     \\  -d, --dongle DEV     serial device of the fanguard dongle (required),
-    \\                       e.g. /dev/serial/by-id/usb-Baochip_...
+    \\                       e.g.
+++ " " ++ dongle_example ++
+    \\
     \\  -k, --key-dir DIR    where PROFILE.pub, the public key of each
     \\                       profile's dongle key, is kept (absolute path)
     \\                       default:

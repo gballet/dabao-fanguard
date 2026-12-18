@@ -7,6 +7,11 @@ description = "fanguard dongle: protocol, button logic and signing, without hard
 [dependencies]
 # Same version as xous-core's Cargo.lock; no default features, so no other crates.
 ed25519-compact = { version = "1", default-features = false }
+# The post-quantum half of each approval: SLH-DSA-SHA2-128f (FIPS 205), and
+# SHA-512 to derive its key from the profile's seed. slh-dsa 0.2.0 is added to
+# xous-core's Cargo.lock by ../xous-core.patch; sha2 is there already.
+slh-dsa = { version = "0.2", default-features = false }
+sha2 = { version = "0.11", default-features = false }
 
 [features]
 # The hardware models (`sim`) and the simulator; the firmware leaves it off.

@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 use fanguard_dongle_core::display::{I2cWrite, SCREEN_HEIGHT};
 use fanguard_dongle_core::screen::Screen;
 use fanguard_dongle_core::sim::ssd1306::{Nack, Ssd1306};
-use fanguard_dongle_core::{next_wait, parse_hex, push_hex, Dongle, PROFILES};
+use fanguard_dongle_core::{next_wait, parse_hex, push_hex, Dongle, Signer, PROFILES, SIGNER_STACK};
 
 const SAMPLE: Duration = Duration::from_millis(10);
 
@@ -173,6 +173,9 @@ fn main() -> std::io::Result<()> {
         }
     });
 
+    // As on the board: the SLH-DSA signatures are made on a thread of their
+    // own.
+    let signer = Signer::start(SIGNER_STACK)?;
     let start = Instant::now();
     let mut stdout = std::io::stdout();
     loop {
@@ -194,6 +197,7 @@ fn main() -> std::io::Result<()> {
         if let Some(bytes) = received {
             reply.push_str(&dongle.receive(&bytes, now_ms));
         }
+        signer.turn(&mut dongle);
         reply.push_str(&dongle.tick(button_down(button_file), now_ms));
         if !reply.is_empty() {
             stdout.write_all(reply.as_bytes())?;

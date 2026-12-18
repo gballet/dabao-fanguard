@@ -10,6 +10,14 @@
 //! The protocol, the button logic, the signature and the screen's driver are
 //! in fanguard-dongle-core; this file connects them to USB serial, the pin,
 //! the I2C bus, the key slots and the random number generator.
+//!
+//! With the `bench` feature, bench.rs runs instead: it measures what an
+//! approval costs on the board, and uses little of what is here.
+
+#![cfg_attr(feature = "bench", allow(dead_code, unused_imports))]
+
+#[cfg(feature = "bench")]
+mod bench;
 
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -18,7 +26,7 @@ use bao1x_api::iox::IoxHal;
 use bao1x_api::{I2cApi, I2cResult, IoGpio, IoSetup, IoxDir, IoxEnable, IoxFunction, IoxPort, IoxValue};
 use fanguard_dongle_core::display::I2cWrite;
 use fanguard_dongle_core::screen::Screen;
-use fanguard_dongle_core::{next_wait, Dongle, PROFILES};
+use fanguard_dongle_core::{next_wait, Dongle, Signer, PROFILES, SIGNER_STACK};
 use usb_bao1x::UsbHid;
 
 const BUTTON_PORT: IoxPort = IoxPort::PB;
@@ -52,15 +60,36 @@ fn load_or_create_seed(xns: &xous_names::XousNames, profile: usize) -> [u8; 32] 
     seed
 }
 
-fn send(usb: &UsbHid, reply: &str) {
-    let mut rest = reply.as_bytes();
-    while !rest.is_empty() {
-        match usb.serial_send(rest) {
-            // 0: no host is listening; there is nobody to tell.
-            Ok(0) | Err(_) => return,
-            Ok(n) => rest = &rest[n..],
+/// The most that `send` hands to USB serial at once: less than a packet (512
+/// bytes at high speed), so that it goes out as one.
+const SEND_PIECE: usize = 511;
+/// How long `send` leaves the host to fetch a piece before the next one.
+const SEND_PAUSE: Duration = Duration::from_millis(1);
+
+/// Sends `reply` a piece at a time and returns how many bytes of it were
+/// sent. xous-core's USB driver has room for one packet of the serial port's
+/// output and takes the next one whether or not the host has fetched that:
+/// an approval, 56 KB, handed over in one go arrived with nearly a third of
+/// its packets twice, and the daemon refused it.
+fn send(usb: &UsbHid, reply: &str) -> usize {
+    let mut sent = 0;
+    for piece in reply.as_bytes().chunks(SEND_PIECE) {
+        if sent != 0 {
+            std::thread::sleep(SEND_PAUSE);
+        }
+        let mut rest = piece;
+        while !rest.is_empty() {
+            match usb.serial_send(rest) {
+                // 0: no host is listening; there is nobody to tell.
+                Ok(0) | Err(_) => return sent,
+                Ok(n) => {
+                    rest = &rest[n..];
+                    sent += n;
+                }
+            }
         }
     }
+    sent
 }
 
 /// I2C bus 0, through the I2C server of the HAL service, which has set up
@@ -92,6 +121,10 @@ impl I2cWrite for I2cBus {
     }
 }
 
+#[cfg(feature = "bench")]
+fn main() -> ! { bench::main() }
+
+#[cfg(not(feature = "bench"))]
 fn main() -> ! {
     log_server::init_wait().unwrap();
     log::set_max_level(log::LevelFilter::Info);
@@ -127,6 +160,9 @@ fn main() -> ! {
         }
     });
 
+    // SLH-DSA signatures take long to make: on a thread of their own, so
+    // the button and the host are attended to meanwhile.
+    let signer = Signer::start(SIGNER_STACK).expect("cannot start the signing thread");
     let usb = UsbHid::new();
     let start = Instant::now();
     let mut screen = Screen::new(I2cBus(bao1x_hal::i2c::I2c::new()), 0);
@@ -151,6 +187,7 @@ fn main() -> ! {
         if let Some(text) = received {
             reply.push_str(&dongle.receive(text.as_bytes(), now_ms));
         }
+        signer.turn(&mut dongle);
         if dongle.is_armed() {
             let pressed = iox.get_gpio_pin_value(BUTTON_PORT, BUTTON_PIN) == IoxValue::Low;
             reply.push_str(&dongle.tick(pressed, now_ms));
