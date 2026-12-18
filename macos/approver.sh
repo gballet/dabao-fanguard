@@ -83,6 +83,7 @@ title="fanguard: access request"
 msg="$msg
 
 On your fanguard dongle, hold the button down for 2 seconds to allow, with its \"$profile\" key.
+If its screen shows a warning, or it has no screen, hold it for 5 seconds.
 A short press denies."
 if ! desktop; then
 	# No screen to show a dialog on: the button still works.
