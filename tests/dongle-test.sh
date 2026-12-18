@@ -18,7 +18,10 @@
 # folder office). The test approver never denies, except where a check below
 # says so. So an access succeeds exactly when the simulated button is held
 # down for 2 seconds and the key that signs is the one enrolled for the file's
-# profile; a shorter press denies. fanguard runs with its default decision
+# profile; a shorter press denies. A request that the dongle warns of takes 5
+# seconds: the third file in a row, or one denied just before. Most requests
+# here are such, so the checks hold the button down for longer than that, but
+# for those about the time it takes. fanguard runs with its default decision
 # cache, which must not let a press count twice.
 
 set -u
@@ -44,6 +47,7 @@ echo SECRET-refused >"$D/refused"
 echo SECRET-snoop >"$D/snoop"
 echo SECRET-late >"$D/late"
 echo SECRET-short >"$D/id" # a path that fits the dongle's screen
+echo SECRET-one >"$D/one"
 cp /bin/echo "$D/say"
 printf '#!/bin/sh\necho script-ran\n' >"$D/run.sh"
 chmod 755 "$D/run.sh"
@@ -102,25 +106,42 @@ start_sim() { # name [open]: the dongle with keys $W/NAME.seed appears as $W/NAM
 	exit 2
 }
 stop_sim() { kill $SIM_PID 2>/dev/null; wait $SIM_PID 2>/dev/null; }
+requests() { grep -c 'request: ' "$log" 2>/dev/null; } # logged so far by fanguard
+# A press that starts before the request does not count, and a slow machine
+# takes its time to get there: unless the first wait is 0, it starts once
+# fanguard has logged the next request (or, without one, after 4 seconds).
+log=
 button() { # name, then pairs of seconds: wait, hold down
 	name=$1
 	shift
-	(while [ $# -ge 2 ]; do
+	asked=$(requests)
+	(if [ -n "$log" ] && [ "$1" != 0 ]; then
+		for _ in $(seq 40); do
+			[ "$(requests)" -gt "$asked" ] && break
+			sleep 0.1
+		done
+	fi
+	while [ $# -ge 2 ]; do
 		sleep "$1"; echo 1 >"$W/$name.button"
 		sleep "$2"; echo 0 >"$W/$name.button"
 		shift 2
 	done) &
 	PRESS_PID=$!
 }
-hold() { button "$1" "$2" 2.4; } # name, seconds from now: long enough to approve
-tap() { button "$1" "$2" 0.3; }  # name, seconds from now: a short press
+# name, seconds from now:
+hold() { button "$1" "$2" 5.4; }       # long enough to approve, warning or not
+hold_short() { button "$1" "$2" 2.4; } # long enough only without a warning
+tap() { button "$1" "$2" 0.3; }        # a short press
 # The picture of a dongle that is asked, as the daemon asks, to sign with the
 # key for "personal" and to show this path (none if empty): $W/ref.screen.
+# With several paths, it is asked for each in turn, and shows the last.
 ref_screen() {
 	echo 0 >"$W/ref.button"
-	(printf 'FG2 SIGN personal %064d %s\n' 0 "$(printf %s "$1" | od -An -v -tx1 | tr -d ' \n')"
-		sleep 0.5) | "$DONGLE_SIM" "$W/ref.seed" "$W/ref.button" "$W/ref.screen" |
-		grep -q '^FG2 ARMED '
+	(for path in "$@"; do
+		printf 'FG2 SIGN personal %064d %s\n' 0 "$(printf %s "$path" | od -An -v -tx1 | tr -d ' \n')"
+	done
+		sleep 0.5) | "$DONGLE_SIM" "$W/ref.seed" "$W/ref.button" "$W/ref.screen" >"$W/ref.out"
+	[ "$(grep -c '^FG2 ARMED ' "$W/ref.out")" -eq $# ]
 }
 path_row() { sed -n '18,21p' "$1"; } # of a picture: y 32 to 39, where the path is written
 lit() { grep -qE '▀|▄|█'; }          # stdin: rows of a picture, with a pixel that is on
@@ -133,7 +154,7 @@ shows_ref() { # name: that dongle's screen comes to show the picture in $W/ref.s
 }
 start() { # log name, dongle name, key directory
 	log=$W/$1.log
-	"$FANGUARD" -a $APPROVER -t 6 --dongle "$W/$2.tty" --key-dir "$W/$3" \
+	"$FANGUARD" -a $APPROVER -t 9 --dongle "$W/$2.tty" --key-dir "$W/$3" \
 		--config "$W/protected.json" 2>"$log" &
 	FPID=$!
 	for _ in $(seq 25); do
@@ -168,7 +189,7 @@ denied() { # name, command...: fanguard must refuse
 denied_at_once() { # as denied, and well before the time is up
 	t0=$(date +%s%N)
 	denied "$@"
-	[ $((($(date +%s%N) - t0) / 1000000)) -lt 3000 ] || fail "$1: only when the time was up"
+	[ $((($(date +%s%N) - t0) / 1000000)) -lt 5000 ] || fail "$1: only when the time was up"
 }
 
 # ---- enrolling: the key of each profile, confirmed by holding the button
@@ -223,8 +244,8 @@ fi
 # ---- approving and denying
 start_sim a
 start approve a keys
-hold a 0.5
-allowed "holding the button down allows" SECRET-vault as_user cat "$D/secret"
+hold_short a 0.5
+allowed "holding the button down for 2 seconds allows" SECRET-vault as_user cat "$D/secret"
 wait $PRESS_PID
 
 # While a request waits, the dongle's screen shows the path of the file in a
@@ -289,7 +310,7 @@ as_user cat "$D/late" >"$W/late.out" 2>&1 &
 LATE_PID=$!
 sleep 1
 kill -STOP $FPID
-echo 1 >"$W/a.button"; sleep 2.4; echo 0 >"$W/a.button"
+echo 1 >"$W/a.button"; sleep 5.4; echo 0 >"$W/a.button"
 touch "$W/deny-now"
 sleep 0.5
 kill -CONT $FPID
@@ -316,7 +337,7 @@ buffered() { # file to read
 	kill -STOP $FPID
 	kill -CONT $SIM_PID
 	sleep 0.3
-	echo 1 >"$W/a.button"; sleep 2.4; echo 0 >"$W/a.button"
+	echo 1 >"$W/a.button"; sleep 5.4; echo 0 >"$W/a.button"
 	sleep 0.3
 	kill -CONT $FPID
 	wait $BUF_PID
@@ -357,7 +378,7 @@ sleep 0.5
 hold a 0.5
 denied "one press does not allow a file of two profiles" as_user cat "$D/moved"
 wait $PRESS_PID
-button a 0.5 2.4 1 2.4
+button a 0.5 5.4 1 5.4
 allowed "... a press for each profile does" SECRET-moved as_user cat "$D/moved"
 wait $PRESS_PID
 if grep -q "request: open $D/moved (profile work)" "$W/approve.log" &&
@@ -366,6 +387,48 @@ if grep -q "request: open $D/moved (profile work)" "$W/approve.log" &&
 else
 	fail "a file of two profiles: not asked for both"
 fi
+
+# ---- warnings. A dongle that has just started remembers no requests.
+stop_sim
+start_sim a
+for file in secret one; do
+	hold_short a 0.5
+	as_user cat "$D/$file" >/dev/null 2>&1 || fail "$file: no warning is due, but 2 seconds did not allow it"
+	wait $PRESS_PID
+done
+if ref_screen "$D/id" && cp "$W/ref.screen" "$W/calm.screen" &&
+	ref_screen "$D/secret" "$D/one" "$D/id" && ! cmp -s "$W/ref.screen" "$W/calm.screen"; then
+	as_user cat "$D/id" >"$W/third.out" 2>&1 &
+	ASK_PID=$!
+	if shows_ref a; then
+		ok "the dongle's screen warns of the third file in a row"
+	else
+		fail "the dongle's screen does not warn of the third file in a row"
+	fi
+	hold_short a 0
+	if wait $ASK_PID || ! grep -q 'Operation not permitted' "$W/third.out"; then
+		fail "the third file in a row: 2 seconds were enough: $(cat "$W/third.out")"
+	else
+		ok "... and 2 seconds do not allow it"
+	fi
+	wait $PRESS_PID
+else
+	fail "the simulator does not draw a warning"
+fi
+hold a 0.5
+allowed "... but 5 seconds do" SECRET-short as_user cat "$D/id"
+wait $PRESS_PID
+stop_sim
+start_sim a
+tap a 0.5
+denied_at_once "a file denied with the button" as_user cat "$D/secret"
+wait $PRESS_PID
+hold_short a 0.5
+denied_at_once "... is not allowed by 2 seconds right after" as_user cat "$D/secret"
+wait $PRESS_PID
+hold a 0.5
+allowed "... but by 5" SECRET-vault as_user cat "$D/secret"
+wait $PRESS_PID
 
 # ---- the dongle goes away and comes back
 stop_sim

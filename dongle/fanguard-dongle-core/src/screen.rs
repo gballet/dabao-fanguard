@@ -6,6 +6,8 @@
 //!   the button is held down. The profile is the dongle's own word on which
 //!   key is asked for; the path is what the daemon said the request is
 //!   about. A path too long for the screen runs through it like a ticker.
+//!   A request that the dongle warns of (see `risk`) says so in a bar across
+//!   the top, and that it takes a longer press.
 //! - Once the request is answered: how, for `RESULT_MS`.
 //! - Otherwise the panel is off, so that it does not wear.
 //!
@@ -15,8 +17,9 @@
 
 use crate::display::{I2cWrite, SCREEN_HEIGHT, SCREEN_WIDTH};
 use crate::frame::{text_width, ticker_round, Frame};
+use crate::risk::Warning;
 use crate::ssd1306::Display;
-use crate::{Dongle, Outcome, Status, APPROVE_PRESS_MS, PROFILES};
+use crate::{Dongle, Outcome, Status, PROFILES, WARNED_PRESS_MS};
 
 pub const READY_MS: u64 = 5_000;
 pub const RESULT_MS: u64 = 2_500;
@@ -27,6 +30,10 @@ const RETRY_MS: u64 = 1_000;
 /// pixels at a time: a full bar takes 31 small writes, not 124.
 const BAR_STEP: usize = 4;
 const BAR_STEPS: u64 = ((SCREEN_WIDTH - 4) / BAR_STEP) as u64;
+
+// What the screen says of a request that it warns of.
+const _: () = assert!(WARNED_PRESS_MS == 5_000);
+const WARNED_HINT: &str = "Hold 5s: yes  Tap: no";
 
 /// Where the path is written. A page of display RAM to itself, so that a
 /// step of the ticker is one write.
@@ -51,7 +58,7 @@ pub enum View {
     /// A request for the key of the profile with this index, with `bar` of
     /// `BAR_STEPS` steps of the bar filled and its path, if it runs as a
     /// ticker, `shift` pixels along.
-    Request { profile: usize, bar: u64, shift: usize },
+    Request { profile: usize, bar: u64, shift: usize, warning: Option<Warning> },
     Result(Outcome),
 }
 
@@ -82,15 +89,23 @@ pub fn render(view: View, path: &str) -> Frame {
             f.text_centred(14, 2, "fanguard");
             f.text_centred(40, 1, "ready");
         }
-        View::Request { profile, bar, shift } => {
-            f.text_centred(0, 1, "Sign with key");
+        View::Request { profile, bar, shift, warning } => {
+            let title = match warning {
+                None => "Sign with key",
+                Some(Warning::ManyFiles) => "! MANY FILES ASKED !",
+                Some(Warning::DeniedBefore) => "! DENIED BEFORE !",
+            };
+            f.text_centred(0, 1, title);
+            if warning.is_some() {
+                f.invert(0, 0, SCREEN_WIDTH, 8);
+            }
             f.text_centred(10, 2, profile_name(profile));
             if runs(path) {
                 f.ticker(PATH_Y, 1, path, shift);
             } else {
                 f.text_centred(PATH_Y, 1, path);
             }
-            f.text_centred(44, 1, "Hold: allow Tap: deny");
+            f.text_centred(44, 1, if warning.is_some() { WARNED_HINT } else { "Hold: allow Tap: deny" });
             f.outline(0, 54, SCREEN_WIDTH, 10);
             f.fill(2, 56, BAR_STEP * bar.min(BAR_STEPS) as usize, 6);
         }
@@ -141,10 +156,10 @@ impl<I: I2cWrite> Screen<I> {
             self.note = Some((View::Result(outcome), now_ms + RESULT_MS));
         }
         let (view, request, path) = match dongle.status(now_ms) {
-            Status::Waiting { request, profile, path, waited_ms, held_ms } => {
+            Status::Waiting { request, profile, path, warning, waited_ms, held_ms, approve_ms } => {
                 self.note = None;
-                let bar = held_ms.map_or(0, |held| held * BAR_STEPS / APPROVE_PRESS_MS);
-                (View::Request { profile, bar, shift: path_shift(path, waited_ms) }, request, path)
+                let bar = held_ms.map_or(0, |held| held * BAR_STEPS / approve_ms);
+                (View::Request { profile, bar, shift: path_shift(path, waited_ms), warning }, request, path)
             }
             Status::Idle => {
                 self.note = self.note.filter(|&(_, until)| now_ms < until);
@@ -244,7 +259,7 @@ mod tests {
             views.push(View::Result(outcome));
         }
         for profile in 0..PROFILES.len() {
-            views.extend((0..=BAR_STEPS).map(|bar| View::Request { profile, bar, shift: 0 }));
+            views.extend((0..=BAR_STEPS).map(|bar| View::Request { profile, bar, shift: 0, warning: None }));
         }
         Some(views.into_iter().find(|&view| shows(s, view, "")).expect("the panel shows none of the views"))
     }
@@ -263,7 +278,7 @@ mod tests {
 
     #[test]
     fn an_unknown_profile_does_not_panic_when_rendered() {
-        let _ = render(View::Request { profile: PROFILES.len(), bar: 0, shift: 0 }, "");
+        let _ = render(View::Request { profile: PROFILES.len(), bar: 0, shift: 0, warning: None }, "");
         let _ = render(View::Result(Outcome::Signed(PROFILES.len())), "");
     }
 
@@ -286,11 +301,13 @@ mod tests {
         let mut t = READY_MS + 1000;
         d.receive(SIGN, t);
         assert_eq!(s.update(&mut d, t), None);
-        assert_eq!(on_panel(&s), Some(View::Request { profile: 1, bar: 0, shift: 0 }));
+        assert_eq!(on_panel(&s), Some(View::Request { profile: 1, bar: 0, shift: 0, warning: None }));
 
         sample(&mut d, &mut s, &mut t, false, 100);
         sample(&mut d, &mut s, &mut t, true, 1000);
-        let Some(View::Request { profile: 1, bar, shift: 0 }) = on_panel(&s) else { panic!("{:?}", on_panel(&s)) };
+        let Some(View::Request { profile: 1, bar, shift: 0, warning: None }) = on_panel(&s) else {
+            panic!("{:?}", on_panel(&s))
+        };
         assert!((BAR_STEPS / 2 - 1..=BAR_STEPS / 2).contains(&bar), "bar at {bar} of {BAR_STEPS} after half the time");
 
         let reply = sample(&mut d, &mut s, &mut t, true, 1100);
@@ -310,7 +327,7 @@ mod tests {
         let mut t = 0;
         d.receive(&sign(SHORT_PATH), t);
         s.update(&mut d, t);
-        let view = View::Request { profile: 1, bar: 0, shift: 0 };
+        let view = View::Request { profile: 1, bar: 0, shift: 0, warning: None };
         assert!(shows(&s, view, SHORT_PATH));
         assert!(!shows(&s, view, ""), "the path is not on the panel");
 
@@ -320,7 +337,7 @@ mod tests {
 
     #[test]
     fn a_path_too_long_for_the_screen_runs_through_it_round_after_round() {
-        let at = |shift| View::Request { profile: 1, bar: 0, shift };
+        let at = |shift| View::Request { profile: 1, bar: 0, shift, warning: None };
         let (mut d, mut s) = setup(true);
         let mut t = 0;
         d.receive(&sign(LONG_PATH), t);
@@ -347,7 +364,7 @@ mod tests {
         let (mut d, mut s) = setup(true);
         d.receive(&sign("/a"), 0);
         s.update(&mut d, 0);
-        let view = View::Request { profile: 1, bar: 0, shift: 0 };
+        let view = View::Request { profile: 1, bar: 0, shift: 0, warning: None };
         assert!(shows(&s, view, "/a"));
 
         // The next request arrives right behind the end of this one, and
@@ -357,6 +374,37 @@ mod tests {
         d.receive(&lines, 0);
         s.update(&mut d, 0);
         assert!(shows(&s, view, "/b"));
+    }
+
+    #[test]
+    fn a_warning_is_shown_and_the_bar_takes_the_longer_press_to_fill() {
+        let (mut d, mut s) = setup(true);
+        let mut t = 0;
+        for path in ["/a", "/b", "/c"] {
+            d.receive(&sign(path), t);
+            sample(&mut d, &mut s, &mut t, false, 100);
+        }
+        let at = |bar, warning| View::Request { profile: 1, bar, shift: 0, warning };
+        assert!(shows(&s, at(0, Some(Warning::ManyFiles)), "/c"));
+        assert!(!shows(&s, at(0, None), "/c"));
+
+        // half the longer time is up: half the bar
+        sample(&mut d, &mut s, &mut t, true, WARNED_PRESS_MS / 2 + 10);
+        assert!(shows(&s, at(BAR_STEPS / 2, Some(Warning::ManyFiles)), "/c"));
+
+        // let go: denied, and the next time the warning is about that
+        sample(&mut d, &mut s, &mut t, false, 100);
+        assert_eq!(on_panel(&s), Some(View::Result(Outcome::Refused)));
+        d.receive(&sign("/c"), t);
+        s.update(&mut d, t);
+        assert!(shows(&s, at(0, Some(Warning::DeniedBefore)), "/c"));
+    }
+
+    #[test]
+    fn the_lines_of_a_warning_fit_the_screen() {
+        for line in ["! MANY FILES ASKED !", "! DENIED BEFORE !", WARNED_HINT] {
+            assert!(text_width(1, line) <= SCREEN_WIDTH, "{line}");
+        }
     }
 
     #[test]
@@ -384,7 +432,7 @@ mod tests {
         s.update(&mut d, t);
         d.receive(b"FG2 SIGN personal ff0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f\n", t);
         s.update(&mut d, t);
-        assert_eq!(on_panel(&s), Some(View::Request { profile: 0, bar: 0, shift: 0 }));
+        assert_eq!(on_panel(&s), Some(View::Request { profile: 0, bar: 0, shift: 0, warning: None }));
     }
 
     #[test]
@@ -404,7 +452,7 @@ mod tests {
         d.receive(SIGN, t);
         s.update(&mut d, t);
         assert!(s.works());
-        assert_eq!(on_panel(&s), Some(View::Request { profile: 1, bar: 0, shift: 0 }));
+        assert_eq!(on_panel(&s), Some(View::Request { profile: 1, bar: 0, shift: 0, warning: None }));
     }
 
     #[test]

@@ -94,7 +94,8 @@ done
 chmod 600 "$(readlink -f "$G/tty")"
 DONGLE="-d $G/tty -k $G/keys"
 
-# For root, the approver holds the button down for 2.3 seconds, as a user
+# For root, the approver holds the button down for 5.3 seconds (2 are enough
+# but for what the dongle warns of, such as many files in a row), as a user
 # would: from a session of its own, since fanguard kills the approver once
 # the signature is in, and one press at a time, each released before the
 # next starts. Everyone else is denied. A warning about paths that are not
@@ -111,7 +112,7 @@ fi
 [ "\$FANGUARD_PROFILE" != "\$(cat "$LOG-deny-profile" 2>/dev/null)" ] || exit 1
 printf '%s\n' "\$req" | grep -qx 'uid=0' || exit 1
 setsid flock "$G/button.lock" sh -c \
-	'sleep 0.3; echo 1 >"$G/button"; sleep 2.3; echo 0 >"$G/button"' </dev/null >/dev/null 2>&1 &
+	'sleep 0.3; echo 1 >"$G/button"; sleep 5.3; echo 0 >"$G/button"' </dev/null >/dev/null 2>&1 &
 exit 0
 EOF
 chmod 755 $APPROVER
@@ -126,7 +127,7 @@ FPID=
 start() { # log name, fanguard arguments; $WRAP may prefix the command
 	log=$LOG-$1.log
 	shift
-	${WRAP-} "$FANGUARD" -a $APPROVER -t 5 -c 0 $DONGLE "$@" 2>"$log" &
+	${WRAP-} "$FANGUARD" -a $APPROVER -t 9 -c 0 $DONGLE "$@" 2>"$log" &
 	FPID=$!
 	for _ in $(seq 25); do
 		grep -q 'mark(s) active' "$log" 2>/dev/null && return

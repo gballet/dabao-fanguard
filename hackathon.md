@@ -52,6 +52,10 @@ computer. That read is where Fanguard stands.
   programs, and the signature covers that path: it allows the file that was
   on the screen and no other. A YubiKey's touch confirms "something"; it has
   no screen to say what.
+- **The dongle warns of a credential sweep.** When several different files are
+  asked for back to back, or one that was just denied, the dongle says so on
+  its screen and takes a 5-second press instead of 2. It works this out on the
+  board, from two fixed rules. A warning can only make approving harder.
 - **One press, one access.** Holding the button for 2 seconds signs one
   request; a tap denies it. Malware cannot press a button.
 
@@ -231,6 +235,8 @@ simulator and nobody pressing the button.
 - The dongle signs the path it shows, but that this is the file being opened
   is the daemon's word. The daemon runs as root; Fanguard does not defend
   against root.
+- The warning on the dongle is a hint: malware that waits 10 seconds between
+  files gets none.
 - Every open takes a press, and one `ssh` or `git push` can open several
   files.
 - On older kernels (Linux 6.1 tested), an overlay in a user namespace gets

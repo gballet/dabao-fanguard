@@ -53,6 +53,7 @@
 //!
 //! The button answers one request per press. Holding it down for
 //! `APPROVE_PRESS_MS` approves: the dongle signs. Letting go sooner denies.
+//! A request that the dongle warns of (see `risk`) takes `WARNED_PRESS_MS`.
 //! The press must start after the request arrived: a button that is already
 //! down when `SIGN` comes in means nothing, neither while it stays down nor
 //! when it comes up; it counts once it has been released and pressed again.
@@ -63,6 +64,8 @@ use std::time::Duration;
 use ed25519_compact::{KeyPair, Seed};
 use sha2::{Digest, Sha512};
 use slh_dsa::{Sha2_128f, SigningKey};
+
+use crate::risk::{History, Warning};
 
 /// Prefix of every signed message.
 pub const CONTEXT: &[u8] = b"fanguard-approval-v1\0";
@@ -79,6 +82,8 @@ const PQ_SEED_CONTEXT: &[u8] = b"fanguard-slh-dsa-seed-v1\0";
 pub const PROFILES: [&str; 2] = ["personal", "work"];
 /// The button must be held down for this long to approve.
 pub const APPROVE_PRESS_MS: u64 = 2000;
+/// The same, for a request that the dongle warns of.
+pub const WARNED_PRESS_MS: u64 = 5000;
 /// A change of the button's pin counts once it has lasted this long, so that
 /// contact bounce neither starts nor ends a press.
 pub const DEBOUNCE_MS: u64 = 30;
@@ -107,6 +112,8 @@ struct Armed {
     path: Vec<u8>,
     /// The path as the screen shows it, in printable ASCII.
     shown: String,
+    /// What the screen warns of, if anything.
+    warning: Option<Warning>,
     since_ms: u64,
     deadline_ms: u64,
     /// The button is down, bounce filtered out. Taken to be down when the
@@ -176,12 +183,16 @@ pub enum Status<'a> {
         profile: usize,
         /// The path of the file, in printable ASCII; empty if not known.
         path: &'a str,
+        /// What to warn of, if anything.
+        warning: Option<Warning>,
         /// How long the request has been waiting.
         waited_ms: u64,
         /// How long the press that will answer it has lasted, if one is
-        /// under way; `APPROVE_PRESS_MS` once one has approved it, while
+        /// under way; `approve_ms` once one has approved it, while
         /// its signature is still being made.
         held_ms: Option<u64>,
+        /// How long it must last to approve.
+        approve_ms: u64,
     },
 }
 
@@ -204,6 +215,7 @@ pub struct Dongle {
     /// The current line is too long; drop bytes until the next newline.
     overflow: bool,
     armed: Option<Armed>,
+    history: History,
     /// How many requests have been armed.
     requests: u32,
     /// How the last request ended, until `take_outcome` fetches it.
@@ -225,6 +237,7 @@ impl Dongle {
             line: Vec::with_capacity(MAX_LINE),
             overflow: false,
             armed: None,
+            history: History::default(),
             requests: 0,
             outcome: None,
         }
@@ -269,12 +282,14 @@ impl Dongle {
                 request: a.request,
                 profile: a.profile,
                 path: &a.shown,
+                warning: a.warning,
                 waited_ms: now_ms.saturating_sub(a.since_ms),
                 held_ms: if a.approved {
-                    Some(APPROVE_PRESS_MS)
+                    Some(approve_ms(a.warning))
                 } else {
                     a.pressed_ms.map(|since| now_ms.saturating_sub(since))
                 },
+                approve_ms: approve_ms(a.warning),
             },
         }
     }
@@ -313,6 +328,7 @@ impl Dongle {
         let Some(armed) = self.armed.as_mut() else { return out };
         if now_ms >= armed.deadline_ms {
             deny(&mut out, &armed.digest, "timeout");
+            self.history.ended(now_ms);
             self.armed = None;
             self.outcome = Some(Outcome::TimedOut);
             return out;
@@ -330,6 +346,8 @@ impl Dongle {
                     } else if armed.pressed_ms.is_some() {
                         // let go before the time to approve was up
                         deny(&mut out, &armed.digest, "button");
+                        self.history.ended(now_ms);
+                        self.history.denied(&armed.path, now_ms);
                         self.armed = None;
                         self.outcome = Some(Outcome::Refused);
                         return out;
@@ -338,7 +356,7 @@ impl Dongle {
             }
             // `pressed`, too: time during which the button may already be
             // coming up does not count towards an approval.
-            armed.approved = pressed && armed.pressed_ms.is_some_and(|since| now_ms - since >= APPROVE_PRESS_MS);
+            armed.approved = pressed && armed.pressed_ms.is_some_and(|since| now_ms - since >= approve_ms(armed.warning));
         }
         if armed.approved {
             let msg = armed.message();
@@ -361,6 +379,7 @@ impl Dongle {
             out.push(' ');
             push_hex(&mut out, &sig[..]);
             out.push('\n');
+            self.history.ended(now_ms);
             self.outcome = Some(Outcome::Signed(armed.profile));
             self.armed = None;
         }
@@ -406,6 +425,7 @@ impl Dongle {
                     other => {
                         if let Some(old) = other {
                             deny(out, &old.digest, "replaced");
+                            self.history.ended(now_ms);
                         }
                         self.outcome = None;
                         self.requests = self.requests.wrapping_add(1);
@@ -414,6 +434,7 @@ impl Dongle {
                             profile: p,
                             digest,
                             shown: printable(&path),
+                            warning: self.history.asked(&path, now_ms),
                             path,
                             since_ms: now_ms,
                             deadline_ms: now_ms + ARM_TIMEOUT_MS,
@@ -432,6 +453,7 @@ impl Dongle {
             (Some("CANCEL"), None, None, None, None) => match self.armed.take() {
                 Some(a) => {
                     deny(out, &a.digest, "cancelled");
+                    self.history.ended(now_ms);
                     self.outcome = Some(Outcome::Cancelled);
                 }
                 None => out.push_str("FG2 ERR nothing to cancel\n"),
@@ -439,6 +461,11 @@ impl Dongle {
             _ => out.push_str("FG2 ERR unknown command\n"),
         }
     }
+}
+
+/// How long the button must be held down to approve.
+fn approve_ms(warning: Option<Warning>) -> u64 {
+    if warning.is_some() { WARNED_PRESS_MS } else { APPROVE_PRESS_MS }
 }
 
 /// How long a loop may wait before it must call `tick` and the screen's
@@ -559,9 +586,10 @@ pub fn parse_hex<const N: usize>(hex: &str) -> Option<[u8; N]> {
 }
 
 /// The screen: the I2C interface to it, the picture, the controller's driver
-/// and what is shown when.
+/// and what is shown when. `risk` decides which requests it warns of.
 pub mod display;
 pub mod frame;
+pub mod risk;
 pub mod screen;
 pub mod ssd1306;
 /// Models of the board's hardware, for the simulator and the tests; never
@@ -862,6 +890,78 @@ mod tests {
     const KAT_PATH: &str = "2f686f6d652f6d652f2e7373682f69645f65643235353139";
     const KAT_PATH_SIG: &str = "a95c1fd405f8db78773a0c902ca4b392cb23979c42ed35dfef9cd16cdf169e6e\
                                 dd09d96e900dbb9d1bc6240b0a704f108cc0756073db4f599c993511df281b05";
+
+    /// Asks for a signature for this file, with a digest of its own.
+    fn ask(d: &mut Dongle, path: &str, t: u64) {
+        let mut line = format!("FG2 SIGN personal {D1} ");
+        push_hex(&mut line, path.as_bytes());
+        line.push('\n');
+        assert!(d.receive(line.as_bytes(), t).ends_with(&format!("FG2 ARMED {D1}\n")));
+    }
+
+    fn warning(d: &Dongle) -> Option<Warning> {
+        let Status::Waiting { warning, approve_ms, .. } = d.status(0) else { panic!("no request is waiting") };
+        assert_eq!(approve_ms, if warning.is_some() { WARNED_PRESS_MS } else { APPROVE_PRESS_MS });
+        warning
+    }
+
+    #[test]
+    fn the_third_file_in_a_row_takes_a_longer_press() {
+        let mut d = Dongle::new(SEEDS);
+        let mut t = 0;
+        for path in ["/a", "/b"] {
+            ask(&mut d, path, t);
+            assert_eq!(warning(&d), None);
+            assert!(hold(&mut d, t).contains("\nFG2 SIG "));
+            t += 3_000;
+        }
+        ask(&mut d, "/c", t);
+        assert_eq!(warning(&d), Some(Warning::ManyFiles));
+        // the host repeating itself changes nothing
+        ask(&mut d, "/c", t);
+        assert_eq!(warning(&d), Some(Warning::ManyFiles));
+        // the usual press is too short now, and so denies
+        assert_eq!(press(&mut d, t, WARNED_PRESS_MS - 10), format!("FG2 DENY {D1} button\n"));
+
+        t += 6_000;
+        ask(&mut d, "/d", t);
+        assert_eq!(warning(&d), Some(Warning::ManyFiles));
+        let reply = press(&mut d, t, WARNED_PRESS_MS + 100);
+        assert!(verify_path(&d, 0, D1, b"/d", &reply, CONTEXT));
+    }
+
+    #[test]
+    fn files_that_the_host_takes_back_or_replaces_count_as_well() {
+        let mut d = Dongle::new(SEEDS);
+        ask(&mut d, "/a", 0);
+        d.receive(b"FG2 CANCEL\n", 60_000);
+        ask(&mut d, "/b", 60_001);
+        ask(&mut d, "/c", 110_000);
+        assert_eq!(warning(&d), Some(Warning::ManyFiles));
+        // one that timed out, too: the run goes on from its end
+        d.tick(false, 110_000 + ARM_TIMEOUT_MS);
+        ask(&mut d, "/d", 110_001 + ARM_TIMEOUT_MS);
+        assert_eq!(warning(&d), Some(Warning::ManyFiles));
+    }
+
+    #[test]
+    fn a_file_denied_with_the_button_takes_a_longer_press() {
+        let mut d = Dongle::new(SEEDS);
+        ask(&mut d, "/a", 0);
+        assert!(tap(&mut d, 0).starts_with("FG2 DENY "));
+        ask(&mut d, "/b", 1_000);
+        assert_eq!(warning(&d), None);
+        ask(&mut d, "/a", 1_100);
+        assert_eq!(warning(&d), Some(Warning::DeniedBefore));
+        assert!(hold(&mut d, 1_100).starts_with("FG2 DENY "));
+
+        // the host giving up is not the user denying
+        let mut d = Dongle::new(SEEDS);
+        ask(&mut d, "/a", 0);
+        d.receive(b"FG2 CANCEL\n", 100);
+        ask(&mut d, "/a", 200);
+        assert_eq!(warning(&d), None);
+    }
 
     #[test]
     fn a_short_press_denies() {
