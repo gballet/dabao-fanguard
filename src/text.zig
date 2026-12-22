@@ -172,9 +172,13 @@ fn writeRequest(w: *std.Io.Writer, r: Request) std.Io.Writer.Error!void {
 
 // ------------------------------------------------------------ C exports
 
+fn span(ptr: [*c]const u8, len: usize) []const u8 {
+    if (len == 0) return &.{};
+    return ptr[0..len];
+}
+
 fn slice(s: c.struct_fg_str) []const u8 {
-    if (s.len == 0) return &.{};
-    return s.ptr[0..s.len];
+    return span(s.ptr, s.len);
 }
 
 fn str(s: []const u8) c.struct_fg_str {
@@ -223,14 +227,14 @@ export fn fg_build_request(req: [*c]const c.struct_fg_request, out: [*c]u8, cap:
     if (cap == 0) return 0;
     const r = req.*;
     const built = buildRequest(.{
-        .nonce = slice(r.nonce),
+        .nonce = span(r.nonce, r.nonce_len),
         .time = r.time,
-        .host = slice(r.host),
-        .profile = slice(r.profile),
-        .op = slice(r.op),
-        .path = slice(r.path),
-        .comm = slice(r.comm),
-        .exe = slice(r.exe),
+        .host = span(r.host, r.host_len),
+        .profile = span(r.profile, r.profile_len),
+        .op = span(r.op, r.op_len),
+        .path = span(r.path, r.path_len),
+        .comm = span(r.comm, r.comm_len),
+        .exe = span(r.exe, r.exe_len),
         .dev_major = r.dev_major,
         .dev_minor = r.dev_minor,
         .fsid = r.fsid,

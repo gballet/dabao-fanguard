@@ -24,7 +24,7 @@ const sig_len = Ed25519.Signature.encoded_length;
 pub const context = "fanguard-approval-v1\x00";
 /// First word of every line, in both directions; must match the firmware.
 const magic = "FG2";
-const max_line = 256;
+const max_line = c.FG_DONGLE_LINE_MAX;
 
 comptime {
     std.debug.assert(digest_len == c.FG_DIGEST_LEN and pubkey_len == c.FG_PUBKEY_LEN);
@@ -169,9 +169,13 @@ pub fn parsePubkey(text: []const u8) ?[pubkey_len]u8 {
 
 // ------------------------------------------------------------ C exports
 
+fn span(ptr: [*c]const u8, len: usize) []const u8 {
+    if (len == 0) return &.{};
+    return ptr[0..len];
+}
+
 fn slice(s: c.struct_fg_str) []const u8 {
-    if (s.len == 0) return &.{};
-    return s.ptr[0..s.len];
+    return span(s.ptr, s.len);
 }
 
 var lines: Lines = .{};
@@ -240,7 +244,7 @@ export fn fg_dongle_feed(
     bytes: [*c]c.struct_fg_str,
     expect: [*c]const c.struct_fg_dongle_expect,
     pubkey_out: [*c]u8,
-    error_out: [*c]c.struct_fg_str,
+    error_out: [*c]u8,
 ) c.enum_fg_dongle_event {
     var in = slice(bytes.*);
     defer bytes.* = .{ .ptr = in.ptr, .len = in.len };
@@ -248,15 +252,16 @@ export fn fg_dongle_feed(
     const e: Expect = .{
         .digest = if (expect.*.digest != null) expect.*.digest[0..digest_len] else null,
         .pubkey = if (expect.*.pubkey != null) expect.*.pubkey[0..pubkey_len] else null,
-        .path = shortenPath(slice(expect.*.path), &shown),
-        .profile = slice(expect.*.profile),
+        .path = shortenPath(span(expect.*.path, expect.*.path_len), &shown),
+        .profile = span(expect.*.profile, expect.*.profile_len),
     };
     while (lines.next(&in)) |line| {
         const what = classify(line, e, if (pubkey_out != null) pubkey_out[0..pubkey_len] else null);
         if (what == .err) {
-            // `line` is in `lines`, and stays as it is until the next call.
+            // Part of a line, so shorter than max_line: the NUL fits.
             const reason = errorReason(line).?;
-            error_out.* = .{ .ptr = reason.ptr, .len = reason.len };
+            @memcpy(error_out[0..reason.len], reason);
+            error_out[reason.len] = 0;
         }
         if (what != .none) return @intFromEnum(what);
     }
@@ -421,11 +426,13 @@ test "fg_dongle_feed stops at the first event and keeps the rest" {
     const expect: c.struct_fg_dongle_expect = .{
         .digest = &kat_digest,
         .pubkey = &kat_pubkey,
-        .path = .{ .ptr = "", .len = 0 },
-        .profile = .{ .ptr = "work", .len = 4 },
+        .path = "",
+        .path_len = 0,
+        .profile = "work",
+        .profile_len = 4,
     };
     var key: [pubkey_len]u8 = undefined;
-    var reason: c.struct_fg_str = undefined;
+    var reason: [c.FG_DONGLE_LINE_MAX]u8 = undefined;
     try testing.expectEqual(@as(c_uint, c.FG_DONGLE_ARMED), fg_dongle_feed(&bytes, &expect, &key, &reason));
     try testing.expectEqual(@as(c_uint, c.FG_DONGLE_APPROVED), fg_dongle_feed(&bytes, &expect, &key, &reason));
     try testing.expectEqual(@as(c_uint, c.FG_DONGLE_PUBKEY), fg_dongle_feed(&bytes, &expect, &key, &reason));
@@ -436,7 +443,7 @@ test "fg_dongle_feed stops at the first event and keeps the rest" {
     const refusal = "FG2 ERR nothing to cancel\nFG2 ERR unknown command\n";
     bytes = .{ .ptr = refusal.ptr, .len = refusal.len };
     try testing.expectEqual(@as(c_uint, c.FG_DONGLE_ERROR), fg_dongle_feed(&bytes, &expect, &key, &reason));
-    try testing.expectEqualStrings("unknown command", slice(reason));
+    try testing.expectEqualStrings("unknown command", std.mem.sliceTo(&reason, 0));
 
     // Of a path too long for the dongle, the signature covers what the dongle
     // was given: "..." and the end, as in "commands and the key file" below.
@@ -447,8 +454,10 @@ test "fg_dongle_feed stops at the first event and keeps the rest" {
     const for_long: c.struct_fg_dongle_expect = .{
         .digest = &kat_digest,
         .pubkey = &kat_pubkey,
-        .path = .{ .ptr = long, .len = long.len },
-        .profile = .{ .ptr = "", .len = 0 },
+        .path = long,
+        .path_len = long.len,
+        .profile = "",
+        .profile_len = 0,
     };
     bytes = .{ .ptr = signed.ptr, .len = signed.len };
     try testing.expectEqual(@as(c_uint, c.FG_DONGLE_APPROVED), fg_dongle_feed(&bytes, &for_long, &key, &reason));

@@ -74,9 +74,15 @@ fn run(gpa: std.mem.Allocator, o: *const args.Options) error{OutOfMemory}!u8 {
         }
         return 0;
     }
+    // One list of the paths of every profile, which fg_run() gets beside the
+    // profiles; each profile says which part of it is its own. Like the names
+    // and the paths themselves, it is never freed: fanguard.h promises that.
+    var paths: std.ArrayList([*:0]const u8) = .empty;
+    try paths.ensureTotalCapacityPrecise(gpa, profiles.pathCount());
     var list: [c.FG_MAX_PROFILES]c.struct_fg_profile_config = undefined;
     for (profiles.items[0..profiles.len], list[0..profiles.len]) |p, *out| {
-        out.* = .{ .name = p.name.ptr, .paths = @ptrCast(p.paths.items.ptr), .n_paths = p.paths.items.len };
+        out.* = .{ .name = p.name.ptr, .first_path = paths.items.len, .n_paths = p.paths.items.len };
+        paths.appendSliceAssumeCapacity(p.paths.items);
     }
 
     const cfg: c.struct_fg_config = .{
@@ -91,7 +97,7 @@ fn run(gpa: std.mem.Allocator, o: *const args.Options) error{OutOfMemory}!u8 {
         .profiles = &list,
         .n_profiles = profiles.len,
     };
-    return @intCast(c.fg_run(&cfg));
+    return @intCast(c.fg_run(&cfg, @ptrCast(paths.items.ptr), paths.items.len));
 }
 
 pub fn main(init: std.process.Init.Minimal) u8 {

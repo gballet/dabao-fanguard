@@ -5,7 +5,8 @@ executed, and only the button of a hardware dongle can give it: a dialog
 shows what is asked for, but can only deny. It uses fanotify permission
 events, so it runs on Linux, as root.
 
-The event loop and system calls are in C (`src/daemon.c`). The command line,
+The event loop and system calls are in C (`src/daemon.c`), in the subset
+that the [Safe C](#safe-c) compiler shows to be memory safe. The command line,
 the configuration file and every string that comes from outside (`/proc`,
 `readlink()`, kernel event records, the dongle) are parsed in Zig on
 bounds-checked slices (`src/args.zig`, `src/config.zig`, `src/text.zig`,
@@ -19,6 +20,8 @@ zig build -Drelease
 
 It needs Zig 0.16. `-Drelease` builds in ReleaseSafe mode, which keeps Zig's
 bounds checks. The executable is written to `zig-out/bin/dabao-fanguard`.
+With `-Dsafecc`, the C part is compiled by the Safe C compiler, and checked;
+see [Safe C](#safe-c).
 
 ## Run
 
@@ -381,6 +384,54 @@ DABAO_DEMO_ALLOW_REAL_HOME=1 node scripts/credential-scan.js  # real home
 See [`demo/npm-credential-hook/README.md`](demo/npm-credential-hook/README.md)
 for the safe demo, the defence walkthrough, and the caveat that `npm init`
 does not run lifecycle scripts; `npm install` does.
+
+## Safe C
+
+`src/daemon.c` is written in [Safe C](https://safe-c-project.github.io): C
+with a few annotations that say how much memory a pointer reaches
+(`__counted_by`), whether it may be null (`_Nullable`) and who frees what it
+points to (`_Owned`). The Safe C compiler, `safecc`, a fork of Clang, refuses
+the file unless it can show that nothing in it reads or writes out of bounds,
+follows a null pointer, uses memory after it is freed, frees it twice or
+never. What it cannot show while compiling, such as an index known only when
+the daemon runs, it checks then: the daemon stops there, and says where,
+instead of going past the end.
+
+```sh
+zig build -Drelease -Dsafecc             # x86_64 or aarch64, with glibc
+safe-c/safecc -fsyntax-only src/daemon.c # only check
+```
+
+The compiler is a download, pinned by checksum in `safe-c/Containerfile`. It
+runs only inside a container, which has no network and cannot write to the
+checkout; that needs podman (or docker, with `CONTAINER=docker`). The first
+run builds the image.
+
+Without `-Dsafecc`, Zig's own C compiler builds the same file, and
+`src/safec.h`, a copy of the header that comes with `safecc`, turns the
+annotations into nothing. Nothing is checked then, neither when compiling nor
+when the daemon runs. `install.sh` builds that way; to install the checked
+build, build it first and name it:
+
+```sh
+sudo FANGUARD_BIN=zig-out/bin/dabao-fanguard ./install.sh
+```
+
+A check that fails when the daemon runs ends it, like any crash, and the
+protection with it until systemd has started it again: a bug then costs that,
+rather than memory that somebody else chose the contents of.
+
+Safe C takes three things on trust, and each says why where it is:
+
+- what `src/daemon.c` marks `__unsafe`: four small functions around
+  variable arguments (`logmsg`, and the calls of `syscall`, `ioctl` and
+  `execl`), and five around `poll`, `setenv`, `SIG_IGN`, the entry that
+  `getpwnam` returns and the kernel's file handles, for which it has no rule;
+- `safe-c/types/`: what the functions of the C library that the daemon calls
+  reach and return, where glibc's headers do not say, each written from its
+  manual page;
+- in `src/fanguard.h`, the declarations of what is implemented in Zig, and
+  that the names and paths of the configuration last as long as the process.
 
 ## Test
 

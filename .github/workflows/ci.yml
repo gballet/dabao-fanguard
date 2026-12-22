@@ -27,8 +27,11 @@ jobs:
         run: zig build test --summary all
       - name: Build (aarch64)
         run: zig build -Drelease -Dtarget=aarch64-linux-gnu.2.36 --prefix out-aarch64
-      - name: Build (x86_64)
-        run: zig build -Drelease -Dtarget=x86_64-linux-gnu.2.36
+      # With the Safe C compiler, in a container (safe-c/safecc): it refuses
+      # src/daemon.c if it cannot show it memory safe, and the end-to-end
+      # tests below run what it built, with its run-time checks.
+      - name: Build (x86_64, Safe C)
+        run: zig build -Drelease -Dsafecc -Dtarget=x86_64-linux-gnu.2.36
       - uses: actions/upload-artifact@v7
         with:
           name: fanguard-x86_64

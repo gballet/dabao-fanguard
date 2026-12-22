@@ -1,0 +1,43 @@
+# The Safe C compiler (safecc, a fork of Clang: https://safe-c-project.github.io)
+# in a container, so that the downloaded compiler never runs on the host. Use
+# ./safecc.
+#
+# Everything that comes from the network is pinned: the Debian image by
+# digest, the compiler by release and checksum.
+
+ARG DEBIAN_IMAGE=docker.io/library/debian:trixie-slim@sha256:110eb7328fd5fe79e6ffe98b9049db1d444f645f6978f5b3575aefdf998d4dea
+
+# ---- fetch: downloads the compiler ----
+FROM ${DEBIAN_IMAGE} AS fetch
+ARG SAFEC_VERSION=safe-c-v0.5.25
+ARG SAFEC_SHA256_X86_64=902d6ab879e05eb13f149ac84e5c226a95b63653e124588a20df1375ba88bf1f
+ARG SAFEC_SHA256_ARM64=e096f7c3af8b9bbf31ce0b2fe6a1e4d15cee61c714b045a33d5ab456a411bb6f
+
+RUN apt-get update -qq \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/*
+RUN case "$(uname -m)" in \
+        x86_64) plat=linux-x86_64 sum=$SAFEC_SHA256_X86_64 ;; \
+        aarch64) plat=linux-arm64 sum=$SAFEC_SHA256_ARM64 ;; \
+        *) echo "no Safe C release for $(uname -m)" >&2; exit 1 ;; \
+    esac \
+    && curl -fsSL -o /tmp/safe-c.tar.gz \
+        "https://github.com/safe-c-project/safe-c/releases/download/$SAFEC_VERSION/safe-c-$plat.tar.gz" \
+    && echo "$sum  /tmp/safe-c.tar.gz" | sha256sum -c - \
+    && mkdir /opt/safe-c \
+    && tar -xzf /tmp/safe-c.tar.gz -C /opt/safe-c --strip-components=1 \
+    && rm /tmp/safe-c.tar.gz
+
+# ---- safecc: the compiler, and the headers to compile for either machine ----
+# The headers of the C library and of Linux are Debian's packages for cross
+# compiling, in /usr/x86_64-linux-gnu/include and /usr/aarch64-linux-gnu/include
+# whatever the machine that this runs on; ./safecc picks by --target.
+FROM ${DEBIAN_IMAGE} AS safecc
+RUN apt-get update -qq \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+        libc6-dev-amd64-cross linux-libc-dev-amd64-cross \
+        libc6-dev-arm64-cross linux-libc-dev-arm64-cross \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=fetch /opt/safe-c /opt/safe-c
+ENV PATH=/opt/safe-c/bin:$PATH
+WORKDIR /src

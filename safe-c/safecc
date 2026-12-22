@@ -1,0 +1,40 @@
+#!/bin/sh
+# The Safe C compiler (https://safe-c-project.github.io), run in a container:
+# podman, or docker with CONTAINER=docker. The compiler is a download, and
+# this way it never runs on this machine itself; the container has no
+# network, and sees this repository only, which it cannot write to.
+#
+#   safe-c/safecc [--target=x86_64-linux-gnu|aarch64-linux-gnu] ARGUMENTS
+#
+# Paths in the arguments are relative to the top of the repository, and
+# whatever is compiled goes to standard output (-o -):
+#
+#   safe-c/safecc -fsyntax-only src/daemon.c        # only check
+#   safe-c/safecc -O2 -c src/daemon.c -o - > daemon.o
+#
+# `zig build -Dsafecc` does the latter, with the flags in build.zig, and links
+# the result; see "Safe C" in README.md. The first run builds the container
+# image (Containerfile), which downloads the compiler.
+set -eu
+cd "$(dirname "$0")/.."
+c=${CONTAINER:-podman}
+image=fanguard-safecc
+
+target=$(uname -m)-linux-gnu
+for arg in "$@"; do
+	case $arg in --target=*) target=${arg#--target=} ;; esac
+done
+case $target in
+x86_64-linux-gnu | aarch64-linux-gnu) ;;
+*) echo "safecc: no headers for $target; only x86_64-linux-gnu and aarch64-linux-gnu" >&2; exit 2 ;;
+esac
+
+# Every time: nothing is built again unless the Containerfile changed.
+"$c" build -q -f safe-c/Containerfile --target safecc -t "$image" safe-c >/dev/null
+
+# label=disable: on a machine with SELinux, the repository is read as it is
+# labelled, without relabelling it for containers.
+exec "$c" run --rm --network=none --cap-drop=all --security-opt label=disable \
+	-v "$PWD:/src:ro" -w /src "$image" \
+	safecc --target="$target" --sysroot=/nonexistent -isystem "/usr/$target/include" \
+	-I safe-c/types "$@"
