@@ -1,0 +1,42 @@
+name: Firmware
+
+# The firmware is built in a container, from xous-core, which takes much
+# longer than the rest of CI: only when what it is built from changes.
+on:
+  push:
+    branches: [master]
+    paths:
+      - dongle/**
+      - .github/workflows/firmware.yml
+  pull_request:
+    paths:
+      - dongle/**
+      - .github/workflows/firmware.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  firmware:
+    name: Dongle firmware
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      # With docker, not with build.sh's default, podman. RUN --network=none,
+      # --mount=type=cache with uid and gid, and --output type=local are
+      # BuildKit's own, and the runner's Docker (28) builds with BuildKit.
+      # Its podman is the one of Ubuntu 24.04 (4.9.3, Buildah 1.33), which
+      # has them from a later reimplementation and was not tried with this
+      # Containerfile.
+      - name: Build
+        run: CONTAINER=docker dongle/build.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: fanguard-dongle-firmware
+          path: dongle/out/
+          if-no-files-found: error
