@@ -4,7 +4,7 @@
 executed, and only the button of a hardware dongle can give it: a dialog
 shows what is asked for, but can only deny. It runs as root: on Linux, with
 fanotify permission events; on macOS, with Endpoint Security, in a first
-version that has not run on a Mac yet (see [macOS](#macos)).
+version that has not watched a file on a Mac yet (see [macOS](#macos)).
 
 It is written in Zig. `src/daemon.zig` has the event loop, the dongle and
 the approver; `src/linux.zig` and `src/macos.zig` have what it asks of each
