@@ -12,7 +12,15 @@
 //! file, or a folder and the files directly inside it.
 
 const std = @import("std");
-const c = @import("fanguard_h");
+
+/// Protected files are grouped into profiles, named in the configuration.
+/// Every request names the profile of its file, and the dongle has a key of
+/// its own for each profile that signs for it.
+pub const max_profiles = 4;
+/// The longest profile name.
+pub const profile_max = 16;
+/// The profile of the paths given on the command line.
+pub const default_profile = "personal";
 
 /// Larger files are refused.
 pub const max_size = 1 << 20;
@@ -20,7 +28,7 @@ pub const max_size = 1 << 20;
 /// A profile name: 1 to 16 of a-z, 0-9, '-' and '_'. It is shown to the
 /// user, names the key file (PROFILE.pub) and is sent to the dongle.
 pub fn validProfile(name: []const u8) bool {
-    if (name.len == 0 or name.len > c.FG_PROFILE_MAX) return false;
+    if (name.len == 0 or name.len > profile_max) return false;
     for (name) |ch| switch (ch) {
         'a'...'z', '0'...'9', '-', '_' => {},
         else => return false,
@@ -36,7 +44,7 @@ pub const Profile = struct {
 /// The profiles and their paths, from the command line and the file. Names
 /// and paths are copies that are never freed.
 pub const Profiles = struct {
-    items: [c.FG_MAX_PROFILES]Profile = undefined,
+    items: [max_profiles]Profile = undefined,
     len: usize = 0,
 
     pub fn find(self: *Profiles, name: []const u8) ?*Profile {
@@ -94,7 +102,7 @@ pub fn parse(
     for (map.keys(), map.values()) |name, profile| {
         if (!validProfile(name))
             return problem(msg, "\"{s}\" cannot be a profile name: use 1 to {d} of a-z, 0-9, '-' and '_'", .{
-                name, c.FG_PROFILE_MAX,
+                name, profile_max,
             });
         if (profiles.find(name) == null) new += 1;
         for (profile.paths, 1..) |path, n| {
@@ -213,7 +221,7 @@ test "bad names and paths are refused, and nothing is added" {
     }
 }
 
-test "the profile table has room for FG_MAX_PROFILES" {
+test "the profile table has room for max_profiles" {
     var p: Parsed = .{};
     defer p.deinit();
     for ([_][]const u8{ "a", "b", "c", "d" }) |name|

@@ -2,14 +2,14 @@
 //! sends by the path of the file they are about, and each event names its
 //! file by path, so there the watched files are a list of paths: the ones the
 //! user named, and the ones that their files have been renamed, linked or
-//! cloned to since. src/macos.c asks this list about every event; the paths
-//! in events come from the kernel and are read here, as slices.
+//! cloned to since. src/macos.zig asks this list about every event; the
+//! paths in events come from the kernel and are read here, as slices.
 //!
 //! A path is watched as the kernel spells it (what fcntl(F_GETPATH) returns):
 //! absolute, with no symlink in it, compared byte for byte.
 
 const std = @import("std");
-const c = @import("fanguard_h");
+const config = @import("config.zig");
 
 /// The most paths that can be watched: those named, and those followed.
 pub const max_roots = 1024;
@@ -18,7 +18,7 @@ pub const max_path = 4096;
 
 /// Tells the kernel to send the events about `path`; with `prefix`, also
 /// those about every path that starts with it.
-pub const Select = *const fn (path: [*c]const u8, prefix: bool) callconv(.c) void;
+pub const Select = *const fn (path: [*:0]const u8, prefix: bool) void;
 
 const Root = struct {
     /// Owned. Without a slash at the end, so the root folder is "".
@@ -62,11 +62,11 @@ fn concat(buf: *[max_path]u8, parts: []const []const u8) ?[]const u8 {
 }
 
 /// `path` with a NUL after it, for the kernel; the root folder as "/".
-fn terminated(buf: *[max_path + 1]u8, path: []const u8) [*c]const u8 {
+fn terminated(buf: *[max_path + 1]u8, path: []const u8) [*:0]const u8 {
     if (path.len == 0) return "/";
     @memcpy(buf[0..path.len], path);
     buf[path.len] = 0;
-    return buf;
+    return buf[0..path.len :0];
 }
 
 /// Has the kernel send the events about `path`, and about each folder on the
@@ -199,7 +199,7 @@ pub const Set = struct {
         }
 
         var profile: u5 = 0;
-        while (profile < c.FG_MAX_PROFILES) : (profile += 1) {
+        while (profile < config.max_profiles) : (profile += 1) {
             if (held & bit(profile) == 0) continue;
             const t = to orelse return false;
             const already = if (from_is_dir) self.inWatchedTree(profile, t) else self.cover(t) & bit(profile) != 0;
@@ -209,52 +209,6 @@ pub const Set = struct {
     }
 };
 
-// ------------------------------------------------------------ C exports
-
-var watched: Set = .{ .gpa = std.heap.c_allocator };
-
-fn slice(s: c.struct_fg_str) []const u8 {
-    if (s.len == 0) return &.{};
-    return s.ptr[0..s.len];
-}
-
-export fn fg_paths_init(recursive: bool) void {
-    watched.recursive = recursive;
-}
-
-export fn fg_paths_add(profile: u32, path: c.struct_fg_str, is_dir: bool, tell: c.fg_select_fn) bool {
-    if (profile >= c.FG_MAX_PROFILES) return false;
-    return watched.add(@intCast(profile), slice(path), is_dir, tell.?);
-}
-
-export fn fg_paths_cover(path: c.struct_fg_str) u32 {
-    return watched.cover(slice(path));
-}
-
-export fn fg_paths_follow(
-    from: c.struct_fg_str,
-    from_is_dir: bool,
-    to_dir: c.struct_fg_str,
-    to_name: c.struct_fg_str,
-    gone: bool,
-    tell: c.fg_select_fn,
-) bool {
-    return watched.follow(slice(from), from_is_dir, slice(to_dir), slice(to_name), gone, tell.?);
-}
-
-// Each export must match its declaration in fanguard.h exactly.
-comptime {
-    for (.{
-        .{ fg_paths_init, c.fg_paths_init },
-        .{ fg_paths_add, c.fg_paths_add },
-        .{ fg_paths_cover, c.fg_paths_cover },
-        .{ fg_paths_follow, c.fg_paths_follow },
-    }) |pair| {
-        if (@TypeOf(pair[0]) != @TypeOf(pair[1]))
-            @compileError("export does not match fanguard.h: " ++ @typeName(@TypeOf(pair[0])));
-    }
-}
-
 // ----------------------------------------------------------------- tests
 
 const testing = std.testing;
@@ -262,7 +216,7 @@ const testing = std.testing;
 /// What the kernel was told to select, as "L path" or "P path" lines.
 var told: std.ArrayList(u8) = .empty;
 
-fn tellTest(path: [*c]const u8, prefix: bool) callconv(.c) void {
+fn tellTest(path: [*:0]const u8, prefix: bool) void {
     told.appendSlice(testing.allocator, if (prefix) "P " else "L ") catch @panic("out of memory");
     told.appendSlice(testing.allocator, std.mem.span(path)) catch @panic("out of memory");
     told.append(testing.allocator, '\n') catch @panic("out of memory");

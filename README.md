@@ -6,12 +6,13 @@ shows what is asked for, but can only deny. It runs as root: on Linux, with
 fanotify permission events; on macOS, with Endpoint Security, in a first
 version that has not run on a Mac yet (see [macOS](#macos)).
 
-The event loop is in C (`src/daemon.c`), and so is what it asks of each
-system (`src/linux.c`, `src/macos.c`). The command line, the configuration
-file and every string that comes from outside (`/proc`, `readlink()`, kernel
-event records, the dongle) are parsed in Zig on bounds-checked slices
-(`src/args.zig`, `src/config.zig`, `src/text.zig`, `src/dongle.zig`,
-`src/paths.zig`); `src/fanguard.h` is the interface between the two.
+It is written in Zig. `src/daemon.zig` has the event loop, the dongle and
+the approver; `src/linux.zig` and `src/macos.zig` have what it asks of each
+system, which they call as that system's own headers declare it: `build.zig`
+has them translated. The command line, the configuration file and every
+string that comes from outside (`/proc`, `readlink()`, kernel event records,
+the dongle) are parsed on bounds-checked slices (`src/args.zig`,
+`src/config.zig`, `src/text.zig`, `src/dongle.zig`, `src/paths.zig`).
 
 ## Build
 
@@ -401,11 +402,14 @@ daemon has answered, as fanotify does on Linux. The dongle, the profiles,
 the configuration file and what the approver is given are the same. It needs
 macOS 13 or later.
 
-**It has not run on a Mac yet.** It was written on Linux. It compiles and
-links against Apple's SDK, the code it shares with Linux passes the Linux
-tests, and the list of watched paths has unit tests; the Endpoint Security
-part itself (`src/macos.c`), the dialog and the installer's macOS half are
-untested. Try it in a virtual machine first (see
+**It has not watched a file on a Mac yet.** It was written on Linux. It
+compiles and links against Apple's SDK, the code it shares with Linux passes
+the Linux tests, and the list of watched paths has unit tests. On a Mac, in
+CI, it is built, the unit tests pass, and it starts as far as an executable
+without the entitlement gets: it checks its own files and reads its key,
+and Endpoint Security then refuses it. What comes after that in the Endpoint
+Security part (`src/macos.zig`), the dialog and the installer's macOS half
+are untested. Try it in a virtual machine first (see
 [Trying it](#trying-it)).
 
 ### Build, sign, allow
