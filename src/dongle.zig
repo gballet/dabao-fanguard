@@ -1,7 +1,6 @@
 //! The daemon's side of the dongle protocol (see dongle/fanguard-dongle-core):
 //! hashing a request, formatting commands, and reading the dongle's answers,
-//! including the signature check. daemon.c owns the serial device and calls
-//! the `fg_*` exports declared in fanguard.h.
+//! including the signature check. src/daemon.zig owns the serial device.
 //!
 //! The dongle has a key pair for each profile and signs `context ++
 //! SHA-256(request) ++ path` twice, with the Ed25519 key and with the
@@ -13,7 +12,7 @@
 //! SIG line that ends the answer.
 
 const std = @import("std");
-const c = @import("fanguard_h");
+const config = @import("config.zig");
 const slh_dsa = @import("slh_dsa.zig");
 
 const Ed25519 = std.crypto.sign.Ed25519;
@@ -33,30 +32,44 @@ pub const context = "fanguard-approval-v1\x00";
 const magic = "FG2";
 const max_line = 256;
 
+/// The command without arguments.
+pub const cancel_cmd = magic ++ " CANCEL\n";
+/// The most of a path that the dongle takes, to show on its screen; must
+/// match MAX_PATH in the firmware.
+pub const path_max = 200;
+/// Room for any command. The firmware drops a line longer than its MAX_LINE
+/// (dongle/fanguard-dongle-core/src/lib.rs), and the request in it is never
+/// answered: this must not be more than that. The firmware on the dongle has
+/// to be as new as the daemon for the same reason, and because it does not
+/// take a command it does not know; see "Flash the board" in README.md.
+pub const cmd_max = 512;
+
 comptime {
-    std.debug.assert(digest_len == c.FG_DIGEST_LEN and pubkey_len == c.FG_PUBKEY_LEN);
-    std.debug.assert(std.mem.startsWith(u8, c.FG_DONGLE_CANCEL, magic ++ " "));
+    // "FG2 SIGN <profile> <digest> <path>\n", each byte of digest and path as two hex digits
+    std.debug.assert(cmd_max >= magic.len + " SIGN ".len + config.profile_max + 1 +
+        2 * digest_len + 1 + 2 * path_max + 1);
 }
 
-pub const Event = enum(c_uint) {
-    none = c.FG_DONGLE_NONE,
+pub const Event = enum {
+    /// Nothing (more) of interest in the bytes.
+    none,
     /// The dongle has the request and is waiting for the button.
-    armed = c.FG_DONGLE_ARMED,
+    armed,
     /// The button was held down and the signature verifies.
-    approved = c.FG_DONGLE_APPROVED,
+    approved,
     /// The button was pressed briefly: the user denies the request.
-    refused = c.FG_DONGLE_REFUSED,
+    refused,
     /// The dongle gave up on the request (timeout, cancelled, replaced).
-    denied = c.FG_DONGLE_DENIED,
+    denied,
     /// A signature for the request that does not verify under the enrolled key.
-    bad_signature = c.FG_DONGLE_BAD_SIGNATURE,
+    bad_signature,
     /// The button approved, but the SLH-DSA signature did not arrive whole:
     /// parts of it came, and then SIG, with some missing or out of order.
-    incomplete = c.FG_DONGLE_INCOMPLETE,
+    incomplete,
     /// The dongle reported the public key of the expected profile.
-    pubkey = c.FG_DONGLE_PUBKEY,
+    pubkey,
     /// The dongle did not take a command.
-    err = c.FG_DONGLE_ERROR,
+    err,
 };
 
 /// What the daemon is waiting to hear about.
@@ -244,55 +257,33 @@ pub fn parsePubkey(text: []const u8) ?[pubkey_len]u8 {
     return parseHex(pubkey_len, std.mem.trim(u8, text, " \t\r\n"));
 }
 
-// ------------------------------------------------------------ C exports
-
-fn slice(s: c.struct_fg_str) []const u8 {
-    if (s.len == 0) return &.{};
-    return s.ptr[0..s.len];
-}
+// -------------------------------------------- what the daemon sends and reads
 
 var lines: Lines = .{};
 var pq_parts: PqSig = .{};
 
-export fn fg_sha256(data: c.struct_fg_str, out: [*c]u8) void {
-    Sha256.hash(slice(data), out[0..digest_len], .{});
+pub fn sha256(data: []const u8) [digest_len]u8 {
+    var out: [digest_len]u8 = undefined;
+    Sha256.hash(data, &out, .{});
+    return out;
 }
 
-export fn fg_hex(bytes: c.struct_fg_str, out: [*c]u8, cap: usize) usize {
-    const text = std.fmt.bufPrintZ(out[0..cap], "{x}", .{slice(bytes)}) catch return 0;
-    return text.len;
+/// "DIR/PROFILE.pub" in `out`: where the public key of a profile is kept.
+/// Null if it does not fit.
+pub fn keyPath(dir: []const u8, profile: []const u8, out: []u8) ?[:0]u8 {
+    return std.fmt.bufPrintZ(out, "{s}/{s}.pub", .{ dir, profile }) catch null;
 }
 
-export fn fg_key_path(dir: c.struct_fg_str, profile: c.struct_fg_str, out: [*c]u8, cap: usize) usize {
-    const path = std.fmt.bufPrintZ(out[0..cap], "{s}/{s}.pub", .{ slice(dir), slice(profile) }) catch return 0;
-    return path.len;
-}
-
-export fn fg_dongle_sign_cmd(
-    profile: c.struct_fg_str,
-    digest: [*c]const u8,
-    path: c.struct_fg_str,
-    out: [*c]u8,
-    cap: usize,
-) usize {
+/// The command, in `out`, to sign `digest` and `path` with the profile's
+/// key, showing `path` meanwhile: the end of it after "..." if it is longer
+/// than `path_max`, nothing if it is empty. Null if it does not fit.
+pub fn signCmd(profile: []const u8, digest: *const [digest_len]u8, path: []const u8, out: []u8) ?[]u8 {
     var buf: [path_max]u8 = undefined;
-    const shown = shortenPath(slice(path), &buf);
-    const cmd = (if (shown.len == 0)
-        std.fmt.bufPrint(out[0..cap], magic ++ " SIGN {s} {x}\n", .{ slice(profile), digest[0..digest_len] })
+    const shown = shortenPath(path, &buf);
+    return (if (shown.len == 0)
+        std.fmt.bufPrint(out, magic ++ " SIGN {s} {x}\n", .{ profile, digest })
     else
-        std.fmt.bufPrint(out[0..cap], magic ++ " SIGN {s} {x} {x}\n", .{
-            slice(profile), digest[0..digest_len], shown,
-        })) catch return 0;
-    return cmd.len;
-}
-
-/// The most of a path that the dongle takes; must match the firmware.
-const path_max = c.FG_DONGLE_PATH_MAX;
-
-comptime {
-    // "FG2 SIGN <profile> <digest> <path>\n", each byte of digest and path as two hex digits
-    std.debug.assert(c.FG_DONGLE_CMD_MAX >= magic.len + " SIGN ".len + c.FG_PROFILE_MAX + 1 +
-        2 * digest_len + 1 + 2 * path_max + 1);
+        std.fmt.bufPrint(out, magic ++ " SIGN {s} {x} {x}\n", .{ profile, digest, shown })) catch null;
 }
 
 /// A path as the dongle's screen gets it: whole if it is short enough, or
@@ -305,63 +296,36 @@ fn shortenPath(path: []const u8, buf: *[path_max]u8) []const u8 {
     return buf;
 }
 
-export fn fg_dongle_pubkey_cmd(profile: c.struct_fg_str, out: [*c]u8, cap: usize) usize {
-    const cmd = std.fmt.bufPrint(out[0..cap], magic ++ " PUBKEY {s}\n", .{slice(profile)}) catch return 0;
-    return cmd.len;
+/// The command, in `out`, to report the profile's public key. Null if it
+/// does not fit.
+pub fn pubkeyCmd(profile: []const u8, out: []u8) ?[]u8 {
+    return std.fmt.bufPrint(out, magic ++ " PUBKEY {s}\n", .{profile}) catch null;
 }
 
-export fn fg_dongle_reset() void {
+/// Forgets a partly received line or signature; call when (re)opening the
+/// dongle.
+pub fn reset() void {
     lines = .{};
     pq_parts.forget();
 }
 
-export fn fg_dongle_feed(
-    bytes: [*c]c.struct_fg_str,
-    expect: [*c]const c.struct_fg_dongle_expect,
-    pubkey_out: [*c]u8,
-    error_out: [*c]c.struct_fg_str,
-) c.enum_fg_dongle_event {
-    var in = slice(bytes.*);
-    defer bytes.* = .{ .ptr = in.ptr, .len = in.len };
+/// Reads what the dongle sent. Consumes `bytes` up to the first line that
+/// means something given `expect`, and returns what it means; call again
+/// until it returns `.none`. `expect.path` is the path that `signCmd` was
+/// given with the digest. A reported public key is stored in `pubkey_out`;
+/// without one, such a line means nothing. For `.err`, `error_out` is the
+/// reason that the dongle gives, to be used before the next call.
+pub fn feed(bytes: *[]const u8, expect: Expect, pubkey_out: ?*[pubkey_len]u8, error_out: *[]const u8) Event {
     var shown: [path_max]u8 = undefined;
-    const e: Expect = .{
-        .digest = if (expect.*.digest != null) expect.*.digest[0..digest_len] else null,
-        .pubkey = if (expect.*.pubkey != null) expect.*.pubkey[0..pubkey_len] else null,
-        .path = shortenPath(slice(expect.*.path), &shown),
-        .profile = slice(expect.*.profile),
-    };
-    while (lines.next(&in)) |line| {
-        const what = classify(line, e, if (pubkey_out != null) pubkey_out[0..pubkey_len] else null, &pq_parts);
-        if (what == .err) {
-            // `line` is in `lines`, and stays as it is until the next call.
-            const reason = errorReason(line).?;
-            error_out.* = .{ .ptr = reason.ptr, .len = reason.len };
-        }
-        if (what != .none) return @intFromEnum(what);
+    var e = expect;
+    e.path = shortenPath(expect.path, &shown);
+    while (lines.next(bytes)) |line| {
+        const what = classify(line, e, pubkey_out, &pq_parts);
+        // `line` is in `lines`, and stays as it is until the next call.
+        if (what == .err) error_out.* = errorReason(line).?;
+        if (what != .none) return what;
     }
-    return c.FG_DONGLE_NONE;
-}
-
-export fn fg_parse_pubkey(text: c.struct_fg_str, out: [*c]u8) bool {
-    out[0..pubkey_len].* = parsePubkey(slice(text)) orelse return false;
-    return true;
-}
-
-// Each export must match its declaration in fanguard.h exactly.
-comptime {
-    for (.{
-        .{ fg_sha256, c.fg_sha256 },
-        .{ fg_hex, c.fg_hex },
-        .{ fg_key_path, c.fg_key_path },
-        .{ fg_dongle_sign_cmd, c.fg_dongle_sign_cmd },
-        .{ fg_dongle_pubkey_cmd, c.fg_dongle_pubkey_cmd },
-        .{ fg_dongle_reset, c.fg_dongle_reset },
-        .{ fg_dongle_feed, c.fg_dongle_feed },
-        .{ fg_parse_pubkey, c.fg_parse_pubkey },
-    }) |pair| {
-        if (@TypeOf(pair[0]) != @TypeOf(pair[1]))
-            @compileError("export does not match fanguard.h: " ++ @typeName(@TypeOf(pair[0])));
-    }
+    return .none;
 }
 
 // ----------------------------------------------------------------- tests
@@ -614,34 +578,28 @@ test "lines are reassembled from pieces and overlong ones dropped" {
     try testing.expectEqualStrings("ok", l.next(&in).?);
 }
 
-test "fg_dongle_feed stops at the first event and keeps the rest" {
-    fg_dongle_reset();
+test "feed stops at the first event and keeps the rest" {
+    reset();
     const signed_kat = try approval(kat_pq, null, kat_line);
     defer testing.allocator.free(signed_kat);
     const stream = try std.mem.concat(testing.allocator, u8, &.{
         "noise\nFG2 ARMED " ++ kat_digest_hex ++ "\n", signed_kat, "FG2 PUBKEY work " ++ kat_pubkey_hex ++ "\n",
     });
     defer testing.allocator.free(stream);
-    var bytes: c.struct_fg_str = .{ .ptr = stream.ptr, .len = stream.len };
-    const expect: c.struct_fg_dongle_expect = .{
-        .digest = &kat_digest,
-        .pubkey = &kat_pubkey,
-        .path = .{ .ptr = "", .len = 0 },
-        .profile = .{ .ptr = "work", .len = 4 },
-    };
+    var bytes: []const u8 = stream;
+    const expect: Expect = .{ .digest = &kat_digest, .pubkey = &kat_pubkey, .profile = "work" };
     var key: [pubkey_len]u8 = undefined;
-    var reason: c.struct_fg_str = undefined;
-    try testing.expectEqual(@as(c_uint, c.FG_DONGLE_ARMED), fg_dongle_feed(&bytes, &expect, &key, &reason));
-    try testing.expectEqual(@as(c_uint, c.FG_DONGLE_APPROVED), fg_dongle_feed(&bytes, &expect, &key, &reason));
-    try testing.expectEqual(@as(c_uint, c.FG_DONGLE_PUBKEY), fg_dongle_feed(&bytes, &expect, &key, &reason));
+    var reason: []const u8 = undefined;
+    try testing.expectEqual(Event.armed, feed(&bytes, expect, &key, &reason));
+    try testing.expectEqual(Event.approved, feed(&bytes, expect, &key, &reason));
+    try testing.expectEqual(Event.pubkey, feed(&bytes, expect, &key, &reason));
     try testing.expectEqualSlices(u8, &kat_pubkey, &key);
-    try testing.expectEqual(@as(c_uint, c.FG_DONGLE_NONE), fg_dongle_feed(&bytes, &expect, &key, &reason));
+    try testing.expectEqual(Event.none, feed(&bytes, expect, &key, &reason));
     try testing.expectEqual(@as(usize, 0), bytes.len);
 
-    const refusal = "FG2 ERR nothing to cancel\nFG2 ERR unknown command\n";
-    bytes = .{ .ptr = refusal.ptr, .len = refusal.len };
-    try testing.expectEqual(@as(c_uint, c.FG_DONGLE_ERROR), fg_dongle_feed(&bytes, &expect, &key, &reason));
-    try testing.expectEqualStrings("unknown command", slice(reason));
+    bytes = "FG2 ERR nothing to cancel\nFG2 ERR unknown command\n";
+    try testing.expectEqual(Event.err, feed(&bytes, expect, &key, &reason));
+    try testing.expectEqualStrings("unknown command", reason);
 
     // Of a path too long for the dongle, the signature covers what the dongle
     // was given: "..." and the end, as in "commands and the key file" below.
@@ -650,41 +608,33 @@ test "fg_dongle_feed stops at the first event and keeps the rest" {
         " 9a4bad2e6122fcbe2ad12b25ecf0459a4f4b8c4e35cbb5bc8a98ff8fd0a8c569" ++
         "8b829287b0fe42e206124bb3c6fee2b1327197875d8c586b4cea13318fc3df0d");
     defer testing.allocator.free(signed);
-    const for_long: c.struct_fg_dongle_expect = .{
-        .digest = &kat_digest,
-        .pubkey = &kat_pubkey,
-        .path = .{ .ptr = long, .len = long.len },
-        .profile = .{ .ptr = "", .len = 0 },
-    };
-    bytes = .{ .ptr = signed.ptr, .len = signed.len };
-    try testing.expectEqual(@as(c_uint, c.FG_DONGLE_APPROVED), fg_dongle_feed(&bytes, &for_long, &key, &reason));
+    bytes = signed;
+    try testing.expectEqual(Event.approved, feed(&bytes, .{ .digest = &kat_digest, .pubkey = &kat_pubkey, .path = long }, &key, &reason));
 }
 
 test "commands and the key file" {
-    var buf: [c.FG_DONGLE_CMD_MAX]u8 = undefined;
-    const work: c.struct_fg_str = .{ .ptr = "work", .len = 4 };
-    const none: c.struct_fg_str = .{ .ptr = "", .len = 0 };
-    var n = fg_dongle_sign_cmd(work, &kat_digest, none, &buf, buf.len);
-    try testing.expectEqualStrings("FG2 SIGN work " ++ kat_digest_hex ++ "\n", buf[0..n]);
-    try testing.expectEqual(@as(usize, 0), fg_dongle_sign_cmd(work, &kat_digest, none, &buf, 20));
+    var buf: [cmd_max]u8 = undefined;
+    try testing.expectEqualStrings("FG2 SIGN work " ++ kat_digest_hex ++ "\n", signCmd("work", &kat_digest, "", &buf).?);
+    try testing.expectEqual(@as(?[]u8, null), signCmd("work", &kat_digest, "", buf[0..20]));
 
     // the path of the file goes along, as hex: it may hold any byte
-    n = fg_dongle_sign_cmd(work, &kat_digest, .{ .ptr = "/a b\n", .len = 5 }, &buf, buf.len);
-    try testing.expectEqualStrings("FG2 SIGN work " ++ kat_digest_hex ++ " 2f6120620a\n", buf[0..n]);
+    try testing.expectEqualStrings(
+        "FG2 SIGN work " ++ kat_digest_hex ++ " 2f6120620a\n",
+        signCmd("work", &kat_digest, "/a b\n", &buf).?,
+    );
 
     // of a path that is too long, its end: "..." and the last 197 bytes
     const long = "/" ++ "d" ** 250 ++ "/name";
-    n = fg_dongle_sign_cmd(work, &kat_digest, .{ .ptr = long, .len = long.len }, &buf, buf.len);
+    const cmd = signCmd("work", &kat_digest, long, &buf).?;
     const start = "FG2 SIGN work " ++ kat_digest_hex ++ " ";
-    try testing.expectEqual(start.len + 2 * path_max + 1, n);
+    try testing.expectEqual(start.len + 2 * path_max + 1, cmd.len);
     var shown: [path_max]u8 = undefined;
-    _ = try std.fmt.hexToBytes(&shown, buf[start.len .. n - 1]);
+    _ = try std.fmt.hexToBytes(&shown, cmd[start.len .. cmd.len - 1]);
     try testing.expectEqualStrings("..." ++ "d" ** 192 ++ "/name", &shown);
 
-    n = fg_dongle_pubkey_cmd(work, &buf, buf.len);
-    try testing.expectEqualStrings("FG2 PUBKEY work\n", buf[0..n]);
-    n = fg_key_path(.{ .ptr = "/etc/fanguard", .len = 13 }, work, &buf, buf.len);
-    try testing.expectEqualStrings("/etc/fanguard/work.pub", buf[0..n]);
+    try testing.expectEqualStrings("FG2 PUBKEY work\n", pubkeyCmd("work", &buf).?);
+    try testing.expectEqualStrings("/etc/fanguard/work.pub", keyPath("/etc/fanguard", "work", &buf).?);
+    try testing.expectEqual(@as(?[:0]u8, null), keyPath("/etc/fanguard", "work", buf[0..22]));
 
     try testing.expectEqualSlices(u8, &kat_pubkey, &parsePubkey(kat_pubkey_hex ++ "\n").?);
     try testing.expectEqual(@as(?[pubkey_len]u8, null), parsePubkey(kat_pubkey_hex ++ "00\n"));
@@ -694,11 +644,9 @@ test "commands and the key file" {
 }
 
 test "sha256 of a request" {
-    var out: [32]u8 = undefined;
-    fg_sha256(.{ .ptr = "abc", .len = 3 }, &out);
     try testing.expectEqualSlices(
         u8,
         &parseHex(32, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad").?,
-        &out,
+        &sha256("abc"),
     );
 }

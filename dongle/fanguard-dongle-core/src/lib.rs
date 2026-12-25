@@ -86,14 +86,15 @@ pub const DEBOUNCE_MS: u64 = 30;
 pub const ARM_TIMEOUT_MS: u64 = 120_000;
 /// Longest line accepted from the host; the rest of an overlong line is
 /// discarded. Room for a `SIGN` with a path of `MAX_PATH` bytes. The daemon
-/// writes commands of up to `FG_DONGLE_CMD_MAX` bytes (src/fanguard.h),
-/// which must not be more than this.
+/// writes commands of up to `cmd_max` bytes (src/dongle.zig), which must
+/// not be more than this.
 pub const MAX_LINE: usize = 512;
 /// The most of a path that `SIGN` may carry; must match the daemon
-/// (`FG_DONGLE_PATH_MAX`).
+/// (`path_max` in src/dongle.zig).
 pub const MAX_PATH: usize = 200;
 // "FG2 SIGN <profile> <digest> <path>\n", with the daemon's longest profile
-// name (FG_PROFILE_MAX) and each byte of digest and path as two hex digits.
+// name (`profile_max` in src/config.zig) and each byte of digest and path as
+// two hex digits.
 const _: () = assert!(MAX_LINE >= "FG2 SIGN ".len() + 16 + 1 + 2 * DIGEST_LEN + 1 + 2 * MAX_PATH + 1);
 
 struct Armed {

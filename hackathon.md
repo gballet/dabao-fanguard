@@ -83,7 +83,7 @@ Software:
 
 - **Linux fanotify** holds each open of a watched file until fanguard
   answers.
-- **Daemon in C and Zig** (`src/`): C runs the event loop; Zig parses
+- **Daemon in Zig** (`src/`): it runs the event loop, and parses
   everything that comes from outside (`/proc`, the kernel, the dongle) on
   bounds-checked slices. It follows watched files through links and renames,
   and refuses to start if anything it trusts could be changed by another

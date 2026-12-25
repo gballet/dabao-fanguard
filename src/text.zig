@@ -1,11 +1,9 @@
 //! Parsing and formatting of the strings fanguard gets from outside: /proc,
 //! readlink(), the kernel's event records. Everything works on slices, so an
 //! overlong or unterminated input ends in a clean error or a bounds-check
-//! panic, never in a write past a buffer. daemon.c calls the `fg_*` exports
-//! declared in fanguard.h.
+//! panic, never in a write past a buffer.
 
 const std = @import("std");
-const c = @import("fanguard_h");
 
 const hex_upper = "0123456789ABCDEF";
 const hex_lower = "0123456789abcdef";
@@ -40,6 +38,21 @@ fn writeEscaped(w: *std.Io.Writer, in: []const u8) std.Io.Writer.Error!void {
         else
             try w.writeByte(b);
     }
+}
+
+/// For messages, which are a line each: `bytes` as `escape` writes them,
+/// when formatted with "{f}". File names can hold any byte, newlines
+/// included.
+pub const Escaped = struct {
+    bytes: []const u8,
+
+    pub fn format(self: Escaped, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        try writeEscaped(w, self.bytes);
+    }
+};
+
+pub fn esc(bytes: []const u8) Escaped {
+    return .{ .bytes = bytes };
 }
 
 /// Parent pid from /proc/PID/stat ("pid (comm) state ppid ..."). comm may
@@ -170,97 +183,6 @@ fn writeRequest(w: *std.Io.Writer, r: Request) std.Io.Writer.Error!void {
     try w.writeByte('\n');
 }
 
-// ------------------------------------------------------------ C exports
-
-fn slice(s: c.struct_fg_str) []const u8 {
-    if (s.len == 0) return &.{};
-    return s.ptr[0..s.len];
-}
-
-fn str(s: []const u8) c.struct_fg_str {
-    return .{ .ptr = s.ptr, .len = s.len };
-}
-
-export fn fg_escape(in: c.struct_fg_str, out: [*c]u8, cap: usize) usize {
-    if (cap == 0) return 0;
-    const n = escape(slice(in), out[0 .. cap - 1]);
-    out[n] = 0;
-    return n;
-}
-
-export fn fg_parse_ppid(stat: c.struct_fg_str) i32 {
-    return parsePpid(slice(stat)) orelse -1;
-}
-
-export fn fg_parse_euid(status: c.struct_fg_str) i64 {
-    return parseEuid(slice(status)) orelse -1;
-}
-
-export fn fg_parse_cap_eff(status: c.struct_fg_str, eff: [*c]u64) bool {
-    eff.* = parseCapEff(slice(status)) orelse return false;
-    return true;
-}
-
-export fn fg_join_path(dir: c.struct_fg_str, name: c.struct_fg_str, out: [*c]u8, cap: usize) usize {
-    if (cap == 0) return 0;
-    const path = joinPath(slice(dir), slice(name), out[0..cap]) orelse return 0;
-    return path.len;
-}
-
-export fn fg_next_component(path: c.struct_fg_str, from: usize, start: [*c]usize, end: [*c]usize) bool {
-    const comp = nextComponent(slice(path), from) orelse return false;
-    start.* = comp.start;
-    end.* = comp.end;
-    return true;
-}
-
-export fn fg_dfid_name(record: c.struct_fg_str, info_type: u8, name: [*c]c.struct_fg_str) bool {
-    name.* = str(dfidName(slice(record), info_type) orelse return false);
-    return true;
-}
-
-export fn fg_build_request(req: [*c]const c.struct_fg_request, out: [*c]u8, cap: usize) usize {
-    if (cap == 0) return 0;
-    const r = req.*;
-    const built = buildRequest(.{
-        .nonce = slice(r.nonce),
-        .time = r.time,
-        .host = slice(r.host),
-        .profile = slice(r.profile),
-        .op = slice(r.op),
-        .path = slice(r.path),
-        .comm = slice(r.comm),
-        .exe = slice(r.exe),
-        .dev_major = r.dev_major,
-        .dev_minor = r.dev_minor,
-        .fsid = r.fsid,
-        .ino = r.ino,
-        .size = r.size,
-        .ctime_s = r.ctime_s,
-        .ctime_ns = r.ctime_ns,
-        .pid = r.pid,
-        .ppid = r.ppid,
-        .uid = r.uid,
-    }, out[0..cap]) orelse return 0;
-    return built.len;
-}
-
-// Each export must match its declaration in fanguard.h exactly.
-comptime {
-    for (.{
-        .{ fg_escape, c.fg_escape },
-        .{ fg_parse_ppid, c.fg_parse_ppid },
-        .{ fg_parse_euid, c.fg_parse_euid },
-        .{ fg_parse_cap_eff, c.fg_parse_cap_eff },
-        .{ fg_join_path, c.fg_join_path },
-        .{ fg_dfid_name, c.fg_dfid_name },
-        .{ fg_build_request, c.fg_build_request },
-    }) |pair| {
-        if (@TypeOf(pair[0]) != @TypeOf(pair[1]))
-            @compileError("export does not match fanguard.h: " ++ @typeName(@TypeOf(pair[0])));
-    }
-}
-
 // ----------------------------------------------------------------- tests
 
 const testing = std.testing;
@@ -277,11 +199,10 @@ test "escape never splits an escape at the end of the buffer" {
     try testing.expectEqualStrings("a%0A", buf[0..escape("a\nb", &buf)]);
 }
 
-test "fg_escape always NUL-terminates inside cap" {
-    var buf: [5]u8 = .{ 'x', 'x', 'x', 'x', 'x' };
-    const n = fg_escape(str("abcdefgh"), &buf, buf.len);
-    try testing.expectEqual(@as(usize, 4), n);
-    try testing.expectEqualStrings("abcd\x00", &buf);
+test "esc keeps a message on one line" {
+    var buf: [64]u8 = undefined;
+    const line = try std.fmt.bufPrint(&buf, "cannot watch {f}: gone", .{esc("/a\nb%")});
+    try testing.expectEqualStrings("cannot watch /a%0Ab%25: gone", line);
 }
 
 test "parsePpid skips a comm with spaces and parentheses" {

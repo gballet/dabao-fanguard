@@ -4,13 +4,20 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const c = @import("fanguard_h");
 const config = @import("config.zig");
 
 const macos = builtin.os.tag == .macos;
 
-/// How far a covered file is followed is up to the kernel: see src/linux.c
-/// and src/macos.c.
+pub const default_approver = if (macos)
+    // Not under /usr/local, which on a Mac is often the user's to write.
+    "/Library/Fanguard/approve-dialog.sh"
+else
+    "/usr/local/lib/fanguard/approve-dialog.sh";
+pub const default_config = "/etc/fanguard/protected.json";
+pub const default_key_dir = "/etc/fanguard";
+
+/// How far a covered file is followed is up to the kernel: see src/linux.zig
+/// and src/macos.zig.
 const follows = if (macos)
     \\A directory PATH covers the files directly inside it, including
     \\ones added later. A covered file stays covered where it is renamed,
@@ -46,9 +53,9 @@ pub const usage =
     \\
     \\Watched files are grouped into profiles. The configuration file
     \\names them; a PATH on the command line belongs to profile
-++ " \"" ++ c.FG_DEFAULT_PROFILE ++ "\".\n" ++
+++ " \"" ++ config.default_profile ++ "\".\n" ++
     \\With neither PATH nor --config, the configuration is read from
-++ " " ++ c.DEFAULT_CONFIG ++ ".\n" ++
+++ " " ++ default_config ++ ".\n" ++
     \\A path that cannot be watched, because it does not exist for
     \\instance, is not protected: fanguard watches the others and has the
     \\approval program warn the user.
@@ -65,7 +72,7 @@ pub const usage =
     \\                       FILE must be root's, and writable only by root
     \\  -a, --approver PROG  approval program (absolute path)
     \\                       default:
-++ " " ++ c.DEFAULT_APPROVER ++ "\n" ++ user_option ++
+++ " " ++ default_approver ++ "\n" ++ user_option ++
     \\
     \\  -t, --timeout SEC    deny if no answer within SEC seconds (default 30)
     \\  -c, --cache SEC      reuse a denial for the same process+file
@@ -80,7 +87,7 @@ pub const usage =
     \\  -k, --key-dir DIR    where PROFILE.pub, the public key of each
     \\                       profile's dongle key, is kept (absolute path)
     \\                       default:
-++ " " ++ c.DEFAULT_KEY_DIR ++ "\n" ++
+++ " " ++ default_key_dir ++ "\n" ++
     \\      --enroll PROFILE read that profile's public key from the dongle,
     \\                       confirm it by holding the button down, write it
     \\                       to the key directory and exit
@@ -91,7 +98,7 @@ pub const usage =
 ;
 
 pub const Options = struct {
-    approver: [:0]const u8 = c.DEFAULT_APPROVER,
+    approver: [:0]const u8 = default_approver,
     run_as: ?[:0]const u8 = null,
     timeout_s: i32 = 30,
     cache_s: i32 = 5,

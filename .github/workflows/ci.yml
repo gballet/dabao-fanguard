@@ -35,6 +35,35 @@ jobs:
           path: zig-out/bin/
           if-no-files-found: error
 
+  macos:
+    name: macOS build, unit tests and start
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.16.0
+      - name: Unit tests
+        run: zig build test --summary all
+      - name: Build
+        run: zig build -Drelease
+      # As far as fanguard gets without the entitlement of an Endpoint
+      # Security client, which takes a signature that Apple has agreed to:
+      # it checks its own files, reads its key and asks for a client, which
+      # is refused. Its files are root's and under /Library, as fanguard
+      # wants them (see Self-protection in README.md).
+      - name: Start, as far as Endpoint Security
+        run: |
+          sudo install -d -m 755 /Library/Fanguard-ci/keys
+          sudo install -m 755 zig-out/bin/dabao-fanguard macos/approver.sh /Library/Fanguard-ci/
+          printf '%0128d\n' 0 | sudo tee /Library/Fanguard-ci/keys/personal.pub >/dev/null
+          out=$(sudo /Library/Fanguard-ci/dabao-fanguard --dongle /dev/cu.fanguard-none \
+            --key-dir /Library/Fanguard-ci/keys --approver /Library/Fanguard-ci/approver.sh \
+            /etc/hosts 2>&1) && status=0 || status=$?
+          echo "$out"
+          [ "$status" -eq 1 ]
+          echo "$out" | grep -q 'cannot become an Endpoint Security client'
+
   dongle-core:
     name: Dongle core tests and simulator
     runs-on: ubuntu-24.04

@@ -1,20 +1,11 @@
 //! fanguard entry point: parses the command line (src/args.zig), reads the
-//! configuration file (src/config.zig) and runs the C daemon core
-//! (src/daemon.c) with the result.
+//! configuration file (src/config.zig) and runs the daemon (src/daemon.zig)
+//! with the result.
 
 const std = @import("std");
-const builtin = @import("builtin");
-const c = @import("fanguard_h");
 const args = @import("args.zig");
 const config = @import("config.zig");
-
-comptime {
-    // the fg_* helpers daemon.c calls
-    _ = @import("text.zig");
-    _ = @import("dongle.zig");
-    // the watched paths, for src/macos.c
-    if (builtin.os.tag == .macos) _ = @import("paths.zig");
-}
+const daemon = @import("daemon.zig");
 
 fn writeAll(fd: c_int, bytes: []const u8) void {
     var rest = bytes;
@@ -37,17 +28,16 @@ fn complain(parts: []const []const u8) void {
 /// Adds the profiles and paths in the configuration file to `profiles`.
 /// Returns false after saying on stderr what is wrong.
 fn loadConfig(gpa: std.mem.Allocator, o: *const args.Options, profiles: *config.Profiles) error{OutOfMemory}!bool {
-    const file: [:0]const u8 = o.config orelse c.DEFAULT_CONFIG;
+    const file: [:0]const u8 = o.config orelse args.default_config;
     const buf = try gpa.alloc(u8, config.max_size + 1);
     defer gpa.free(buf);
-    const len = c.fg_read_trusted_file("configuration", file.ptr, buf.ptr, buf.len);
-    if (len < 0) {
+    const text = daemon.readTrustedFile("configuration", file, buf) orelse {
         if (o.config == null)
             complain(&.{"give the paths to watch on the command line, or list them in that file"});
         return false;
-    }
+    };
     var msg: [512]u8 = undefined;
-    if (try config.parse(gpa, buf[0..@intCast(len)], profiles, &msg)) |problem| {
+    if (try config.parse(gpa, text, profiles, &msg)) |problem| {
         complain(&.{ file, ": ", problem });
         return false;
     }
@@ -59,14 +49,12 @@ fn loadConfig(gpa: std.mem.Allocator, o: *const args.Options, profiles: *config.
 }
 
 fn run(gpa: std.mem.Allocator, o: *const args.Options) error{OutOfMemory}!u8 {
-    const key_dir: [:0]const u8 = o.key_dir orelse c.DEFAULT_KEY_DIR;
-
     var profiles: config.Profiles = .{};
     if (o.paths.items.len > 0) {
-        const default = (try profiles.get(gpa, c.FG_DEFAULT_PROFILE)).?;
+        const default = (try profiles.get(gpa, config.default_profile)).?;
         try default.paths.appendSlice(gpa, o.paths.items);
     }
-    // Read here, before fg_run() puts any mark on a file.
+    // Read here, before the daemon puts any mark on a file.
     if (o.enroll == null and (o.config != null or o.paths.items.len == 0)) {
         if (!try loadConfig(gpa, o, &profiles)) return 1;
     }
@@ -77,24 +65,17 @@ fn run(gpa: std.mem.Allocator, o: *const args.Options) error{OutOfMemory}!u8 {
         }
         return 0;
     }
-    var list: [c.FG_MAX_PROFILES]c.struct_fg_profile_config = undefined;
-    for (profiles.items[0..profiles.len], list[0..profiles.len]) |p, *out| {
-        out.* = .{ .name = p.name.ptr, .paths = @ptrCast(p.paths.items.ptr), .n_paths = p.paths.items.len };
-    }
-
-    const cfg: c.struct_fg_config = .{
-        .approver = o.approver.ptr,
-        .run_as = if (o.run_as) |u| u.ptr else null,
+    return daemon.run(.{
+        .approver = o.approver,
+        .run_as = o.run_as,
         .timeout_s = o.timeout_s,
         .cache_s = o.cache_s,
         .recursive = o.recursive,
-        .dongle = o.dongle.?.ptr, // args.parse requires it
-        .key_dir = key_dir.ptr,
-        .enroll = if (o.enroll) |e| e.ptr else null,
-        .profiles = &list,
-        .n_profiles = profiles.len,
-    };
-    return @intCast(c.fg_run(&cfg));
+        .dongle = o.dongle.?, // args.parse requires it
+        .key_dir = o.key_dir orelse args.default_key_dir,
+        .enroll = o.enroll,
+        .profiles = profiles.items[0..profiles.len],
+    });
 }
 
 pub fn main(init: std.process.Init.Minimal) u8 {
