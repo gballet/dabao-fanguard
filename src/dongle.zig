@@ -68,6 +68,9 @@ pub const Event = enum {
     incomplete,
     /// The dongle reported the public key of the expected profile.
     pubkey,
+    /// The dongle reported the Ed25519 key alone for the expected profile:
+    /// its firmware is from before SLH-DSA.
+    old_firmware,
     /// The dongle did not take a command.
     err,
 };
@@ -168,9 +171,11 @@ pub fn classify(line: []const u8, expect: Expect, pubkey_out: ?*[pubkey_len]u8, 
 
     if (std.mem.eql(u8, verb, "PUBKEY")) {
         if (expect.profile.len == 0 or !std.mem.eql(u8, arg, expect.profile)) return .none;
-        const key = parseHex(pubkey_len, words.next() orelse return .none) orelse return .none;
+        const text = words.next() orelse return .none;
         if (words.next() != null) return .none;
-        (pubkey_out orelse return .none).* = key;
+        const out = pubkey_out orelse return .none;
+        out.* = parseHex(pubkey_len, text) orelse
+            return if (parseHex(ed_pubkey_len, text) != null) .old_firmware else .none;
         return .pubkey;
     }
 
@@ -313,8 +318,9 @@ pub fn reset() void {
 /// means something given `expect`, and returns what it means; call again
 /// until it returns `.none`. `expect.path` is the path that `signCmd` was
 /// given with the digest. A reported public key is stored in `pubkey_out`;
-/// without one, such a line means nothing. For `.err`, `error_out` is the
-/// reason that the dongle gives, to be used before the next call.
+/// without one, a line that reports a key means nothing. For `.err`,
+/// `error_out` is the reason that the dongle gives, to be used before the
+/// next call.
 pub fn feed(bytes: *[]const u8, expect: Expect, pubkey_out: ?*[pubkey_len]u8, error_out: *[]const u8) Event {
     var shown: [path_max]u8 = undefined;
     var e = expect;
@@ -523,8 +529,27 @@ test "a public key counts only for the profile asked about" {
     try testing.expectEqual(Event.none, classify(line, .{ .profile = "personal" }, &key, &pq));
     try testing.expectEqual(Event.none, classify(line, .{}, &key, &pq));
     try testing.expectEqual(Event.none, classify(line, .{ .profile = "work" }, null, &pq));
-    // the Ed25519 key alone, as firmware from before SLH-DSA reports it
-    try testing.expectEqual(Event.none, classify("FG2 PUBKEY work " ++ kat_pubkey_hex[0..64], .{ .profile = "work" }, &key, &pq));
+}
+
+test "the Ed25519 key alone means firmware from before SLH-DSA" {
+    var key: [pubkey_len]u8 = undefined;
+    const line = "FG2 PUBKEY work " ++ kat_pubkey_hex[0..64];
+    var pq: PqSig = .{};
+    try testing.expectEqual(Event.old_firmware, classify(line, .{ .profile = "work" }, &key, &pq));
+    try testing.expectEqual(Event.old_firmware, classify(line ++ "\r", .{ .profile = "work" }, &key, &pq));
+    // only for the profile asked about, and only a key of that very length
+    try testing.expectEqual(Event.none, classify(line, .{ .profile = "personal" }, &key, &pq));
+    try testing.expectEqual(Event.none, classify(line, .{}, &key, &pq));
+    try testing.expectEqual(Event.none, classify(line, .{ .profile = "work" }, null, &pq));
+    for ([_][]const u8{
+        "FG2 PUBKEY work " ++ kat_pubkey_hex[0..62],
+        "FG2 PUBKEY work " ++ kat_pubkey_hex[0..66],
+        "FG2 PUBKEY work zz" ++ kat_pubkey_hex[2..64],
+        line ++ " extra",
+        "FG2 PUBKEY work",
+    }) |other| {
+        try testing.expectEqual(Event.none, classify(other, .{ .profile = "work" }, &key, &pq));
+    }
 }
 
 test "malformed lines mean nothing" {
