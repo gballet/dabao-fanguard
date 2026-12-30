@@ -251,7 +251,9 @@ again after updating fanguard, too: a firmware older than the daemon may not
 know what the daemon sends it. One from before the path was shown on the
 screen takes no request: each is denied when its time is up, and fanguard's
 log says that the dongle did not take a command. One from before the path
-was signed answers, but its signatures are refused. If
+was signed answers, but its signatures are refused. One from before the
+SLH-DSA signatures is refused as soon as it is plugged in, and `--enroll`
+enrols nothing from it: both say that it must be flashed again. If
 the dongle does not show up, the firmware's log is on the board's serial pins
 (PB14 sends, PB13 receives; 3.3 V, 1000000 baud). To go back to the stock
 firmware, flash the images from

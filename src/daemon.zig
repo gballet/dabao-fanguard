@@ -473,10 +473,12 @@ const Reply = struct {
     bad_signature: bool = false, // signed by a key other than the expected one
     incomplete: bool = false, // signed, but the signature arrived garbled
     pubkey: bool = false, // the dongle reported the key of the profile asked about
+    old_firmware: bool = false, // it reported a key as firmware from before SLH-DSA does
     err: bool = false, // the dongle did not take a command
 
     fn answered(r: Reply) bool {
-        return r.approved or r.refused or r.denied or r.bad_signature or r.incomplete or r.pubkey;
+        return r.approved or r.refused or r.denied or r.bad_signature or r.incomplete or r.pubkey or
+            r.old_firmware;
     }
 };
 
@@ -583,6 +585,7 @@ fn dongleRead(expect: dongle.Expect, pubkey_out: ?*[dongle.pubkey_len]u8, r: *Re
         .bad_signature => r.bad_signature = true,
         .incomplete => r.incomplete = true,
         .pubkey => r.pubkey = true,
+        .old_firmware => r.old_firmware = true,
         .err => {
             // Said once: the command is repeated until it is taken.
             if (!r.err)
@@ -631,7 +634,11 @@ fn dongleIsEnrolled() bool {
         if (!dongleAsk(dongle.pubkeyCmd(p.name, &cmd) orelse "", .{ .profile = p.name }, &key, dongle_check_ms, &r) or
             !r.pubkey)
         {
-            logmsg("refusing dongle {f}: it reports no key for profile \"{s}\"", .{ text.esc(cfg.dongle), p.name });
+            if (r.old_firmware)
+                logmsg("refusing dongle {f}: its firmware is from before the post-quantum " ++
+                    "signatures and must be flashed again (see README.md)", .{text.esc(cfg.dongle)})
+            else
+                logmsg("refusing dongle {f}: it reports no key for profile \"{s}\"", .{ text.esc(cfg.dongle), p.name });
             return false;
         }
         if (!std.mem.eql(u8, &key, &p.pubkey)) {
@@ -665,8 +672,14 @@ fn enroll(name: [:0]const u8) u8 {
     // Whoever can write to the key's folder could swap the key afterwards.
     requireRootOnly("dongle key", path, true);
     if (!dongleReady()) return 1;
-    if (!dongleAsk(dongle.pubkeyCmd(name, &cmd) orelse "", .{ .profile = name }, &pubkey, 5000, &r)) {
-        complain("the dongle on {s} has no key for a profile \"{s}\", or does not answer", .{ cfg.dongle, name });
+    if (!dongleAsk(dongle.pubkeyCmd(name, &cmd) orelse "", .{ .profile = name }, &pubkey, 5000, &r) or
+        !r.pubkey)
+    {
+        if (r.old_firmware)
+            complain("the firmware of the dongle on {s} is from before the post-quantum " ++
+                "signatures and must be flashed again (see README.md)", .{cfg.dongle})
+        else
+            complain("the dongle on {s} has no key for a profile \"{s}\", or does not answer", .{ cfg.dongle, name });
         return 1;
     }
     if (c.getentropy(&challenge, challenge.len) < 0) return 1;
