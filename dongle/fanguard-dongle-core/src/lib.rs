@@ -563,6 +563,7 @@ pub fn parse_hex<const N: usize>(hex: &str) -> Option<[u8; N]> {
 /// and what is shown when.
 pub mod display;
 pub mod frame;
+pub mod model;
 pub mod screen;
 pub mod ssd1306;
 /// Models of the board's hardware, for the simulator and the tests; never
